@@ -553,11 +553,13 @@ while IFS= read -r s; do
         continue
     fi
 
-    # Get ready bead
+    # Dead lead seats respawn even without a ready bead so they're alive and ready
+    # when work arrives (operator 2026-11-19, repos-h0x50). Workers never reach here
+    # (drainer verdict in collection phase), so all seats in this pass are leads.
     bead=$($WAKER_READY_CMD "$repo" "$label" </dev/null 2>/dev/null 9>&-) || bead=""
     if [ -z "$bead" ]; then
-        echo "seat=$name idle"
-        continue
+        # No work yet: respawn anyway, report respawned (not idle) to signal auto-recovery
+        : # fall through to start below with empty bead
     fi
 
     # claude.down
@@ -582,20 +584,26 @@ while IFS= read -r s; do
         fi
     fi
 
-    # Slot check
-    if [ "$nc" -eq 0 ] && [ "$used" -ge "$SLOTS" ]; then
+    # Slot check (only applies to Claude seats with work)
+    if [ "$nc" -eq 0 ] && [ -n "$bead" ] && [ "$used" -ge "$SLOTS" ]; then
         echo "seat=$name no-slot bead=$bead"
         continue
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        echo "seat=$name would-start bead=$bead"
-        used=$((used + 1))
+        if [ -n "$bead" ]; then
+            echo "seat=$name would-start bead=$bead"
+            used=$((used + 1))
+        else
+            # Respawn (no bead) does not consume a slot: the seat is alive but not working
+            echo "seat=$name would-respawn"
+        fi
         continue
     fi
 
     # Start session with scrubbed environment
     # Build env var list: only names from seat's .env that are set in waker's env
+    # WAKER_BEAD is always set (empty on respawn with no work yet)
     vars=("WAKER_SEAT=$name" "WAKER_BEAD=$bead")
     IFS=',' read -r -a env_names <<<"$env_json"
     for ename in "${env_names[@]}"; do
@@ -606,10 +614,19 @@ while IFS= read -r s; do
     # timeout: a start command that hangs would hold the tick lock, and no later tick would run
     ( cd "$repo" && timeout 120 env -i "${vars[@]}" bash -c "$start" </dev/null 9>&- ) || rc=$?
     if [ $rc -eq 0 ]; then
-        echo "seat=$name started bead=$bead"
-        used=$((used + 1))
+        if [ -n "$bead" ]; then
+            echo "seat=$name started bead=$bead"
+            used=$((used + 1))
+        else
+            # Respawn (no bead) does not consume a slot: the seat is alive but not working
+            echo "seat=$name respawned"
+        fi
     else
-        echo "seat=$name start-failed bead=$bead rc=$rc"
+        if [ -n "$bead" ]; then
+            echo "seat=$name start-failed bead=$bead rc=$rc"
+        else
+            echo "seat=$name respawn-failed rc=$rc"
+        fi
     fi
 done <<<"$sorted_seats"
 

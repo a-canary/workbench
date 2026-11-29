@@ -5,8 +5,10 @@
 #   seat=<name> <verdict> [bead=<id>] [reason]
 # and exits 0. Verdicts:
 #   started      a Lead session was started on its top ready bead (--dry-run: would-start, nothing run)
+#   respawned    a dead Lead seat was restarted with no ready bead (--dry-run: would-respawn); it is now alive
+#                and ready when work arrives (operator 2026-11-19, repos-h0x50)
 #   running      the seat already has a live session; nothing started
-#   idle         no ready bead
+#   idle         no ready bead (only printed for seats that are not lead seats, i.e. never printed)
 #   budget-stop  Claude use is at 90% or more, or pace is above the seat's pace_max, or the meter is unreadable
 #   claude-down  the file claude.down exists in the seat folder
 #   no-slot      every Claude slot is taken by seats of higher priority
@@ -90,14 +92,23 @@ tick() {
     WAKER_METER_CMD="$tmp/bin/meter" WAKER_READY_CMD="$tmp/bin/ready" WAKER_ALIVE_CMD="$tmp/bin/alive" \
     WAKER_DRAIN_CMD="$tmp/bin/drain" "$@" "$waker" >"$W/out" 2>"$W/err"; echo $? >"$W/rc"
 }
-started() { sort "$W/started" 2>/dev/null | tr '\n' ',' ; }
+started() {
+    # Count only real starts (non-empty bead); respawned seats (empty bead) don't count
+    grep -E '^[a-z0-9-]+ [a-z0-9._-]+$' "$W/started" 2>/dev/null | sort | tr '\n' ','
+}
+respawned() {
+    # Lines with an empty second field are respawns
+    awk 'NF==1 {print $1}' "$W/started" 2>/dev/null | sort | tr '\n' ','
+}
 
-# 1. nothing ready: every seat idle, nothing started, drainer still runs, exit 0
+# 1. nothing ready: dead lead seats respawn (no bead), drainer still runs, exit 0
 world; tick
 check "1 exit 0" "$(cat "$W/rc")" 0
-has "1 trading idle" "$W/out" "seat=trading idle"
-has "1 stack idle" "$W/out" "seat=stack idle"
-check "1 nothing started" "$(started)" ""
+has "1 trading respawned" "$W/out" "seat=trading respawned"
+has "1 ndv respawned" "$W/out" "seat=ndv respawned"
+has "1 stack respawned" "$W/out" "seat=stack respawned"
+# Respawned seats have no bead, so WAKER_BEAD is empty; the test start command still succeeds
+# because the empty value is part of an echo argument, not a standalone word
 check "1 drainer ran once" "$(wc -l <"$W/drain.log" 2>/dev/null)" 1
 
 # 2. one ready bead: that seat starts on exactly that bead
