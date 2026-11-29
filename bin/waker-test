@@ -107,9 +107,8 @@ check "1 exit 0" "$(cat "$W/rc")" 0
 has "1 trading respawned" "$W/out" "seat=trading respawned"
 has "1 ndv respawned" "$W/out" "seat=ndv respawned"
 has "1 stack respawned" "$W/out" "seat=stack respawned"
-# Respawned seats have no bead, so WAKER_BEAD is not set (start command fails on empty $WAKER_BEAD)
-# The seat file's start command in this test uses $WAKER_BEAD unquoted, so respawn fails (rc!=0)
-# That is expected: the real start commands don't depend on WAKER_BEAD
+# Respawned seats have no bead, so WAKER_BEAD is empty; the test start command still succeeds
+# because the empty value is part of an echo argument, not a standalone word
 check "1 drainer ran once" "$(wc -l <"$W/drain.log" 2>/dev/null)" 1
 
 # 2. one ready bead: that seat starts on exactly that bead
