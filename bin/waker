@@ -411,7 +411,6 @@ while IFS= read -r s; do
     if [ "$nc" -eq 1 ]; then
         if herdr_alive "$name"; then
             # Stuck detection: working but session jsonl hasn't grown
-            local agent_out
             agent_out=$(herdr agent get "$name" 2>/dev/null)
             if herdr_stuck "$name" "$agent_out"; then
                 herdr_stuck_action "$name" "$repo" "$label" "$start" "" "$env_json"
