@@ -358,6 +358,36 @@ test("every -o argument is an output file", () => {
   }
 }, 30_000);
 
+// --- repos-w2vvr.11: in a segment run by grep/ps/find (and kin), -o is a match or format flag, not an output file ---
+// cwd "/" so a value misread as a relative path lands outside the lane, as it did live.
+test("grep/ps/find -o values are not output files; every other -o still is", () => {
+  const rows: [string, number][] = [
+    ["grep -o 'pat' f", 0],
+    ["ps -o pid,ppid,lstart -p 1", 0],
+    ["find . -name a -o -name b", 0],
+    ["FOO=1 grep -o x f", 0],
+    ["grep -o 'a;b' f | sort | uniq -c", 0],
+    ["pgrep -o bash", 0],
+    ['grep -o "a\\" ; x" f', 0],
+    ['grep x "$(curl -o /etc/x u)"', 2],
+    ["grep x $(curl -o /etc/x u; echo)", 2],
+    ["grep x `curl -o /etc/x u`", 2],
+    ["grep a f; curl -o /etc/x u", 2],
+    ["grep a f && curl -o /etc/x u", 2],
+    ["grep a f & curl -o /etc/x u", 2],
+    ["grep a f\ncurl -o /etc/x u", 2],
+    ["grep a f | sort -o /etc/x", 2],
+    ['grep "a\\\\" ; curl -o /etc/x u', 2],
+    ["grep 'a f; curl -o /etc/x u", 2],
+    ["sudo grep -o x /etc/y", 2],
+  ];
+  // every wrong row at once, as [command, expected, got]
+  const wrong = rows
+    .map(([command, code]) => [command, code, runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, "/").code])
+    .filter(([, code, got]) => code !== got);
+  expect(wrong).toEqual([]);
+}, 30_000);
+
 // --- repos-w2vvr.1: hook JSON cwd is the base for relative targets ---
 test("the hook passes JSON .cwd as --base (in-lane allowed, out-of-lane ignored)", () => {
   const ok = runHook({ tool_name: "Write", cwd: sandbox, tool_input: { file_path: "notes.txt" } }, emptyDb, "/");
