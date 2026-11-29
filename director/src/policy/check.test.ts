@@ -2,7 +2,7 @@
 // One shared check function; every caller (PreToolUse hook, merge-gate CLI) routes through it.
 
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -326,4 +326,187 @@ test("directory-prefix owner can write to subpaths", () => {
     ownershipMap: map,
   });
   expect(v.ok).toBe(true);
+});
+
+// --- repos-w2vvr.1: lane prefixes and targets are compared as real paths ---
+test("cwd under the real path of a symlinked lane dir allows a relative write", () => {
+  // The real target must sit outside every lane (not /tmp) for this to prove
+  // anything; /usr/share exists everywhere and is only resolved, never written.
+  const h = join(sandbox, "home");
+  const real = "/usr/share";
+  mkdirSync(h);
+  symlinkSync(real, join(h, "repos"));
+  const outside = `/opt/lane-check-${Date.now()}`;
+  expect(checkWritePath("a.txt", { home: h, base: join(real, "doc") }).ok).toBe(true);
+  expect(checkWritePath(join(real, "doc", "new", "b.txt"), { home: h, base: outside }).ok).toBe(true);
+  // control: without the symlink the same real path is out of lane
+  expect(checkWritePath(join(real, "doc", "b.txt"), { home, base: outside }).ok).toBe(false);
+});
+
+test("an in-lane symlink pointing out of lane stays blocked", () => {
+  const h = join(sandbox, "home");
+  mkdirSync(join(h, "repos", "proj"), { recursive: true });
+  symlinkSync("/etc", join(h, "repos", "proj", "esc"));
+  symlinkSync("/etc/lane-check-dangling", join(h, "repos", "proj", "dang"));
+  for (const t of [join(h, "repos/proj/esc/x"), join(h, "repos/proj/dang")]) {
+    const v = checkWritePath(t, { home: h, base: join(h, "repos", "proj") });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.reason).toContain("outside the write-lane allowlist");
+  }
+});
+
+test("canon: a symlink chain past the depth limit is blocked", () => {
+  const h = join(sandbox, "home");
+  mkdirSync(join(h, "repos"), { recursive: true });
+  const dir = join(h, "repos");
+  // 45 links, last one dangling in-lane: unresolvable, so fail closed
+  for (let i = 0; i < 45; i++) symlinkSync(join(dir, `l${i + 1}`), join(dir, `l${i}`));
+  const v = checkWritePath(join(dir, "l0"), { home: h, base: dir });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("symlink chain too deep or unreadable");
+});
+
+test("canon: a nonexistent tail under an existing symlinked dir resolves via the link", () => {
+  const h = join(sandbox, "home");
+  mkdirSync(join(h, "repos"), { recursive: true });
+  symlinkSync("/usr/share", join(h, "repos", "s"));
+  // in lane via ~/repos only if canon keeps the missing tail after realpath of the link
+  const db = ledgerWith(["lane-approve /usr/share/doc"]);
+  expect(checkWritePath(join(h, "repos/s/doc/no/such/file"), { home: h, db }).ok).toBe(true);
+  expect(checkWritePath(join(h, "repos/s/no/such/file"), { home: h }).ok).toBe(false);
+});
+
+test("canon: an out-of-lane base is ignored for relative targets", () => {
+  const v = checkWritePath("a.txt", { home, base: "/usr/share" });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("outside the lane");
+});
+
+// --- each canonicalised side, pinned (fails if that canon() call is removed) ---
+test("canon: the ledger by its real path is still the ledger when ~/vault is a symlink", () => {
+  const h = join(sandbox, "home");
+  const realVault = join(sandbox, "realvault");
+  mkdirSync(h);
+  mkdirSync(realVault);
+  symlinkSync(realVault, join(h, "vault"));
+  const real = join(realVault, "ledger.db");
+  const v = checkWritePath(real, { home: h });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("is the ledger");
+  // consulted --db given by its symlinked path, written by the real path
+  const other = join(realVault, "other.db");
+  const w = checkWritePath(other, { home: h, db: join(h, "vault", "other.db") });
+  expect(w.ok).toBe(false);
+  if (!w.ok) expect(w.reason).toContain("is the ledger");
+});
+
+test("canon: a lane-approve via a symlinked path covers the real path, and vice versa", () => {
+  const link = join(sandbox, "share-link");
+  symlinkSync("/usr/share", link);
+  const viaLink = ledgerWith([`lane-approve ${link}`]);
+  expect(checkWritePath("/usr/share/doc/x", { home, db: viaLink }).ok).toBe(true);
+  rmSync(join(sandbox, "test-ledger.db"));
+  const viaReal = ledgerWith(["lane-approve /usr/share"]);
+  expect(checkWritePath(join(link, "doc", "x"), { home, db: viaReal }).ok).toBe(true);
+});
+
+test("canon: ownership applies to a real path when ~/repos is a symlink", () => {
+  const h = join(sandbox, "home");
+  mkdirSync(h);
+  symlinkSync("/usr/share", join(h, "repos"));
+  const map = join(sandbox, "ownership.tsv");
+  makeOwnershipMap(map, ["doc/\tinference-lead"]);
+  const v = checkWritePath("/usr/share/doc/x", { home: h, seat: "ml-rnd-lead", ownershipMap: map });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("ownership violation");
+});
+
+// --- canon walks components: `..` after a symlink is the kernel's `..` ---
+// /usr/share/doc is an existing real dir outside every lane; it is only
+// resolved, never written. Out-of-lane fixtures cannot live under /tmp (a lane).
+test("canon: a link target holding a/../b where a is a symlink is followed, not collapsed", () => {
+  const h = join(sandbox, "home");
+  const lane = join(h, "repos");
+  mkdirSync(lane, { recursive: true });
+  symlinkSync("/usr/share/doc", join(lane, "a"));
+  symlinkSync("a/../b", join(lane, "link"));
+  // kernel: a -> /usr/share/doc, .. -> /usr/share, b -> /usr/share/b (out of lane)
+  const v = checkWritePath(join(lane, "link"), { home: h, base: lane });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("/usr/share/b");
+});
+
+test("canon: lane/link/../x where link points out of lane is blocked", () => {
+  const h = join(sandbox, "home");
+  const lane = join(h, "repos");
+  mkdirSync(lane, { recursive: true });
+  symlinkSync("/usr/share/doc", join(lane, "link"));
+  const v = checkWritePath(`${lane}/link/../x`, { home: h, base: lane });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("/usr/share/x");
+  // relative form through an in-lane base, too
+  expect(checkWritePath("link/../x", { home: h, base: lane }).ok).toBe(false);
+});
+
+// --- noFollow: mv/ln/cp may act on a final symlink itself ---
+// An out-of-lane link (in /dev/shm, a real dir outside every lane) that points
+// into the lane is followed to an in-lane path, but `ln -sfn`/`mv -T` replace
+// the link itself, which is out of lane.
+test("noFollow: an out-of-lane link pointing into the lane is blocked", () => {
+  const out = mkdtempSync("/dev/shm/lane-check-");
+  try {
+    symlinkSync(sandbox, join(out, "l"));
+    const t = join(out, "l");
+    expect(checkWritePath(t, { home }).ok).toBe(true); // followed: lands in /tmp
+    const v = checkWritePath(t, { home, noFollow: true });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.reason).toContain(out);
+    // and the followed form still applies: in-lane link pointing out is blocked
+    symlinkSync("/usr/share/doc", join(sandbox, "esc"));
+    expect(checkWritePath(join(sandbox, "esc"), { home, noFollow: true }).ok).toBe(false);
+    expect(checkWritePath(join(sandbox, "plain"), { home, noFollow: true }).ok).toBe(true);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("canon: an unreadable directory blocks instead of reading as missing", () => {
+  if (process.getuid?.() === 0) return; // root ignores permissions
+  const locked = join(sandbox, "locked");
+  mkdirSync(join(locked, "inner"), { recursive: true });
+  symlinkSync("/usr/share/doc", join(locked, "inner", "esc"));
+  chmodSync(locked, 0o000);
+  try {
+    const v = checkWritePath(join(locked, "inner", "esc", "x"), { home });
+    expect(v.ok).toBe(false);
+  } finally {
+    chmodSync(locked, 0o755);
+  }
+});
+
+test("an unresolvable ledger path blocks the write", () => {
+  const h = join(sandbox, "home");
+  mkdirSync(h);
+  symlinkSync(join(h, "vault"), join(h, "vault")); // self loop
+  const v = checkWritePath(join(sandbox, "x"), { home: h });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("ledger path cannot be resolved");
+});
+
+test("an unresolvable ~/repos blocks a seat's write in the ownership check", () => {
+  const h = join(sandbox, "home");
+  mkdirSync(h);
+  symlinkSync(join(h, "repos"), join(h, "repos")); // self loop
+  const map = join(sandbox, "ownership.tsv");
+  makeOwnershipMap(map, ["x/\tinference-lead"]);
+  const v = checkWritePath(join(sandbox, "x"), { home: h, seat: "ml-rnd-lead", ownershipMap: map });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("~/repos cannot be resolved");
+});
+
+test("canon: /proc paths, /dev/fd and in-lane links into /proc are unresolvable", () => {
+  symlinkSync("/proc/self/cwd", join(sandbox, "pcwd"));
+  for (const t of ["/proc/self/cwd/x", "/dev/fd/1", join(sandbox, "pcwd", "x")]) {
+    expect({ t, ok: checkWritePath(t, { home }).ok }).toEqual({ t, ok: false });
+  }
 });
