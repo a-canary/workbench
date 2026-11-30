@@ -24,7 +24,7 @@ test("an absolute id inside the vault is accepted", () => {
   expect(resolveEntryPath(join(root, "topics/a.md"), root)).toBe(join(root, "topics/a.md"));
 });
 
-for (const bad of ["/etc/passwd", "/home/x/.ssh/id_ed25519.md", "../outside.md", "topics/../../x.md", "../../etc/passwd", "escape/x.md"]) {
+for (const bad of ["/etc/passwd", "/home/worker/.ssh/id_ed25519.md", "../outside.md", "topics/../../x.md", "../../etc/passwd", "escape/x.md"]) {
   test(`id ${bad} is refused`, () => {
     expect(() => resolveEntryPath(bad, root)).toThrow(/outside the KE vault/);
   });
