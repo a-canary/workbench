@@ -201,9 +201,18 @@ run_one() { # 0 = worked a bead; 1 = nothing done in this repo (sets $down on an
       if ! git -C "$repo" merge-base --is-ancestor "$head_sha" "$origin_sha" 2>/dev/null; then
         # local has commits not on origin: test if the head passes, then push
         log "$id: local branch $branch exists and is ahead of origin; testing HEAD $head_sha"
-        if bash -c "cd '$repo' && $test" >"$lf" 2>&1; then
+        # test the branch head itself in a throwaway detached worktree, never whatever $repo has checked out
+        local tw ok=
+        mkdir -p "$(logdir)"; lf=$(logdir)/$id-$(date -u +%Y%m%dT%H%M%SZ).log  # lf is otherwise set only further down
+        tw=$(mktemp -d)
+        if git -C "$repo" worktree add -q --detach "$tw" "$head_sha" >"$lf" 2>&1; then
+          bash -c "cd '$tw' && $test" >>"$lf" 2>&1 && ok=1
+          git -C "$repo" worktree remove --force "$tw" >/dev/null 2>&1
+        fi
+        rm -rf "$tw"
+        if [ -n "$ok" ]; then
           log "$id: HEAD passes test; pushing $branch (fast-forward)"
-          if git -C "$repo" push origin "$branch" 2>&1 | tee -a "$lf"; then
+          if git -C "$repo" push origin "$branch" >>"$lf" 2>&1; then  # no pipe: push's own exit status decides
             bd -C "$repo" close "$id" --reason "GREEN $head_sha pushed to origin/$branch" 2>/dev/null
             bd -C "$repo" note "$id" "local branch existed and was ahead of origin; HEAD passed test and was pushed (repos-zznx)" 2>/dev/null
             log "$id: closed GREEN (repos-zznx)"
@@ -375,10 +384,9 @@ gc_logs
 session_start=$(date +%s)
 while :; do
   # session lifetime cap (repos-pglhz): exit after 4h to force a fresh process
-  local now session_age
   now=$(date +%s)
   session_age=$((now - session_start))
-  local SESSION_LIFETIME=${LANE_SESSION_LIFETIME:-14400}
+  SESSION_LIFETIME=${LANE_SESSION_LIFETIME:-14400}
   if [ "$session_age" -gt "$SESSION_LIFETIME" ]; then
     log "session lifetime cap reached (${session_age}s > ${SESSION_LIFETIME}s); exiting for fresh process"
     exit 0
@@ -391,9 +399,8 @@ while :; do
   [ -n "$did" ] && [ -z "$down" ] && continue
   [ -n "$once" ] && exit 0
   # count beads invisible to the drain (qwen-failed, human, lane-infra) — acceptance criterion 3 (repos-qm8jb)
-  local hidden=0
+  hidden=0
   for repo in "${repos[@]}"; do
-    local j n
     j=$(bd -C "$repo" list -l "$label" --status open --json 2>/dev/null) || continue
     n=$(jq '[.[] | select(.labels[] | . == "qwen-failed" or . == "human" or . == "lane-infra")] | length' <<<"$j" 2>/dev/null) || continue
     hidden=$((hidden + n))
