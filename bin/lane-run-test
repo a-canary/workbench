@@ -228,6 +228,15 @@ check "worktrees cleaned"              "$(git -C "$tmp/r" worktree list | wc -l)
 check "lint: good bead is silent"      "$(lint_desc "$tmp/r" $'Branch: lane/x-1\nTest: true\n---\nx')" ""
 check "lint: no header"                "$(lint_desc "$tmp/r" $'just prose')" "lacks Branch:/Test:/--- task"
 check "lint: no body"                  "$(lint_desc "$tmp/r" $'Branch: lane/x-1\nTest: true')" "lacks Branch:/Test:/--- task"
+# repos-9qir5: a local lane branch ahead of origin is tested AT ITS HEAD (a detached worktree), not in $repo's checkout.
+# The head adds `marker`; $repo stays detached at the base without it, so only a head test passes.
+G fetch -q origin && G checkout -q -b lane/x-1 origin/lane/x-1 && echo m >"$tmp/r/marker" && G add marker && G commit -q -m head
+ahead=$(G rev-parse HEAD); G checkout -q --detach origin/main
+bead $'Branch: lane/x-1\nTest: test -f marker\n---\nx'
+check "ahead branch: tested at its head, pushed, closed" "$(go; grep -c "close X-1 --reason GREEN $ahead" "$calls")" $'rc=0 down=0\n1'
+check "ahead branch: origin now holds the head"   "$(git -C "$tmp/o.git" rev-parse lane/x-1)" "$ahead"
+check "ahead branch: no temp worktree left behind" "$(G worktree list | wc -l | tr -d ' ')" 1
+G branch -q -D lane/x-1
 check "lint: unsafe branch"            "$(lint_desc "$tmp/r" $'Branch: main\nTest: true\n---\nx')" "Branch: must be lane/* or v100/* (got 'main')"
 check "lint: branch not pushed"        "$(lint_desc "$tmp/r" $'Branch: lane/nope\nTest: true\n---\nx')" "branch lane/nope is not on origin"
 lb() { jq -nc --arg i "$1" --arg d "$2" --argjson l "$3" '{id:$i,description:$d,labels:$l}'; }
