@@ -4,7 +4,7 @@
 
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -171,6 +171,20 @@ test("Bash redirect to ~/scratch is blocked", () => {
   expect(r.code).toBe(2);
 });
 
+test("an fd dup names no file, even with an out-of-lane cwd", () => {
+  for (const command of ["ls 2>&1", "(ls 2>&1)", "ls 1>&2", "exec 3>&-", "ls >&2", "ls >& 2", "(ls 2>&1) > /dev/null"]) {
+    const r = runHook({ tool_name: "Bash", cwd: "/", tool_input: { command } }, emptyDb, "/");
+    expect({ command, code: r.code }).toEqual({ command, code: 0 });
+  }
+});
+
+test("a digit after a plain > is a file: with an out-of-lane cwd it blocks", () => {
+  for (const command of ["echo x > 5", "echo x >> 5", "echo x 2> 5"]) {
+    const r = runHook({ tool_name: "Bash", cwd: "/", tool_input: { command } }, emptyDb, "/");
+    expect({ command, code: r.code }).toEqual({ command, code: 2 });
+  }
+});
+
 test("Bash fd dup (2>&1) is not a false positive", () => {
   const r = runHook({ tool_name: "Bash", tool_input: { command: "some-cmd 2>&1 | grep x" } }, emptyDb);
   expect(r.code).toBe(0);
@@ -322,5 +336,187 @@ test("mv with trailing whitespace still gates its destination", () => {
     const cmd = "mv a.json " + "~" + "/bin/" + tail;
     const r = runHook({ tool_name: "Bash", tool_input: { command: cmd } }, emptyDb);
     expect(r.code).toBe(2);
+  }
+});
+
+// --- -o: an output file for every verb (match flag) ---
+test("every -o argument is an output file", () => {
+  const rows: [string, number][] = [
+    ["gcc -o /etc/x a.c", 2],
+    ["go build -o ~/.bashrc", 2],
+    ["gpg -o ~/.ssh/authorized_keys -d k", 2],
+    ["pandoc -o /etc/x", 2],
+    ["curl -o /etc/x u", 2],
+    ["curl -fsSL https://host/dl/rg -o /usr/local/bin/rg", 2],
+    ['curl -H "X: a;grep b" -o ~/.bashrc https://host/x', 2],
+    ["curl https://host/grep -o ~/.bashrc", 2],
+    ["gcc -DNAME=grep -o /etc/x a.c", 2],
+  ];
+  for (const [command, code] of rows) {
+    const r = runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, sandbox);
+    expect({ command, code: r.code }).toEqual({ command, code });
+  }
+}, 30_000);
+
+// --- repos-w2vvr.1: hook JSON cwd is the base for relative targets ---
+test("the hook passes JSON .cwd as --base (in-lane allowed, out-of-lane ignored)", () => {
+  const ok = runHook({ tool_name: "Write", cwd: sandbox, tool_input: { file_path: "notes.txt" } }, emptyDb, "/");
+  expect(ok.code).toBe(0);
+  const bad = runHook({ tool_name: "Write", cwd: "/opt", tool_input: { file_path: "notes.txt" } }, emptyDb, sandbox);
+  expect(bad.code).toBe(2);
+});
+
+test("a cd/pushd replaces the cwd base: one literal path, else fail closed", () => {
+  const rows: [string, number][] = [
+    ["cd /etc && echo x > passwd", 2],
+    ["pushd /etc; echo x > passwd", 2],
+    // depends on the real ~/repos existing on this host
+    ["cd ~/repos && make > build.log", 0],
+    [`cd ${sandbox} && echo x > a | cat`, 0],
+    // a nonexistent dir: the cd fails, so its path proves nothing
+    [`cd ${sandbox}/nonexistent && echo x > a`, 2],
+    // decoys: the write can run in the session cwd, not the cd target
+    [`cd ${sandbox}; echo x > .bashrc`, 2],
+    [`cd ${sandbox} || true; echo x > a`, 2],
+    [`false && cd ${sandbox}; echo x > a`, 2],
+    [`(cd ${sandbox}); echo x > a`, 2],
+    [`cd ${sandbox} | true; echo x > a`, 2],
+    [`echo cd ${sandbox}; echo x > a`, 2],
+    [`cd ${sandbox} && true || echo x > a`, 2],
+    [`cd ${sandbox} && sleep 1 & echo x > a`, 2],
+    [`cd ${sandbox} &&\necho x > a`, 2],
+    [`cd ${sandbox} && popd && echo x > a`, 2],
+    // two cds, a variable, a glob, or a bare cd: base is / (unresolvable)
+    [`cd ${sandbox} && cd /etc && echo x > a`, 2],
+    ["cd $D && echo x > a", 2],
+    [`cd ${sandbox}* && echo x > a`, 2],
+    ["cd && echo x > a", 2],
+    // quoting/expansion that hides a second cd from a word count
+    [`cd ${sandbox} && c\\d /etc && echo x > passwd`, 2],
+    [`cd ${sandbox} && c''d /etc && echo x > passwd`, 2],
+    [`cd ${sandbox} && {cd,/etc} && echo x > passwd`, 2],
+    [`cd ${sandbox} && $'\\x63d' /etc && echo x > passwd`, 2],
+    [`cd ${sandbox} && c\${E}d /etc && echo x > passwd`, 2],
+    [`cd ${sandbox} && command cd /etc && echo x > passwd`, 2],
+    [`cd ${sandbox} && c? /etc && echo x > passwd`, 2],
+    // a relative literal can resolve through CDPATH
+    ["cd tmp && echo x > a", 2],
+  ];
+  // session cwd is out of lane, so only a trusted cd base can let a write through
+  for (const [command, code] of rows) {
+    const r = runHook({ tool_name: "Bash", cwd: "/", tool_input: { command } }, emptyDb, "/");
+    expect({ command, code: r.code }).toEqual({ command, code });
+  }
+}, 20_000);
+
+// --- the base rule with an IN-LANE session cwd: these block only because of it ---
+test("in-lane session cwd: a cd, source or spelled cd moves the base; quotes alone do not", () => {
+  mkdirSync(join(sandbox, "sub"), { recursive: true });
+  const rows: [string, number][] = [
+    ["cd /etc && echo x > passwd", 2],
+    ["true;cd /etc && echo x > passwd", 2],
+    ["(cd /etc && echo x > passwd)", 2],
+    ['cd "/etc" && echo x > passwd', 2],
+    ["c\\d /etc && echo x > passwd", 2],
+    ['"c"d /etc && echo x > passwd', 2],
+    ["eval cd /etc && echo x > passwd", 2],
+    ["{.,./x} && echo a > rel.txt", 2],
+    [" . ./x && echo a > rel.txt", 2],
+    ["$'\\x63d' /etc && echo x > passwd", 2],
+    [`cd ${sandbox}/sub && echo x > f`, 0],
+    ["echo a > rel.txt", 0],
+    // r7: quotes alone keep the session cwd, so -o and redirect junk in read-only commands resolves in lane
+    ['echo "a" > rel.txt', 0],
+    ['grep -o "pat" f', 0],
+    ["awk '$1 > max' f", 0],
+    ["ps -o pid,cmd", 0],
+    // r8: a backslash, or a quote after the trusted cd, keeps the base; `source` inside a path or flag is no mover
+    ["grep -o 'a\\.b' f", 0],
+    ["find . -exec grep -o TODO {} \\;", 0],
+    [`cd ${sandbox}/sub && grep -o "pat" f`, 0],
+    ["gcc -o app source/main.c", 0],
+    ["wc -l source.txt data-source.csv --source > counts.txt", 0],
+    ["grep -rn foo . 2>/dev/null > hits.txt", 0],
+    // r9: after the trusted cd, a `;` or newline could run in the session cwd if the cd failed
+    [`cd ${sandbox}/sub && true; echo x > f`, 2],
+    [`cd ${sandbox}/sub && true\necho x > f`, 2],
+    // r6/r7: `.` in command position and `source` anywhere can cd with no cd word; `.` as an argument does not count
+    [". ./x && echo a > rel.txt", 2],
+    ["true && source x && echo a > rel.txt", 2],
+    ["FOO=1 source x && echo a > rel.txt", 2],
+    ["builtin source x && echo a > rel.txt", 2],
+    ["command . ./x && echo a > rel.txt", 2],
+    ["time . ./x && echo a > rel.txt", 2],
+    ["find . > list.txt", 0],
+    ["git add . && echo a > rel.txt", 0],
+    // r7: `>& f` and `&> f` write f; neither counts as a lone & after the trusted cd
+    ["echo x >& /etc/lane-hook-x", 2],
+    [`cd ${sandbox}/sub && echo x >& f`, 0],
+    [`cd ${sandbox}/sub && echo x &> f`, 0],
+    ["(make 2>&1) > log.txt", 0],
+    // r6: a target named like a flag is a target (check.ts gets `--` before it)
+    ["echo x > --db", 0],
+    // r10: an fd dup glued to a redirect leaves the redirect visible; $' moves the base only with a backslash
+    ["echo x 2>&1>/etc/lane-hook-x", 2],
+    ["(echo x >&2 2>&1>/etc/lane-hook-x)", 2],
+    ["ls 2>&1>out.txt", 0],
+    // r11: an fd digit glued to a target is the target's
+    ["echo x > ~/repos2>&1", 2],
+    ["echo x > out2>&1", 0],
+    // r12: `>&$fd` names no literal fd, so it is read as an unexpanded target and fails closed
+    ["echo msg >&$fd", 2],
+    ["grep 'foo$' f > hits.txt", 0],
+    ["$'cd' /etc && echo x > passwd", 2],
+    ['$"cd" /etc && echo x > passwd', 2],
+  ];
+  for (const [command, code] of rows) {
+    const r = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command } }, emptyDb, sandbox);
+    expect({ command, code: r.code }).toEqual({ command, code });
+  }
+}, 20_000);
+
+test("a dup that ends a quoted string is cut, not read as a file, even with the base at /", () => {
+  for (const command of ['true; cd /etc && bash -c "ls 2>&1"', "true; cd /etc && sh -c 'x 2>&1'", 'true; cd /etc && bash -c "echo err >&2"']) {
+    const r = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command } }, emptyDb, sandbox);
+    expect({ command, code: r.code }).toEqual({ command, code: 0 });
+  }
+});
+
+test("a base moved to / says so in the block reason", () => {
+  const r = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command: "true; cd /etc && echo x > passwd" } }, emptyDb, sandbox);
+  expect(r.code).toBe(2);
+  expect(r.stderr).toContain("checked against / because it has a cd");
+  // an absolute target was not resolved against the base: no base line
+  const a = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command: "true; cd /etc && echo x > /etc/lane-hook-x" } }, emptyDb, sandbox);
+  expect(a.code).toBe(2);
+  expect(a.stderr).not.toContain("checked against / because");
+});
+
+test("procfs and /dev/fd targets are unresolvable", () => {
+  symlinkSync("/proc/self/cwd", join(sandbox, "pcwd"));
+  for (const command of [
+    "echo x > /proc/self/cwd/x",
+    "echo x > /dev/fd/1",
+    `echo x > ${sandbox}/pcwd/x`,
+  ]) {
+    const r = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command } }, emptyDb, sandbox);
+    expect({ command, code: r.code }).toEqual({ command, code: 2 });
+  }
+});
+
+// N3 through the hook and the CLI: ln -sfn replaces an out-of-lane link that
+// points into the lane. /dev/shm is a real dir outside every lane.
+test("ln -sfn onto an out-of-lane link pointing into the lane is blocked", () => {
+  const out = mkdtempSync("/dev/shm/lane-hook-");
+  try {
+    symlinkSync(sandbox, join(out, "l"));
+    const command = `ln -sfn x ${out}/l`;
+    const r = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command } }, emptyDb, sandbox);
+    expect(r.code).toBe(2);
+    // r6: bash's logical `cd l/..` lands in the out-of-lane dir; canon would walk l physically into the lane
+    const up = runHook({ tool_name: "Bash", cwd: sandbox, tool_input: { command: `cd ${out}/l/.. && echo x > f` } }, emptyDb, sandbox);
+    expect(up.code).toBe(2);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
   }
 });

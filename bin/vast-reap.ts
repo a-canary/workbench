@@ -1,0 +1,172 @@
+#!/usr/bin/env bun
+// vast-reap — destroy vast.ai instances that sit idle (or stuck) too long.
+//
+// Nothing else releases vast boxes automatically (warmpool retired; the
+// vast-lease lock is not trusted), so an idle rental bills forever. One tick:
+//   1. `vastai show instances --raw` (proxy vars stripped; CLI reads its own
+//      key file — no key on argv, none logged).
+//   2. Classify each instance:
+//        keep    label contains "keep" (case-insensitive) → never touched
+//        stuck   actual_status !== "running" (exited/stopped/loading/created…)
+//                — still bills storage
+//        idle    running and gpu_util < IDLE_GPU_PCT
+//        busy    running and gpu_util >= IDLE_GPU_PCT, or gpu_util unknown
+//                (null/unparseable = unknown = NOT idle)
+//   3. Track first-seen-idle/stuck per id in reap-state.json; busy/keep resets,
+//      ids no longer listed are pruned.
+//   4. idle/stuck for >= REAP_IDLE_MIN minutes → DRY-RUN logs
+//      "WOULD DESTROY"; with --apply runs `vastai destroy instance <id>`.
+//
+// FAIL LOUD: CLI non-zero / unparseable / non-array → exit 1. A broken CLI is
+// never read as "no instances". A failed destroy → exit 1.
+//
+// Env:
+//   VASTAI_BIN     vastai binary (default ~/.local/bin/vastai, else `vastai`)
+//   VAULT_DIR      vault root (default ~/vault); state+log under <vault>/vast/
+//   REAP_IDLE_MIN  idle/stuck window in minutes (default 30)
+//
+// Usage: vast-reap.ts [--apply]
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const IDLE_GPU_PCT = 5;
+const APPLY = process.argv.includes("--apply");
+const WINDOW_MIN = Number(process.env.REAP_IDLE_MIN ?? 30);
+const ROOT = join(process.env.VAULT_DIR || join(homedir(), "vault"), "vast");
+const STATE = join(ROOT, "reap-state.json");
+const LOG = join(ROOT, "reap.log");
+
+type State = Record<string, number>; // instance id → first idle/stuck epoch ms
+
+interface Instance {
+  id: number | string;
+  label?: string | null;
+  actual_status?: string | null;
+  gpu_util?: number | string | null;
+  dph_total?: number | string | null;
+}
+
+function resolveBin(): string {
+  if (process.env.VASTAI_BIN) return process.env.VASTAI_BIN;
+  const shim = join(homedir(), ".local", "bin", "vastai");
+  return existsSync(shim) ? shim : "vastai";
+}
+
+function vastEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"]) delete env[k];
+  return env;
+}
+
+function log(line: string): void {
+  const stamped = `${new Date().toISOString()} ${line}`;
+  console.log(stamped);
+  mkdirSync(ROOT, { recursive: true });
+  appendFileSync(LOG, `${stamped}\n`);
+}
+
+function fail(msg: string): never {
+  log(`ERROR ${msg}`);
+  console.error(`vast-reap: ${msg}`);
+  process.exit(1);
+}
+
+function listInstances(bin: string): Instance[] {
+  let exitCode: number;
+  let out: string;
+  let err: string;
+  try {
+    const r = Bun.spawnSync([bin, "show", "instances", "--raw"], { env: vastEnv() });
+    exitCode = r.exitCode;
+    out = r.stdout.toString();
+    err = r.stderr.toString();
+  } catch (e) {
+    fail(`spawn ${bin} failed: ${(e as Error).message}`);
+  }
+  if (exitCode !== 0) fail(`show instances exit ${exitCode}: ${err.trim().slice(0, 200)}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(out);
+  } catch {
+    fail(`show instances: unparseable JSON: ${out.trim().slice(0, 200)}`);
+  }
+  if (!Array.isArray(parsed)) fail("show instances: expected JSON array");
+  return parsed as Instance[];
+}
+
+function gpuUtil(v: Instance["gpu_util"]): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+type Kind = "keep" | "stuck" | "idle" | "busy";
+function classify(inst: Instance): Kind {
+  if ((inst.label ?? "").toLowerCase().includes("keep")) return "keep";
+  if (inst.actual_status !== "running") return "stuck";
+  const u = gpuUtil(inst.gpu_util);
+  return u !== null && u < IDLE_GPU_PCT ? "idle" : "busy";
+}
+
+function readState(): State {
+  if (!existsSync(STATE)) return {};
+  try {
+    return JSON.parse(readFileSync(STATE, "utf8")) as State;
+  } catch {
+    return {}; // corrupt state only restarts idle clocks — conservative
+  }
+}
+
+function writeState(s: State): void {
+  mkdirSync(ROOT, { recursive: true });
+  const tmp = `${STATE}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(s, null, 2));
+  renameSync(tmp, STATE);
+}
+
+function main(): void {
+  if (!Number.isFinite(WINDOW_MIN) || WINDOW_MIN <= 0) fail(`bad REAP_IDLE_MIN=${process.env.REAP_IDLE_MIN}`);
+  const bin = resolveBin();
+  const instances = listInstances(bin);
+  const prev = readState();
+  const next: State = {};
+  const now = Date.now();
+  const counts: Record<Kind, number> = { keep: 0, stuck: 0, idle: 0, busy: 0 };
+  const actions: string[] = [];
+  let destroyFailed = false;
+
+  for (const inst of instances) {
+    const id = String(inst.id);
+    const kind = classify(inst);
+    counts[kind]++;
+    if (kind === "keep" || kind === "busy") continue; // reset: not carried into next
+    const since = prev[id] ?? now;
+    next[id] = since;
+    const mins = Math.floor((now - since) / 60_000);
+    if (mins < WINDOW_MIN) continue;
+    const dph = Number(inst.dph_total ?? 0).toFixed(3);
+    const why = `${kind}(${inst.actual_status ?? "?"}) ${mins}m $${dph}/hr`;
+    if (!APPLY) {
+      actions.push(`WOULD DESTROY ${id} ${why}`);
+      continue;
+    }
+    const d = Bun.spawnSync([bin, "destroy", "instance", id], { env: vastEnv() });
+    if (d.exitCode === 0) {
+      actions.push(`DESTROYED ${id} ${why}`);
+      delete next[id];
+    } else {
+      destroyFailed = true;
+      actions.push(`DESTROY FAILED ${id} exit ${d.exitCode}: ${d.stderr.toString().trim().slice(0, 160)}`);
+    }
+  }
+
+  writeState(next); // ids absent from the listing are pruned here
+  const mode = APPLY ? "apply" : "dry-run";
+  const summary = `tick ${mode} n=${instances.length} busy=${counts.busy} idle=${counts.idle} stuck=${counts.stuck} keep=${counts.keep} window=${WINDOW_MIN}m`;
+  log(actions.length ? `${summary} | ${actions.join(" | ")}` : summary);
+  if (destroyFailed) process.exit(1);
+}
+
+main();
