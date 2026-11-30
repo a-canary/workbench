@@ -36,3 +36,8 @@ test("a topic dir inside the vault resolves; one outside is refused", () => {
     expect(() => resolveTopicDir(bad, root)).toThrow(/outside the KE vault/);
   }
 });
+
+test("a dangling symlink inside the vault pointing outside is refused (a write would land outside)", () => {
+  symlinkSync(join(outside, "not-yet.md"), join(root, "topics", "dangling.md"));
+  expect(() => resolveEntryPath("topics/dangling.md", root)).toThrow(/outside the KE vault/);
+});

@@ -1,4 +1,4 @@
-import { realpathSync, readdirSync, statSync } from "fs";
+import { realpathSync, lstatSync, readdirSync, statSync } from "fs";
 import { join, resolve, isAbsolute, sep } from "path";
 
 /**
@@ -73,7 +73,7 @@ export function contain(p: string, root: string): string {
   let candidate = abs;
   while (true) {
     try {
-      statSync(candidate);
+      lstatSync(candidate); // lstat: a dangling final symlink exists, so realpath below refuses it
       break;
     } catch {
       const parent = resolve(candidate, "..");
