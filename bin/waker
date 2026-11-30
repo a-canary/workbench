@@ -50,7 +50,13 @@ set -u
 
 # Herdr seam functions for nc=1 (pi) seats (repos-9ma8e)
 herdr_alive() {
-    herdr agent get "$1" >/dev/null 2>&1
+    local o
+    o=$(herdr agent get "$1" 2>/dev/null) || return 1
+    [ "$(jq -r '.host // empty' "$SEATS/$1.json" 2>/dev/null)" = herdr ] || return 0
+    # A Claude seat hosted in herdr: a pi agent still holding its name is alive only while it works. Once it is idle the
+    # seat counts as dead, and the launcher closes that pane and starts Claude in its place.
+    [ "$(jq -r '.result.agent.agent // empty' <<<"$o")" = claude ] && return 0
+    [ "$(jq -r '.result.agent.agent_status // empty' <<<"$o")" = working ]
 }
 
 herdr_idle() {
@@ -184,7 +190,8 @@ if [ -z "${WAKER_READY_CMD:-}" ]; then
 fi
 if [ -z "${WAKER_ALIVE_CMD:-}" ]; then
     default_alive() {
-        tmux has-session -t "=$1"
+        # a session started by hand (no tmux) counts too, so the waker never doubles a seat's --remote-control name
+        tmux has-session -t "=$1" || pgrep -f "claude .*--remote-control '?$1'?( |\$)" >/dev/null
     }
     WAKER_ALIVE_CMD="default_alive"
 fi
@@ -371,13 +378,39 @@ for file in "$SEATS"/*.json; do
     label=$(jq -r '.label' "$file")
     env_json=$(jq -r '.env | join(",")' "$file")
     start=$(jq -r '.start' "$file")
-    nc=$(jq -r 'if (.model // "claude") == "claude" then 0 else 1 end' "$file")
+    # nc=1: the herdr seam (alive, idle, nudge through herdr). A pi seat, or a Claude seat with "host":"herdr" (the infra
+    # managers, operator 2026-11-30). Whether a seat spends Claude budget is its model, read again as cg in the second pass.
+    nc=$(jq -r 'if (.model // "claude") == "claude" and (.host // "tmux") != "herdr" then 0 else 1 end' "$file")
     seats+=("$stem|$priority|$pace_max|$nc|$repo|$label|$env_json|$start")
 done
 
-# Sort seats by priority ascending, then by name
-# Use sort -t'|' -k2,2n -k1,1
-sorted_seats=$(printf '%s\n' "${seats[@]}" | sort -t'|' -k2,2n -k1,1)
+# Sort seats by <seats>/order (one seat per line, first = highest; a seat not listed goes after every listed one, by its
+# priority number, so a new studio's lead lands last), else by priority number, then name. The order file also turns on
+# the one-lead rule below (operator 2026-11-30: inference is serial, so only one lead may be active at a time).
+ONE_LEAD=0; [ -f "$SEATS/order" ] && ONE_LEAD=1
+sorted_seats=$(printf '%s\n' "${seats[@]}" | awk -F'|' -v of="$SEATS/order" '
+    BEGIN { while ((getline l < of) > 0) { sub(/^[ \t]+/, "", l); if (l == "" || l ~ /^#/) continue; split(l, f, /[ \t]+/); if (!(f[1] in r)) r[f[1]] = ++n } }
+    { k = ($1 in r) ? r[$1] : 1000 + $2; print k "|" $0 }' | sort -t'|' -k1,1n -k2,2 | cut -d'|' -f2-)
+
+# One-lead rule: while any lead (pi seat) is working, no other idle lead is nudged or started; the first idle lead in
+# order with a ready bead is woken, then the rest wait. $active names the holder. ponytail: a turn already running
+# is never preempted, so rollout converges as working leads finish; add a pause call if herdr gets one.
+active=""
+# "infra" seats (order file: "<seat> infra"; "free" is the old word) are the infrastructure managers: they run on Claude outside
+# the studios, never held, never the holder.
+is_free() { [ "$ONE_LEAD" -eq 1 ] && awk -v n="$1" '$1 == n && ($2 == "infra" || $2 == "free") { f = 1 } END { exit !f }' "$SEATS/order"; }
+# A free Claude seat (controller, inference-lead, agents-lead) runs outside the studios' queue: it is exempt from the pace gate
+# and takes no Claude slot from the studio leads. Hard stops (claude.down, session out, use >= 0.90) still hold it.
+count_slot() { is_free "$1" || used=$((used + 1)); }
+if [ "$ONE_LEAD" -eq 1 ]; then
+    while IFS= read -r s; do
+        [ -z "$s" ] && continue
+        IFS='|' read -r name _ _ nc _ <<<"$s"
+        [ "$nc" -eq 1 ] || continue
+        is_free "$name" && continue
+        [ "$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty')" = working ] && { active="$name"; break; }
+    done <<<"$sorted_seats"
+fi
 
 # Pace breach: profile once per breach, detached; the marker re-arms when pace is back under
 if [ "$override" -eq 0 ] && [ "$meter_ok" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -420,12 +453,19 @@ while IFS= read -r s; do
                 nudge_bead=$($WAKER_READY_CMD "$repo" "$label" </dev/null 2>/dev/null 9>&-) || nudge_bead=""
                 [[ $nudge_bead =~ ^[A-Za-z0-9._-]+$ ]] || nudge_bead=""
             fi
-            if [ -n "$nudge_bead" ] && [ "$DRY_RUN" -eq 1 ]; then
+            if [ -n "$nudge_bead" ] && [ -n "$active" ] && ! is_free "$name"; then
+                echo "seat=$name queued bead=$nudge_bead behind=$active"
+                nudge_bead=""; queued=1
+            else queued=0; fi
+            if [ "$queued" -eq 1 ]; then :
+            elif [ -n "$nudge_bead" ] && [ "$DRY_RUN" -eq 1 ]; then
                 echo "seat=$name would-nudge bead=$nudge_bead"
+                is_free "$name" || { [ "$ONE_LEAD" -eq 1 ] && active="$name"; }
             elif [ -n "$nudge_bead" ]; then
                 rc=0
                 herdr_nudge "$name" "$nudge_bead" || rc=$?
                 if [ $rc -eq 0 ]; then
+                    is_free "$name" || { [ "$ONE_LEAD" -eq 1 ] && active="$name"; }
                     echo "seat=$name nudged bead=$nudge_bead"
                 else
                     echo "seat=$name nudge-failed bead=$nudge_bead rc=$rc"
@@ -441,7 +481,7 @@ while IFS= read -r s; do
         nudge_bead=""
         if [ "$session_out" -eq 1 ] && [ "$nc" -eq 0 ]; then
             echo "seat=$name session-out"
-            used=$((used + 1))
+            count_slot "$name"
             running+=("$name")
             continue
         fi
@@ -525,7 +565,7 @@ while IFS= read -r s; do
                 fi
             fi
         fi
-        [ "$nc" -eq 1 ] || used=$((used + 1))
+        [ "$nc" -eq 1 ] || count_slot "$name"
         running+=("$name")
     fi
 done <<<"$sorted_seats"
@@ -547,7 +587,9 @@ while IFS= read -r s; do
         continue
     fi
 
-    if [ "$session_out" -eq 1 ] && [ "$nc" -eq 0 ]; then
+    # cg=1: this seat spends Claude budget, so the Claude gates below hold it (tmux or herdr host alike)
+    cg=$(jq -r 'if (.model // "claude") == "claude" then 1 else 0 end' "$SEATS/$name.json" 2>/dev/null) || cg=$((1 - nc))
+    if [ "$session_out" -eq 1 ] && [ "$cg" -eq 1 ]; then
         echo "seat=$name session-out"
         continue
     fi
@@ -561,14 +603,20 @@ while IFS= read -r s; do
         : # fall through to start below with empty bead
     fi
 
+    # one-lead rule: a started lead runs its intro turn at once, so a dead lead waits for the holder like an idle one
+    if [ "$nc" -eq 1 ] && [ -n "$active" ] && [ "$DRY_RUN" -eq 0 ] && ! is_free "$name"; then
+        echo "seat=$name queued${bead:+ bead=$bead} behind=$active"
+        continue
+    fi
+
     # claude.down
-    if [ "$nc" -eq 0 ] && [ -e "$SEATS/claude.down" ]; then
+    if [ "$cg" -eq 1 ] && [ -e "$SEATS/claude.down" ]; then
         echo "seat=$name claude-down bead=$bead"
         continue
     fi
 
     # Budget checks (unless overridden)
-    if [ "$override" -eq 0 ] && [ "$nc" -eq 0 ]; then
+    if [ "$override" -eq 0 ] && [ "$cg" -eq 1 ]; then
         if [ "$meter_ok" -eq 0 ]; then
             echo "seat=$name budget-stop bead=$bead meter unreadable"
             continue
@@ -577,14 +625,14 @@ while IFS= read -r s; do
             echo "seat=$name budget-stop bead=$bead use $util >= 0.90"
             continue
         fi
-        if awk -v a="$pace" -v b="$pace_max" 'BEGIN{exit !(a>b)}' && ! is_p0 "$repo" "$bead"; then
+        if awk -v a="$pace" -v b="$pace_max" 'BEGIN{exit !(a>b)}' && ! is_free "$name" && ! is_p0 "$repo" "$bead"; then
             echo "seat=$name budget-stop bead=$bead pace $pace > $pace_max"
             continue
         fi
     fi
 
     # Slot check (only applies to Claude seats with work)
-    if [ "$nc" -eq 0 ] && [ -n "$bead" ] && [ "$used" -ge "$SLOTS" ]; then
+    if [ "$cg" -eq 1 ] && [ -n "$bead" ] && [ "$used" -ge "$SLOTS" ] && ! is_free "$name"; then
         echo "seat=$name no-slot bead=$bead"
         continue
     fi
@@ -592,7 +640,7 @@ while IFS= read -r s; do
     if [ "$DRY_RUN" -eq 1 ]; then
         if [ -n "$bead" ]; then
             echo "seat=$name would-start bead=$bead"
-            used=$((used + 1))
+            count_slot "$name"
         else
             # Respawn (no bead) does not consume a slot: the seat is alive but not working
             echo "seat=$name would-respawn"
@@ -613,9 +661,10 @@ while IFS= read -r s; do
     # timeout: a start command that hangs would hold the tick lock, and no later tick would run
     ( cd "$repo" && timeout 120 env -i "${vars[@]}" bash -c "$start" </dev/null 9>&- ) || rc=$?
     if [ $rc -eq 0 ]; then
+        [ "$nc" -eq 1 ] && [ "$ONE_LEAD" -eq 1 ] && ! is_free "$name" && active="$name"
         if [ -n "$bead" ]; then
             echo "seat=$name started bead=$bead"
-            used=$((used + 1))
+            count_slot "$name"
         else
             # Respawn (no bead) does not consume a slot: the seat is alive but not working
             echo "seat=$name respawned"
