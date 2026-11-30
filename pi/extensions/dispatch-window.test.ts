@@ -14,7 +14,8 @@ function fakeDate(u: string, hm: string, iso: string): string {
   chmodSync(join(d, "date"), 0o755);
   return d;
 }
-const script = join(process.env.HOME!, "vault/director/scripts/dispatch-window.sh");
+// ponytail: fixtures/ holds a copy of the vault script, since sandboxed runs cannot see the vault; re-copy when the window changes
+const script = join(import.meta.dir, "fixtures/dispatch-window.sh");
 const env = (dir: string, extra: Record<string, string> = {}) => ({ ...process.env, PATH: `${dir}:${process.env.PATH}`, ...extra });
 const inside = fakeDate("3", "0600", "2026-12-02T06:00:00Z");   // Wednesday 06:00Z
 const after = fakeDate("3", "0705", "2026-12-02T07:05:00Z");    // the window closes at 07:05Z
