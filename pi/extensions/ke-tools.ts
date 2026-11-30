@@ -8,9 +8,10 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "fs";
-import { join, basename, dirname, isAbsolute } from "path";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
+import { join, basename } from "path";
 import os from "os";
+import { resolveEntryPath, resolveTopicDir } from "./ke-path.ts";
 
 const KE_ROOT = process.env.KE_ROOT || join(os.homedir(), "vault", "ke");
 const KE_BIN = process.env.KE_BIN || join(os.homedir(), ".bun", "bin", "ke");
@@ -30,42 +31,7 @@ function runKe(args: string[], timeoutMs = 60000): { success: boolean; output: s
   }
 }
 
-function resolveEntryPath(id: string): string {
-  // Accept: "topic/title.md", "topic/title", absolute path, or bare slug
-  let p = id.trim();
-  if (isAbsolute(p)) return p;
-  // Already has .md extension? Use as-is relative to KE_ROOT
-  if (p.endsWith(".md")) return join(KE_ROOT, p);
-  // Has a slash → topic/slug, add .md
-  if (p.includes("/")) return join(KE_ROOT, `${p}.md`);
-  // Bare slug: try to find it anywhere in the vault
-  try {
-    const found = findEntryBySlug(p);
-    if (found) return found;
-  } catch { /* fall through */ }
-  // Default: put in "notes/" topic
-  return join(KE_ROOT, `notes/${p}.md`);
-}
 
-function findEntryBySlug(slug: string): string | null {
-  const target = `${slug}.md`;
-  function walk(dir: string): string | null {
-    try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "_index") continue;
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          const r = walk(full);
-          if (r) return r;
-        } else if (entry.isFile() && entry.name === target) {
-          return full;
-        }
-      }
-    } catch { /* skip unreadable dirs */ }
-    return null;
-  }
-  return walk(KE_ROOT);
-}
 
 function parseFrontmatter(text: string): { data: Record<string, any>; body: string } {
   const lines = text.split("\n");
@@ -181,7 +147,12 @@ const keAddTool = defineTool({
 
     const slug = slugify(params.title);
     const topicDir = params.topic.trim();
-    const targetDir = join(KE_ROOT, topicDir);
+    let targetDir: string;
+    try {
+      targetDir = resolveTopicDir(topicDir, KE_ROOT);
+    } catch (e: any) {
+      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
     const targetPath = join(targetDir, `${slug}.md`);
 
     // Check for duplicate
@@ -242,7 +213,12 @@ const keUpdateTool = defineTool({
     content: Type.String({ description: "New markdown content for the entry" }),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const absPath = resolveEntryPath(params.id);
+    let absPath: string;
+    try {
+      absPath = resolveEntryPath(params.id, KE_ROOT);
+    } catch (e: any) {
+      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
 
     if (!existsSync(absPath)) {
       return {
@@ -295,22 +271,14 @@ const keGetTool = defineTool({
     id: Type.String({ description: "Entry identifier: path relative to vault (e.g. 'fixes/my-fix.md'), topic/slug, or bare slug to search for" }),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const absPath = resolveEntryPath(params.id);
+    let absPath: string;
+    try {
+      absPath = resolveEntryPath(params.id, KE_ROOT);
+    } catch (e: any) {
+      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
 
     if (!existsSync(absPath)) {
-      // Try searching by slug
-      const found = findEntryBySlug(params.id.replace(/\.md$/, ""));
-      if (found) {
-        try {
-          const content = readFileSync(found, "utf-8");
-          return {
-            content: [{ type: "text", text: `Found at: ${found.replace(KE_ROOT + "/", "")}\n\n${content}` }],
-            details: { success: true, path: found.replace(KE_ROOT + "/", "") },
-          };
-        } catch (e: any) {
-          return { content: [{ type: "text", text: `Error reading entry: ${e.message}` }] };
-        }
-      }
       return {
         content: [{ type: "text", text: `Error: entry not found for id "${params.id}". Searched at: ${absPath}` }],
         details: { success: false, id: params.id },
