@@ -4,7 +4,7 @@
 
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -18,11 +18,11 @@ let approvedDb: string;
 // must be outside every lane (not /tmp, not under $HOME) — string only, never created
 const approvedPrefix = `/opt/lane-hook-approved-${Date.now()}`;
 
-function runHook(payload: object, db: string, cwd?: string): { code: number; stderr: string } {
+function runHook(payload: object, db: string, cwd?: string, env: Record<string, string> = {}): { code: number; stderr: string } {
   const r = spawnSync("bash", [HOOK], {
     cwd,
     input: JSON.stringify(payload),
-    env: { ...process.env, LEDGER_DB: db },
+    env: { ...process.env, LEDGER_DB: db, ...env },
     encoding: "utf8",
   });
   return { code: r.status ?? -1, stderr: r.stderr };
@@ -365,10 +365,26 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     ["grep -o 'pat' f", 0],
     ["ps -o pid,ppid,lstart -p 1", 0],
     ["find . -name a -o -name b", 0],
-    ["FOO=1 grep -o x f", 0],
     ["grep -o 'a;b' f | sort | uniq -c", 0],
     ["pgrep -o bash", 0],
-    ['grep -o "a\\" ; x" f', 0],
+    ["grep -o 'a|b' f 2>/dev/null | head", 0],
+    // fail closed outside a plain pipeline (critic round 3: positive rule)
+    ["FOO=1 grep -o x f", 2],
+    ["PATH=/tmp grep -o x f", 2],
+    ['grep -o "a\\" ; x" f', 2],
+    ["grep a f \\<& curl -o /etc/x u", 2],
+    ["grep a f \\>| curl -o /etc/x u", 2],
+    ["cat <<EOF\ngrep '\nEOF\ncurl -o /etc/x u \\'", 2],
+    ["curl 'a|grep ' -o /etc/x 'b|c'", 2],
+    // critic round 4: find is exempt only in plain chars (no brace, glob or quote) without exec/ok
+    ["find . -e{x..x}ec curl -o /etc/x u {} +", 2],
+    ["find . -{o..o}k curl -o /etc/x u {} +", 2],
+    ["find . -e?ec curl -o /etc/x u", 2],
+    ["find . -okdir curl -o /etc/x u", 2],
+    ["find . -name 'a' -o -name b", 2],
+    ["egrep -o x f\t| rg -o y", 0],
+    ["grep a f 2>&1 | curl -o /etc/x u", 2],
+    ["grep a f || curl -o /etc/x u", 2],
     ['grep x "$(curl -o /etc/x u)"', 2],
     ["grep x $(curl -o /etc/x u; echo)", 2],
     ["grep x `curl -o /etc/x u`", 2],
@@ -380,6 +396,27 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     ['grep "a\\\\" ; curl -o /etc/x u', 2],
     ["grep 'a f; curl -o /etc/x u", 2],
     ["sudo grep -o x /etc/y", 2],
+    // critic round 1: find runs commands; quoted assignments, comments, heredocs and $'' hide splits
+    ["find . -exec curl -o /etc/x u \\;", 2],
+    ["find . -name '*.c' -execdir gcc -o /etc/x {} +", 2],
+    ['FOO="a grep " curl -o /etc/x u', 2],
+    ["grep a f # '\ncurl -o /etc/x u '", 2],
+    ["cat <<EOF\n'\nEOF\ncurl -o /etc/x u '", 2],
+    ["grep $'\\n' f ; curl -o /etc/x u", 2],
+    ["head -o /etc/x", 2],
+    // critic round 2: nesting, redirect operators, find word tricks, 0x01
+    ["gcc $(pkg-config --cflags foo | grep -v bar) -o /etc/x main.c", 2],
+    ['curl "$(echo "a; grep ")" -o /etc/x u', 2],
+    ["curl u >| grep -o /etc/x", 2],
+    ["curl u >& grep -o /etc/x", 2],
+    ["curl u &> grep -o /etc/x", 2],
+    ["find . -ex\"ec\" curl -o /etc/x u ;", 2],
+    ["find . -exe\\c curl -o /etc/x u ;", 2],
+    ["find . $E curl -o /etc/x u", 2],
+    ["grep() { curl \"$@\"; }; grep -o /etc/x u", 2],
+    ["curl u \u0001 grep -o /etc/x", 2],
+    ["X=${Y:-a; grep } curl -o /etc/x u", 2],
+    ["grep -o x f 2>&1 | head", 0],
   ];
   // every wrong row at once, as [command, expected, got]
   const wrong = rows
@@ -387,6 +424,14 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     .filter(([, code, got]) => code !== got);
   expect(wrong).toEqual([]);
 }, 30_000);
+
+test("an awk failure keeps every -o value (fail closed)", () => {
+  const bin = mkdtempSync(join(tmpdir(), "lane-awk-stub-"));
+  writeFileSync(join(bin, "awk"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  expect(runHook({ tool_name: "Bash", tool_input: { command: "grep -o x f" } }, emptyDb, "/", env).code).toBe(2);
+  rmSync(bin, { recursive: true });
+});
 
 // --- repos-w2vvr.1: hook JSON cwd is the base for relative targets ---
 test("the hook passes JSON .cwd as --base (in-lane allowed, out-of-lane ignored)", () => {

@@ -83,7 +83,38 @@ case "$tool" in
       ofargs="$(printf '%s' "$cmd" \
         | grep -oE '\bof="?'"'"'?[^[:space:];|&<>"'"'"']+' \
         | sed -E 's/^of=["'"'"']?//')"
-      outargs="$(printf '%s' "$cmd" \
+      # -o is not an output file under grep/egrep/fgrep/rg/ps/pgrep, or a find
+      # of plain chars (no quote, brace or glob) with no exec/ok in it
+      # (repos-w2vvr.11). Positive rule: only a
+      # plain pipeline is split — after dropping ` 2>&1` and ` 2>/dev/null`,
+      # every unquoted char must be in the allowlist below (no ; & < > $ `
+      # ( ) # \ or newline) and a "..." holds no $ ` \, so the only
+      # operator is | and quotes are literal. Its quote-aware | segments
+      # whose first word is one of those tools are dropped. Anything else,
+      # an unmatched quote, a 0x01 byte or an awk error keeps the whole
+      # command (fail closed: the old behaviour).
+      # ponytail: shape filter, not a parser; repos-0qthg.4 replaces it.
+      case "$cmd" in *$'\001'*) segs="$cmd" ;; *)
+      segs="$(printf '%s' "$cmd" \
+        | awk 'BEGIN { RS = "\001" }
+          function emit(g,  w) {
+            w = g; sub(/^[ \t]+/, "", w); sub(/[ \t].*/, "", w)
+            if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep)$/ || (w == "find" && g ~ /^[A-Za-z0-9 \t._\/-]*$/ && g !~ /exec|ok/)) return
+            print g
+          }
+          { s = $0; gsub(/(^|[ \t])2>(&1|\/dev\/null)([ \t]|$)/, " ", s)
+            n = length(s); seg = ""; q = ""
+            for (i = 1; i <= n; i++) {
+              c = substr(s, i, 1)
+              if (q == "\"" && c ~ /[$`\\]/) { print $0; exit }
+              if (q != "") { if (c == q) q = ""; seg = seg c; continue }
+              if (c !~ /[][A-Za-z0-9 \t_.\/,:=@%+^*?!~{}"'"'"'|-]/) { print $0; exit }
+              if (c == "\"" || c == "'"'"'") q = c
+              if (c == "|") { emit(seg); seg = ""; continue }
+              seg = seg c
+            }
+            if (q != "") print $0; else emit(seg) }')" || segs="$cmd" ;; esac
+      outargs="$(printf '%s' "$segs" \
         | grep -oE '\-o[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
         | sed -E 's/^-o[[:space:]]+["'"'"']?//')"
       # The base relative targets resolve against: the session cwd unless the
