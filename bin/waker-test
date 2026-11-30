@@ -211,6 +211,10 @@ world; ready trading t-1; ready ndv n-1
 sed -i 's|"start":"[^"]*"|"start":"exit 3"|' "$W/seats/trading.json"; tick
 has "17 start failure named" "$W/out" "seat=trading start-failed bead=t-1 rc=3"
 check "17 ndv still started" "$(started)" "ndv n-1,"
+# the 5th failure in a row is escalated once (a bead by default), and not again on the 6th
+printf '#!/bin/sh\necho "$1 $2 $3" >>"$W/escalated"\n' >"$tmp/bin/esc"; chmod +x "$tmp/bin/esc"
+for _ in 2 3 4 5 6; do tick WAKER_ESCALATE_CMD="$tmp/bin/esc"; done
+check "17 fifth failure escalated once" "$(cat "$W/escalated")" "trading 5 3"
 check "17 exit 0" "$(cat "$W/rc")" 0
 
 # 18. a session the start command leaves running (a tmux server) must not keep the tick lock
@@ -494,6 +498,24 @@ world; for s in trading ndv; do nonclaude $s; done; touch "$W/alive/trading" "$W
 has "44 live non-Claude seats fill no Claude slot" "$W/out" "seat=stack started bead=s-1"
 world; nonclaude stack; ready stack s-1; live_idle stack; touch "$W/seats/claude.down"; ptick WAKER_SESSION_CMD="echo 0.99"
 has "44 live idle non-Claude seat nudged past session-out and claude.down" "$W/out" "seat=stack nudged bead=s-1"
+
+# 45b. a claim untouched for a day is abandoned: it neither blocks the offer nor earns a stall message
+printf '#!/bin/sh\necho "n-3 2000-01-01T00:00:00Z"\n' >"$tmp/bin/busy-dead"; chmod +x "$tmp/bin/busy-dead"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-dead"
+has "45b abandoned claim: the ready bead is offered" "$W/out" "seat=ndv nudged bead=n-7"
+
+# 45. repos-bn20q: a live idle seat that holds an in_progress bead (background workers) is busy, not nudged
+printf '#!/bin/sh\necho "n-3 $(date -u +%%FT%%TZ)"\n' >"$tmp/bin/busy"; chmod +x "$tmp/bin/busy"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy"
+has "45 holder is busy" "$W/out" "seat=ndv busy holds=n-3"
+check "45 holder not nudged" "$(nudged)" ""
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="true"
+has "45 no held bead: nudged" "$W/out" "seat=ndv nudged bead=n-7"
+# a held bead with no update for 20+ min on a quiet seat: the seat gets the stall check for that bead, not a new offer
+printf '#!/bin/sh\necho "n-3 $(date -u -d "1 hour ago" +%%FT%%TZ)"\n' >"$tmp/bin/busy-old"; chmod +x "$tmp/bin/busy-old"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-old"
+has "45 stalled holder flagged" "$W/out" "seat=ndv stalled holds=n-3"
+check "45 stall check names the held bead" "$(nudged)" "ndv n-3,"
 
 [ $fails = 0 ] && echo "waker-test: PASS" || echo "waker-test: FAIL"
 exit $fails

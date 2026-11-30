@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# waker-onelead-test: the one-lead rule (operator 2026-11-30). With <seats>/order the waker wakes the first idle pi seat in
+# order that has a ready bead and queues the rest while any lead works; an "infra" seat waits and holds like any seat (owner 2026-11-30);
+# no order file = rule off. A stub herdr (status per agent in files) records each prompt; nothing real is touched.
+B=$(cd "$(dirname "$0")" && pwd); d=$(mktemp -d); mkdir -p "$d/bin" "$d/seats" "$d/status" "$d/budget"
+cat > "$d/bin/herdr" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "agent get") [ -f "$d/status/\$3" ] || exit 1; printf '{"result":{"agent":{"name":"%s","agent":"%s","agent_status":"%s"}}}\n' "\$3" "\$(cat "$d/kind/\$3" 2>/dev/null || echo pi)" "\$(cat "$d/status/\$3")" ;;
+  "agent prompt") echo "\$3" >> "$d/sent" ;;
+esac
+EOF
+chmod +x "$d/bin/herdr"
+for n in a-lead b-lead f-lead; do
+  echo "{\"seat\":\"$n\",\"kind\":\"lead\",\"model\":\"pi\",\"repo\":\"/tmp\",\"label\":\"$n\",\"priority\":1,\"pace_max\":0.9,\"env\":[\"HOME\"],\"start\":\"true\"}" > "$d/seats/$n.json"
+done
+printf '%s\n' '# t' 'a-lead' 'f-lead infra' 'b-lead' > "$d/seats/order"
+printf '#!/bin/sh\necho bead-$2\n' > "$d/ready.sh"; chmod +x "$d/ready.sh"
+run() { PATH=$d/bin:$PATH WAKER_SESSIONS=1 WAKER_SEATS=$d/seats WAKER_BUDGET=$d/budget WAKER_READY_CMD=$d/ready.sh WAKER_METER_CMD="echo 0.1 0.1" WAKER_SESSION_CMD="echo 0.1" "$B/waker" 2>&1; }
+fail=0; ck() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
+for n in a-lead b-lead f-lead; do echo idle > "$d/status/$n"; done
+out=$(run)
+ck "first in order is nudged" "grep -q 'seat=a-lead nudged' <<<\"\$out\""
+ck "a later lead with a bead is queued behind it" "grep -q 'seat=b-lead queued bead=bead-b-lead behind=a-lead' <<<\"\$out\""
+ck "an infra lead waits its turn too" "grep -q 'seat=f-lead queued bead=bead-f-lead behind=a-lead' <<<\"\$out\""
+ck "only a-lead was prompted" "[ \"\$(sort $d/sent | tr '\n' ' ')\" = 'a-lead ' ]"
+rm -f "$d/sent"; echo working > "$d/status/b-lead"; echo working > "$d/status/f-lead"
+out=$(run)
+ck "cap 1 with two working: a-lead queued behind the lowest working seat" "grep -q 'seat=a-lead queued bead=bead-a-lead behind=b-lead' <<<\"\$out\""
+ck "the tick reports both working local seats against the cap" "grep -q 'cap local-sessions=2/1 (f-lead b-lead)' <<<\"\$out\""
+ck "the holder is asked to yield to the seat ahead of it, and only the holder is prompted" "grep -q 'seat=b-lead yield-asked for=a-lead bead=bead-a-lead' <<<\"\$out\" && [ \"\$(sort -u $d/sent | tr '\n' ' ')\" = 'b-lead ' ]"
+out=$(run)
+ck "the yield ask is not repeated inside the nudge gap" "! grep -q yield-asked <<<\"\$out\""
+# the same bead is offered to a herdr seat once per nudge gap
+for n in a-lead b-lead f-lead; do echo idle > "$d/status/$n"; done
+rm -f "$d"/budget/hnudge.*; run >/dev/null; out=$(run)
+ck "a second tick inside the nudge gap does not repeat the offer" "grep -q 'seat=a-lead offered bead=bead-a-lead' <<<\"\$out\" && ! grep -q 'seat=a-lead nudged' <<<\"\$out\""
+# session cap 2 (repos-ltwkv): the first two idle seats in order are nudged, the third waits behind the lowest holder
+rm -f "$d"/budget/hnudge.*; rm -f "$d/sent"; for n in a-lead b-lead f-lead; do echo idle > "$d/status/$n"; done
+out=$(PATH=$d/bin:$PATH WAKER_SESSIONS=2 WAKER_SEATS=$d/seats WAKER_BUDGET=$d/budget WAKER_READY_CMD=$d/ready.sh WAKER_METER_CMD="echo 0.1 0.1" WAKER_SESSION_CMD="echo 0.1" "$B/waker" 2>&1)
+ck "cap 2: a-lead and f-lead nudged, b-lead queued behind f-lead" "grep -q 'seat=a-lead nudged' <<<\"\$out\" && grep -q 'seat=f-lead nudged' <<<\"\$out\" && grep -q 'seat=b-lead queued bead=bead-b-lead behind=f-lead' <<<\"\$out\""
+# pause: studio seats are held, an infra seat is still nudged, and the tick says who paused
+rm -f "$d"/budget/hnudge.*; rm -f "$d/sent"; echo "controller: test" > "$d/seats/paused"
+out=$(PATH=$d/bin:$PATH WAKER_SESSIONS=4 WAKER_SEATS=$d/seats WAKER_BUDGET=$d/budget WAKER_READY_CMD=$d/ready.sh WAKER_METER_CMD="echo 0.1 0.1" WAKER_SESSION_CMD="echo 0.1" "$B/waker" 2>&1)
+ck "paused: studio seats queued, the infra seat nudged, the tick names the pause" "grep -q 'seat=a-lead queued bead=bead-a-lead paused' <<<\"\$out\" && grep -q 'seat=b-lead queued bead=bead-b-lead paused' <<<\"\$out\" && grep -q 'seat=f-lead nudged' <<<\"\$out\" && grep -q 'PAUSED: controller: test' <<<\"\$out\""
+rm -f "$d/seats/paused"
+rm -f "$d"/budget/hnudge.*; rm -f "$d/sent" "$d/seats/order"; echo idle > "$d/status/b-lead"; echo idle > "$d/status/f-lead"
+out=$(run)
+ck "no order file: rule off, every idle lead with a bead is nudged" "[ \"\$(grep -c nudged <<<\"\$out\")\" = 3 ]"
+# Claude seats (no "model"): a free seat ignores the pace gate and the slot cap; a normal seat keeps both.
+rm -f "$d/seats/"*.json "$d/seats/order"
+for n in c-free c-norm; do echo "{\"seat\":\"$n\",\"kind\":\"lead\",\"repo\":\"/tmp\",\"label\":\"$n\",\"priority\":1,\"pace_max\":0.9,\"env\":[\"HOME\"],\"start\":\"true\"}" > "$d/seats/$n.json"; done
+printf '%s\n' 'c-free free' 'c-norm' > "$d/seats/order"
+crun() { PATH=$d/bin:$PATH WAKER_SESSIONS=1 WAKER_SEATS=$d/seats WAKER_BUDGET=$d/budget WAKER_READY_CMD=$d/ready.sh WAKER_ALIVE_CMD=false WAKER_METER_CMD="echo 0.5 $1" WAKER_SESSION_CMD="echo 0.1" WAKER_CLAUDE_SLOTS=$2 "$B/waker" 2>&1; }
+out=$(crun 1.5 2)
+ck "over pace: a free Claude seat starts, a normal one is held" "grep -q 'seat=c-free started' <<<\"\$out\" && grep -q 'seat=c-norm budget-stop.*pace' <<<\"\$out\""
+out=$(crun 0.5 0)
+ck "no slots: a free Claude seat starts, a normal one waits" "grep -q 'seat=c-free started' <<<\"\$out\" && grep -q 'seat=c-norm no-slot' <<<\"\$out\""
+# A Claude seat hosted in herdr ("host":"herdr"): herdr seam (nudge), Claude gates kept unless the seat is infra, and a pi agent
+# still holding its name is alive only while it works.
+mkdir -p "$d/kind"; rm -f "$d/seats/"*.json "$d/sent"
+for n in h-infra h-norm; do echo "{\"seat\":\"$n\",\"kind\":\"lead\",\"host\":\"herdr\",\"repo\":\"/tmp\",\"label\":\"$n\",\"priority\":1,\"pace_max\":0.9,\"env\":[\"HOME\"],\"start\":\"true\"}" > "$d/seats/$n.json"; done
+printf '%s\n' 'h-infra infra' 'h-norm' > "$d/seats/order"
+hrun() { PATH=$d/bin:$PATH WAKER_SESSIONS=1 WAKER_SEATS=$d/seats WAKER_BUDGET=$d/budget WAKER_READY_CMD=$d/ready.sh WAKER_METER_CMD="echo 0.5 1.5" WAKER_SESSION_CMD="echo 0.1" "$B/waker" 2>&1; }
+echo claude > "$d/kind/h-infra"; echo claude > "$d/kind/h-norm"; echo idle > "$d/status/h-infra"; echo idle > "$d/status/h-norm"
+out=$(hrun)
+ck "herdr-hosted Claude seat is nudged through herdr, even over pace, when infra" "grep -q 'seat=h-infra nudged' <<<\"\$out\" && grep -q h-infra $d/sent"
+echo pi > "$d/kind/h-infra"; echo pi > "$d/kind/h-norm"; echo working > "$d/status/h-infra"
+out=$(hrun)
+ck "a working pi agent holding the name keeps the seat alive" "grep -q 'seat=h-infra running' <<<\"\$out\""
+ck "an idle pi agent holding the name is dead: the infra seat is started over pace; cloud seats are not capped, so the normal one is held by the pace gate" "echo idle > $d/status/h-infra; out=\$(hrun); grep -q 'seat=h-infra started' <<<\"\$out\" && grep -q 'seat=h-norm budget-stop.*pace' <<<\"\$out\""
+# seat-alive.sh: a pi agent keeps a Claude seat alive only while it works; a pi seat stays alive while the agent exists.
+echo '{"seat":"p-lead","model":"pi"}' > "$d/seats/p-lead.json"; echo '{"seat":"c-free"}' > "$d/seats/c-free.json"; echo '{"seat":"c-norm"}' > "$d/seats/c-norm.json"
+alive() { PATH=$d/bin:$PATH WAKER_SEATS=$d/seats bash "$HOME/vault/director/scripts/seat-alive.sh" "$1"; }
+echo working > "$d/status/c-free"; echo idle > "$d/status/p-lead"; rm -f "$d/status/c-norm"
+ck "alive: Claude seat with a working pi agent" "alive c-free"
+echo idle > "$d/status/c-free"
+ck "dead: Claude seat whose pi agent is idle" "! alive c-free"
+ck "dead: Claude seat with no agent" "! alive c-norm"
+ck "alive: pi seat with an idle agent" "alive p-lead"
+rm -rf "$d"; exit $fail
