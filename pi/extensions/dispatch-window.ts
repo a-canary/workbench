@@ -3,15 +3,13 @@
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { windowBlock } from "./dispatch-window-check.ts";
 
-const SCRIPT = `${process.env.HOME}/vault/director/scripts/dispatch-window.sh`;
-
 export default function (pi: ExtensionAPI) {
+  // read per call: the test points DISPATCH_WINDOW_SCRIPT at a fixture
+  const script = () => process.env.DISPATCH_WINDOW_SCRIPT ?? `${process.env.HOME}/vault/director/scripts/dispatch-window.sh`;
   pi.on("tool_call", async (event, ctx) => {
-    const tool = (event as any).toolName ?? (event as any).tool;
-    const r = windowBlock(String(tool), { script: SCRIPT, env: process.env });
+    const r = windowBlock(event.toolName, { script: script(), env: process.env });
     if (!r) return;
     if (ctx.hasUI) ctx.ui.notify(r, "error");
-    (event as any).cancelled = true;
     return { block: true, reason: r };
   });
 }

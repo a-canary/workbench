@@ -49,3 +49,29 @@ test("the operator's LANE_WINDOW_OVERRIDE lets a dispatch through inside the win
 test("a missing script means the rule was stood down: allow, never crash", () => {
   expect(windowBlock("bg_run", { script: "/nonexistent/dispatch-window.sh", env: env(inside) })).toBeNull();
 });
+
+test("a script that blocks without the expected words still yields a reason naming the window", () => {
+  const d = mkdtempSync(join(tmpdir(), "dw-odd-"));
+  writeFileSync(join(d, "w.sh"), "#!/bin/sh\nexit 1\n");
+  const r = windowBlock("bg_run", { script: join(d, "w.sh"), env: env(inside) });
+  expect(r).toContain("trading-cycle lane window");
+  expect(r).toContain("LANE_WINDOW_OVERRIDE");
+});
+
+test("the extension wires the guard into pi's tool_call event (event.toolName, { block, reason })", async () => {
+  const handlers: Record<string, Function> = {};
+  const pi = { on: (name: string, fn: Function) => { handlers[name] = fn; } };
+  const saved = { ...process.env };
+  Object.assign(process.env, { DISPATCH_WINDOW_SCRIPT: script, PATH: `${inside}:${process.env.PATH}` });
+  delete process.env.LANE_WINDOW_OVERRIDE;
+  try {
+    (await import("./dispatch-window.ts")).default(pi as any);
+    const ctx = { hasUI: false, ui: { notify() {} } };
+    const blocked = await handlers.tool_call({ toolName: "bg_pi_task", input: {} }, ctx);
+    expect(blocked?.block).toBe(true);
+    expect(blocked?.reason).toContain("0705");
+    expect(await handlers.tool_call({ toolName: "bash", input: {} }, ctx)).toBeUndefined();
+  } finally {
+    process.env = saved;
+  }
+});
