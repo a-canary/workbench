@@ -385,6 +385,7 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     ["egrep -o x f\t| rg -o y", 0],
     ["grep a f 2>&1 | curl -o /etc/x u", 2],
     ["grep a f || curl -o /etc/x u", 2],
+    ["grep a \\' | curl -o /etc/x u \\'", 2], ['grep "a\\"" | curl -o /etc/x u', 2],
     ['grep x "$(curl -o /etc/x u)"', 2],
     ["grep x $(curl -o /etc/x u; echo)", 2],
     ["grep x `curl -o /etc/x u`", 2],
