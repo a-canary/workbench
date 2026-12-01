@@ -6,9 +6,9 @@
 // There is deliberately no second allowlist anywhere else in the repo.
 
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 export interface LaneOpts {
   /** ledger db to consult for human-gate approvals; missing file = no approvals */
@@ -20,6 +20,13 @@ export interface LaneOpts {
   /** directory relative targets resolve against; default process.cwd(). Only
    *  honoured when it is itself in-lane. */
   base?: string;
+  /** the final component may be acted on itself (mv/ln/cp onto a symlink):
+   *  the target must pass both with and without following it */
+  noFollow?: boolean;
+  /** the seat doing the write (WAKER_SEAT); when set, ownership.tsv is enforced */
+  seat?: string;
+  /** path to ownership.tsv; default ~/vault/director/ownership.tsv (repos-ztdrt) */
+  ownershipMap?: string;
 }
 
 export type LaneVerdict = { ok: true } | { ok: false; reason: string };
@@ -83,8 +90,73 @@ function hasUnexpandedVar(p: string): boolean {
 function toAbs(target: string, home: string, base?: string): string | null {
   if (hasUnexpandedVar(target) || hasForeignTilde(target)) return null;
   const e = expandHome(target, home);
-  if (isAbsolute(e)) return resolve(e);
-  return base === undefined ? null : resolve(base, e);
+  // Not normalised: `..` must be applied after symlinks are followed (canon).
+  if (isAbsolute(e)) return e;
+  return base === undefined ? null : `${base}/${e}`;
+}
+
+/**
+ * Physical form of an absolute path, as the kernel would walk it. ~/repos etc.
+ * are symlinks into /mnt/fast, so both sides of every lane comparison go
+ * through this (repos-w2vvr.1). Component walk over a real prefix: `..` is the
+ * real parent (never a textual collapse past a symlink), a symlink (dangling or
+ * not) splices its target in front of the remaining components, and a missing
+ * component is appended as-is. Throws past 40 links: the caller fails closed.
+ */
+function canon(abs: string): string {
+  let comps = abs.split("/");
+  let real = "/";
+  let links = 0;
+  while (comps.length > 0) {
+    const c = comps.shift() as string;
+    if (c === "" || c === ".") continue;
+    if (c === "..") {
+      real = dirname(real);
+      continue;
+    }
+    const next = join(real, c);
+    // procfs magic links (/proc/self/cwd, /dev/fd -> /proc/self/fd) resolve
+    // as the checker process, not the shell: any walk into /proc is
+    // unresolvable, so the caller blocks.
+    if (next === "/proc" || next.startsWith("/proc/")) throw new Error(`procfs path ${next}`);
+    let isLink = false;
+    try {
+      isLink = lstatSync(next).isSymbolicLink();
+    } catch (e) {
+      // missing: nothing beyond exists, keep walking textually. Any other
+      // error (EACCES, ELOOP...) is unresolvable: rethrow, the caller blocks.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+    }
+    if (isLink) {
+      if (++links > 40) throw new Error(`symlink chain too deep at ${next}`);
+      const t = readlinkSync(next);
+      if (t.startsWith("/")) real = "/";
+      comps = [...t.split("/"), ...comps];
+      continue;
+    }
+    real = next;
+  }
+  return real;
+}
+
+/** canon, or null when the path cannot be resolved (callers fail closed). */
+function safeCanon(p: string | null): string | null {
+  try {
+    return p === null ? null : canon(p);
+  } catch {
+    return null;
+  }
+}
+
+/** Parent canonicalised, last component kept as-is (the link itself). */
+function canonNoFollow(p: string | null): string | null {
+  if (p === null) return null;
+  const parts = p.split("/").filter((c) => c !== "" && c !== ".");
+  const last = parts[parts.length - 1];
+  if (last === undefined || last === "..") return safeCanon(p);
+  const parent = safeCanon("/" + parts.slice(0, -1).join("/"));
+  return parent === null ? null : join(parent, last);
 }
 
 /** Boundary-safe prefix match: /a/b matches /a/b and /a/b/c, not /a/bc. */
@@ -137,19 +209,30 @@ function oneLine(e: unknown): string {
 function inLane(abs: string, home: string, opts: LaneOpts, ledger?: { error?: string }): boolean {
   for (const p of ALLOW_PREFIXES) {
     const prefixAbs = toAbs(p.replace(/\/\*+$/, ""), home);
-    if (prefixAbs !== null && underPrefix(abs, prefixAbs)) return true;
+    const real = safeCanon(prefixAbs);
+    if (real !== null && underPrefix(abs, real)) return true;
   }
   if (opts.db) {
     const { prefixes, error } = approvedPrefixes(opts.db, home);
     if (error && ledger) ledger.error = error;
     for (const prefix of prefixes) {
-      if (underPrefix(abs, prefix)) return true;
+      const real = safeCanon(prefix);
+      if (real !== null && underPrefix(abs, real)) return true;
     }
   }
   return false;
 }
 
 export function checkWritePath(target: string, opts: LaneOpts = {}): LaneVerdict {
+  if (opts.noFollow) {
+    const followed = checkWritePath(target, { ...opts, noFollow: false });
+    if (!followed.ok) return followed;
+    return checkOne(target, opts, true);
+  }
+  return checkOne(target, opts, false);
+}
+
+function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdict {
   const home = opts.home ?? homedir();
 
   // A relative target is only as trustworthy as the directory it resolves
@@ -158,14 +241,17 @@ export function checkWritePath(target: string, opts: LaneOpts = {}): LaneVerdict
   // manufacture an in-lane-looking path. So: resolve against cwd only when cwd
   // itself passes the lane check.
   const base = opts.base ?? process.cwd();
-  const baseAbs = toAbs(base, home);
+  const baseAbs = safeCanon(toAbs(base, home));
   const baseInLane = baseAbs !== null && inLane(baseAbs, home, opts);
-  const abs = toAbs(target, home, baseInLane ? baseAbs : undefined);
+  const rawAbs = toAbs(target, home, baseInLane ? baseAbs : undefined);
+  const abs = noFollow ? canonNoFollow(rawAbs) : safeCanon(rawAbs);
   if (abs === null) {
     const why = hasUnexpandedVar(target)
       ? "it still carries unexpanded shell syntax ($ or backtick), which the gate cannot resolve"
       : hasForeignTilde(target)
       ? "it is a ~user path, whose home the gate cannot resolve"
+      : rawAbs !== null
+      ? "it cannot be resolved (symlink chain too deep or unreadable)"
       : `it is relative and the directory it would resolve against (${base}) is itself outside the lane`;
     return {
       ok: false,
@@ -176,8 +262,12 @@ export function checkWritePath(target: string, opts: LaneOpts = {}): LaneVerdict
   // The ledger (a lane target) is bookie-only — invariant 2. Protected:
   // the canonical ~/vault/ledger.db plus whatever db this check was told to
   // consult (--db / LEDGER_DB). Any other .db follows the plain allowlist.
-  const consultedDb = opts.db ? resolve(expandHome(opts.db, home)) : undefined;
-  if (abs === join(home, "vault", "ledger.db") || abs === consultedDb) {
+  const consultedDb = opts.db ? safeCanon(resolve(expandHome(opts.db, home))) : undefined;
+  const ledger = safeCanon(join(home, "vault", "ledger.db"));
+  if (ledger === null || consultedDb === null) {
+    return { ok: false, reason: `write-lane violation: the ledger path cannot be resolved, so ${abs} cannot be told apart from it. ` + allowlistHint() };
+  }
+  if (abs === ledger || abs === consultedDb) {
     if (opts.viaBookie) return { ok: true };
     return {
       ok: false,
@@ -185,20 +275,83 @@ export function checkWritePath(target: string, opts: LaneOpts = {}): LaneVerdict
     };
   }
 
-  const ledger: { error?: string } = {};
-  if (inLane(abs, home, opts, ledger)) return { ok: true };
-
-  if (ledger.error && opts.db) {
+  const approvals: { error?: string } = {};
+  if (!inLane(abs, home, opts, approvals)) {
+    if (approvals.error && opts.db) {
+      return {
+        ok: false,
+        reason: `write-lane violation: ${abs} is outside the write-lane allowlist, and the approvals ledger ${resolve(expandHome(opts.db, home))} is unreadable (${approvals.error}), so no lane-approve unlock can apply. Restore the ledger by hand (operator), then retry.`,
+      };
+    }
     return {
       ok: false,
-      reason: `write-lane violation: ${abs} is outside the write-lane allowlist, and the approvals ledger ${resolve(expandHome(opts.db, home))} is unreadable (${ledger.error}), so no lane-approve unlock can apply. Restore the ledger by hand (operator), then retry.`,
+      reason: `write-lane violation: ${abs} is outside the write-lane allowlist [${ALLOWLIST_DISPLAY.join(", ")}]. ` + allowlistHint(),
     };
   }
 
-  return {
-    ok: false,
-    reason: `write-lane violation: ${abs} is outside the write-lane allowlist [${ALLOWLIST_DISPLAY.join(", ")}]. ` + allowlistHint(),
-  };
+  // Seat-aware ownership check (repos-ztdrt). Only applies to paths under ~/repos.
+  if (opts.seat) {
+    const ownerV = checkOwnership(abs, home, opts.seat, opts.ownershipMap);
+    if (!ownerV.ok) return ownerV;
+  }
+
+  return { ok: true };
+}
+
+// --- seat-aware ownership (repos-ztdrt) ---
+// ownership.tsv: repo path prefix (relative to ~/repos) <TAB> owning seat.
+// A seat may not write to a path owned by another seat. No seat (operator) passes.
+
+function checkOwnership(abs: string, home: string, seat: string, mapPath?: string): LaneVerdict {
+  const map = mapPath ?? join(home, "vault", "director", "ownership.tsv");
+  if (!existsSync(map)) return { ok: true };
+
+  // Resolve the path relative to ~/repos to match against the map's prefixes.
+  const reposDir = safeCanon(join(home, "repos"));
+  if (reposDir === null) {
+    return { ok: false, reason: `ownership check: ~/repos cannot be resolved, so ${abs} cannot be checked. ` + allowlistHint() };
+  }
+  if (!abs.startsWith(reposDir + "/") && abs !== reposDir) return { ok: true }; // not under ~/repos
+  const rel = abs.slice(reposDir.length + 1); // strip ~/repos/
+
+  const lines = readFileSync(map, "utf8").split("\n");
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const tab = trimmed.indexOf("\t");
+    if (tab < 0) continue;
+    const prefix = trimmed.slice(0, tab);
+    const owner = trimmed.slice(tab + 1).trim();
+
+    // Boundary-safe prefix match: "rd-director/bin/jobs" matches itself and subpaths,
+    // but not "rd-director/bin/jobs-backup". Directory prefixes end in "/".
+    const isDirPrefix = prefix.endsWith("/");
+    if (isDirPrefix) {
+      if (rel === prefix || rel.startsWith(prefix)) {
+        if (owner !== seat) {
+          return {
+            ok: false,
+            reason: `ownership violation: ${rel} is owned by ${owner}, you are ${seat}. ` +
+              `File a bead for ${owner} (bd create ... --assignee ${owner}) with the change you want and why; do not edit it yourself. ` +
+              `Org chart: ~/vault/director/org-chart.md`,
+          };
+        }
+      }
+    } else {
+      // Exact file match or subpath (prefix + /)
+      if (rel === prefix || rel.startsWith(prefix + "/")) {
+        if (owner !== seat) {
+          return {
+            ok: false,
+            reason: `ownership violation: ${rel} is owned by ${owner}, you are ${seat}. ` +
+              `File a bead for ${owner} (bd create ... --assignee ${owner}) with the change you want and why; do not edit it yourself. ` +
+              `Org chart: ~/vault/director/org-chart.md`,
+          };
+        }
+      }
+    }
+  }
+  return { ok: true };
 }
 
 function allowlistHint(): string {
@@ -219,19 +372,26 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   let db: string | undefined;
   let base: string | undefined;
+  let noFollow = false;
+  let seat: string | undefined;
+  let ownershipMap: string | undefined;
   const targets: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--db") db = argv[++i];
+    if (argv[i] === "--") { targets.push(...argv.slice(i + 1)); break; } // after --, a target named like a flag is a target
+    else if (argv[i] === "--db") db = argv[++i];
     else if (argv[i] === "--base") base = argv[++i];
+    else if (argv[i] === "--nofollow") noFollow = true;
+    else if (argv[i] === "--seat") seat = argv[++i];
+    else if (argv[i] === "--ownership-map") ownershipMap = argv[++i];
     else targets.push(argv[i]);
   }
   if (targets.length === 0) {
-    console.error("usage: bun src/policy/check.ts [--db <ledger>] [--base <dir>] <target>...");
+    console.error("usage: bun src/policy/check.ts [--db <ledger>] [--base <dir>] [--seat <seat>] [--ownership-map <tsv>] <target>...");
     process.exit(2);
   }
   let failed = false;
   for (const t of targets) {
-    const v = checkWritePath(t, { db, base });
+    const v = checkWritePath(t, { db, base, seat, ownershipMap, noFollow });
     if (!v.ok) {
       console.error(`LANE_BLOCKED ${t}: ${v.reason}`);
       failed = true;

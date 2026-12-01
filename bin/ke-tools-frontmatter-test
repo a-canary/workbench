@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# ke-tools-frontmatter-test — hermetic: every frontmatter block pi/extensions/ke-tools.ts writes is valid YAML that
+# reads back to the same values, through a real YAML parser and through the extension's own reader, and an update
+# changes only the updated: line.
+# The two helpers are cut out of the extension by name, because the file itself imports the pi runtime.
+set -u
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+ext=$here/../pi/extensions/ke-tools.ts
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ke-tools-test.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+
+{
+  sed -n '/^function parseFrontmatter/,/^function today/p' "$ext" | sed '$d'
+  cat <<'EOF'
+const cases = ["`ssh -F x` runs it", "**bold** start", "> quote", "\"quoted phrase\" then more", "plain words",
+  "a: b # c [d] {e}", "back\\slash \"q\"", "true", "123", "- dash", "@at", "%pct", "'single' x", "| pipe",
+  "trailing space ", "[looks like a list]", "ünï ✓"];
+let fails = 0;
+const check = (name: string, ok: boolean, got?: unknown) => {
+  if (ok) return;
+  fails++;
+  console.log(`FAIL  ${name}: ${JSON.stringify(got)}`);
+};
+for (const c of cases) {
+  const fm = { title: c, created: "2026-11-23", tags: ["a\"b", "c, d"], aliases: [], summary: c, visibility: "private" };
+  const text = formatFrontmatter(fm) + "\nbody\n";
+  let y: any = null;
+  try { y = Bun.YAML.parse(text.split("---\n")[1]); } catch (e) { check(`yaml parses: ${c}`, false, String(e).split("\n")[0]); continue; }
+  check(`yaml round trip: ${c}`, y.title === c && y.summary === c && y.tags[0] === "a\"b" && y.tags[1] === "c, d" && y.visibility === "private" && Array.isArray(y.aliases), y);
+  // The update path: read with the extension's own reader, write again, and nothing may drift.
+  const once = parseFrontmatter(text).data;
+  check(`own reader: ${c}`, once.title === c && once.summary === c && once.tags[1] === "c, d", once);
+  check(`second write is identical: ${c}`, formatFrontmatter(once) === formatFrontmatter(fm), formatFrontmatter(once));
+}
+// Notes written by other tools stay readable: single quotes, and a flow list without quotes.
+const other = parseFrontmatter("---\ntitle: 'it''s here'\ntags: [a, b]\ncreated: 2026-11-20\n---\nbody\n").data;
+check("single-quoted value", other.title === "it's here", other.title);
+check("bare flow list", Array.isArray(other.tags) && other.tags.join("|") === "a|b", other.tags);
+check("date stays plain", formatFrontmatter(other).includes("\ncreated: 2026-11-20\n"), formatFrontmatter(other));
+// An update keeps frontmatter this reader cannot parse: block-list tags and a folded summary survive byte for byte.
+const cli = "---\ntitle: x\ntags:\n  - a\n  - b\nsummary: >-\n  long text: with a colon\n  second line\nupdated: 2026-01-01\n---\n";
+const touched = touchFrontmatter(cli + "\n# x\n\nold body\n", "2026-11-23");
+check("update keeps unparsed frontmatter", touched === cli.replace("updated: 2026-01-01", "updated: 2026-11-23"), touched);
+check("update adds a missing updated line", touchFrontmatter("---\ntitle: x\n---\nb\n", "2026-11-23") === "---\ntitle: x\nupdated: 2026-11-23\n---\n");
+check("no frontmatter falls back", touchFrontmatter("no frontmatter\n", "2026-11-23") === null);
+console.log(fails === 0 ? `PASS  ${cases.length} values round trip` : `${fails} failed`);
+process.exit(fails === 0 ? 0 : 1);
+EOF
+} >"$tmp/t.ts"
+
+fails=0
+bun "$tmp/t.ts" || fails=1
+# The knowledge CLI is called without a shell, so a query holding a backtick or $( ) is never executed.
+if grep -q 'execFileSync(KE_BIN, args' "$ext" && ! grep -qE '\bexecSync\b' "$ext"; then echo "PASS  ke is run without a shell"; else echo "FAIL  ke is run through a shell"; fails=1; fi
+if [ "$(grep -cE '/home/[a-z]' "$ext")" = 0 ]; then echo "PASS  no absolute home paths"; else echo "FAIL  absolute home path in extension"; fails=1; fi
+
+[ "$fails" = 0 ] && echo "ke-tools-frontmatter-test: all pass" || { echo "ke-tools-frontmatter-test: FAILED"; exit 1; }
