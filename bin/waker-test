@@ -126,10 +126,10 @@ world; ready ndv ndv-12; touch "$W/alive/ndv"; tick
 has "4 ndv running" "$W/out" "seat=ndv running"
 check "4 nothing started" "$(started)" ""
 
-# 5. hard budget stop, per seat: pace 0.95 stops stack (0.9) but not trading (1.0) or ndv (1.1)
+# 5. no budget stop (repos-a875i): pace past pace_max no longer stops a seat; all three start
 world; echo "0.50 0.95" >"$W/meter"; ready trading t-1; ready ndv n-1; ready stack s-1; tick WAKER_CLAUDE_SLOTS=3
-pre "5 stack stopped" "$W/out" "seat=stack budget-stop bead=s-1 pace "
-check "5 the other two started" "$(started)" "ndv n-1,trading t-1,"
+pre "5 stack starts over pace" "$W/out" "seat=stack started bead=s-1"
+check "5 all three started" "$(started)" "ndv n-1,stack s-1,trading t-1,"
 
 # 6. use at 90% stops every seat, whatever the pace
 world; echo "0.90 0.10" >"$W/meter"; ready trading t-1; tick
