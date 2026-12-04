@@ -406,11 +406,11 @@ profiled() { sort "$W/profiled" 2>/dev/null | tr '\n' ',' ; }
 # 34. over pace, ready bead is P0: the seat starts anyway
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-0; mkdir -p "$W/prio"; echo 0 >"$W/prio/s-0"; ptick
 has "34 P0 starts over pace" "$W/out" "seat=stack started bead=s-0"
-# 35. over pace, P1 bead (or unreadable priority): budget-stop as before
+# 35. over pace, P1 bead (or unreadable priority): no budget stop (repos-a875i); the seat starts
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-1; mkdir -p "$W/prio"; echo 1 >"$W/prio/s-1"; ptick
-pre "35 P1 stopped over pace" "$W/out" "seat=stack budget-stop bead=s-1 pace "
+has "35 P1 starts over pace" "$W/out" "seat=stack started bead=s-1"
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-1; ptick
-pre "35 unreadable priority stopped" "$W/out" "seat=stack budget-stop bead=s-1 pace "
+has "35 unreadable priority starts over pace" "$W/out" "seat=stack started bead=s-1"
 # 36. a live idle seat over pace is nudged only for P0
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-1; live_idle stack; mkdir -p "$W/prio"; echo 1 >"$W/prio/s-1"; ptick
 has "36 P1 not nudged over pace: halted, not running (repos-1o8pn)" "$W/out" "seat=stack halted bead=s-1"
