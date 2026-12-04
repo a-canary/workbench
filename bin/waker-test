@@ -131,10 +131,10 @@ world; echo "0.50 0.95" >"$W/meter"; ready trading t-1; ready ndv n-1; ready sta
 pre "5 stack starts over pace" "$W/out" "seat=stack started bead=s-1"
 check "5 all three started" "$(started)" "ndv n-1,stack s-1,trading t-1,"
 
-# 6. use at 90% stops every seat, whatever the pace
+# 6. use at 90% no longer stops anything (budget gate retired, repos-a875i)
 world; echo "0.90 0.10" >"$W/meter"; ready trading t-1; tick
-pre "6 trading stopped at 90%" "$W/out" "seat=trading budget-stop bead=t-1 use "
-check "6 nothing started" "$(started)" ""
+has "6 trading starts at 90% use" "$W/out" "seat=trading started bead=t-1"
+check "6 trading started" "$(started)" "trading t-1,"
 
 # 7. unreadable meter fails closed
 world; echo "? ?" >"$W/meter"; ready trading t-1; tick
