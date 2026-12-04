@@ -68,7 +68,7 @@ ck "herdr-hosted Claude seat is nudged through herdr, even over pace, when infra
 echo pi > "$d/kind/h-infra"; echo pi > "$d/kind/h-norm"; echo working > "$d/status/h-infra"
 out=$(hrun)
 ck "a working pi agent holding the name keeps the seat alive" "grep -q 'seat=h-infra running' <<<\"\$out\""
-ck "an idle pi agent holding the name is dead: the infra seat is started over pace; cloud seats are not capped, so the normal one is held by the pace gate" "echo idle > $d/status/h-infra; out=\$(hrun); grep -q 'seat=h-infra started' <<<\"\$out\" && grep -q 'seat=h-norm budget-stop.*pace' <<<\"\$out\""
+ck "an idle pi agent holding the name is dead: the infra seat is started; the normal one starts too (no pace gate)" "echo idle > $d/status/h-infra; out=\$(hrun); grep -q 'seat=h-infra started' <<<\"\$out\" && grep -q 'seat=h-norm started' <<<\"\$out\""
 # seat-alive.sh: a pi agent keeps a Claude seat alive only while it works; a pi seat stays alive while the agent exists.
 echo '{"seat":"p-lead","model":"pi"}' > "$d/seats/p-lead.json"; echo '{"seat":"c-free"}' > "$d/seats/c-free.json"; echo '{"seat":"c-norm"}' > "$d/seats/c-norm.json"
 alive() { PATH=$d/bin:$PATH WAKER_SEATS=$d/seats bash "$HOME/vault/director/scripts/seat-alive.sh" "$1"; }
