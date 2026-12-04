@@ -9,9 +9,8 @@
 #                and ready when work arrives (operator 2026-11-19, repos-h0x50)
 #   running      the seat already has a live session; nothing started
 #   idle         no ready bead (only printed for seats that are not lead seats, i.e. never printed)
-#   budget-stop  Claude use is at 90% or more, or pace is above the seat's pace_max, or the meter is unreadable
 #   claude-down  the file claude.down exists in the seat folder
-#   no-slot      every Claude slot is taken by seats of higher priority
+#   no-slot      every Claude slot is taken by seats of higher priority, or the WAKER_MAX_ACTIVE cap is reached
 #   bad-seat     the seat file failed validation; it is named, skipped, and never stops the tick
 # Off switch: while <seats>/waker.off exists the tick prints "waker: off" and does nothing else (exit 0).
 #
@@ -126,26 +125,26 @@ world; ready ndv ndv-12; touch "$W/alive/ndv"; tick
 has "4 ndv running" "$W/out" "seat=ndv running"
 check "4 nothing started" "$(started)" ""
 
-# 5. hard budget stop, per seat: pace 0.95 stops stack (0.9) but not trading (1.0) or ndv (1.1)
+# 5. no budget stop (repos-a875i): pace past pace_max no longer stops a seat; all three start
 world; echo "0.50 0.95" >"$W/meter"; ready trading t-1; ready ndv n-1; ready stack s-1; tick WAKER_CLAUDE_SLOTS=3
-pre "5 stack stopped" "$W/out" "seat=stack budget-stop bead=s-1 pace "
-check "5 the other two started" "$(started)" "ndv n-1,trading t-1,"
+pre "5 stack starts over pace" "$W/out" "seat=stack started bead=s-1"
+check "5 all three started" "$(started)" "ndv n-1,stack s-1,trading t-1,"
 
-# 6. use at 90% stops every seat, whatever the pace
+# 6. use at 90% no longer stops anything (budget gate retired, repos-a875i)
 world; echo "0.90 0.10" >"$W/meter"; ready trading t-1; tick
-pre "6 trading stopped at 90%" "$W/out" "seat=trading budget-stop bead=t-1 use "
-check "6 nothing started" "$(started)" ""
+has "6 trading starts at 90% use" "$W/out" "seat=trading started bead=t-1"
+check "6 trading started" "$(started)" "trading t-1,"
 
-# 7. unreadable meter fails closed
+# 7. unreadable meter no longer fails closed (budget gate retired, repos-a875i)
 world; echo "? ?" >"$W/meter"; ready trading t-1; tick
-has "7 meter unreadable" "$W/out" "seat=trading budget-stop bead=t-1 meter unreadable"
-check "7 nothing started" "$(started)" ""
+has "7 meter unreadable: seat still starts" "$W/out" "seat=trading started bead=t-1"
+check "7 trading started" "$(started)" "trading t-1,"
 
-# 8. operator override: ignore-until in the future lifts the pace and use stops; in the past it does nothing
+# 8. operator override: ignore-until is dead weight for starts (budget gate retired, repos-a875i); both start
 world; echo "0.95 3.00" >"$W/meter"; ready trading t-1; echo $(( $(date +%s) + 600 )) >"$W/budget/ignore-until"; tick
 check "8 future override starts" "$(started)" "trading t-1,"
 world; echo "0.95 3.00" >"$W/meter"; ready trading t-1; echo $(( $(date +%s) - 600 )) >"$W/budget/ignore-until"; tick
-check "8 expired override does not" "$(started)" ""
+check "8 expired override also starts (no budget gate)" "$(started)" "trading t-1,"
 
 # 9. strict priority: one slot, three ready seats: the highest priority takes it
 world; ready trading t-1; ready ndv n-1; ready stack s-1; tick WAKER_CLAUDE_SLOTS=1
@@ -158,10 +157,11 @@ world; ready trading t-1; touch "$W/alive/stack"; tick WAKER_CLAUDE_SLOTS=1
 has "10 trading no-slot" "$W/out" "seat=trading no-slot bead=t-1"
 check "10 nothing started" "$(started)" ""
 
-# 11. a seat stopped by budget does not take a slot from a lower-priority seat
+# 11. one slot, two ready seats, no budget stop: the higher-priority seat takes it
 world; echo "0.50 1.05" >"$W/meter"; ready trading t-1; ready ndv n-1; tick WAKER_CLAUDE_SLOTS=1
-pre "11 trading stopped" "$W/out" "seat=trading budget-stop bead=t-1 pace "
-check "11 ndv took the slot" "$(started)" "ndv n-1,"
+has "11 trading started (no budget stop)" "$W/out" "seat=trading started bead=t-1"
+has "11 ndv no-slot" "$W/out" "seat=ndv no-slot bead=n-1"
+check "11 ndv did not start" "$(started)" "trading t-1,"
 
 # 12. claude.down: no Lead starts; the drainer still runs
 world; ready trading t-1; touch "$W/seats/claude.down"; tick
@@ -211,6 +211,10 @@ world; ready trading t-1; ready ndv n-1
 sed -i 's|"start":"[^"]*"|"start":"exit 3"|' "$W/seats/trading.json"; tick
 has "17 start failure named" "$W/out" "seat=trading start-failed bead=t-1 rc=3"
 check "17 ndv still started" "$(started)" "ndv n-1,"
+# the 5th failure in a row is escalated once (a bead by default), and not again on the 6th
+printf '#!/bin/sh\necho "$1 $2 $3" >>"$W/escalated"\n' >"$tmp/bin/esc"; chmod +x "$tmp/bin/esc"
+for _ in 2 3 4 5 6; do tick WAKER_ESCALATE_CMD="$tmp/bin/esc"; done
+check "17 fifth failure escalated once" "$(cat "$W/escalated")" "trading 5 3"
 check "17 exit 0" "$(cat "$W/rc")" 0
 
 # 18. a session the start command leaves running (a tmux server) must not keep the tick lock
@@ -401,11 +405,11 @@ profiled() { sort "$W/profiled" 2>/dev/null | tr '\n' ',' ; }
 # 34. over pace, ready bead is P0: the seat starts anyway
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-0; mkdir -p "$W/prio"; echo 0 >"$W/prio/s-0"; ptick
 has "34 P0 starts over pace" "$W/out" "seat=stack started bead=s-0"
-# 35. over pace, P1 bead (or unreadable priority): budget-stop as before
+# 35. over pace, P1 bead (or unreadable priority): no budget stop (repos-a875i); the seat starts
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-1; mkdir -p "$W/prio"; echo 1 >"$W/prio/s-1"; ptick
-pre "35 P1 stopped over pace" "$W/out" "seat=stack budget-stop bead=s-1 pace "
+has "35 P1 starts over pace" "$W/out" "seat=stack started bead=s-1"
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-1; ptick
-pre "35 unreadable priority stopped" "$W/out" "seat=stack budget-stop bead=s-1 pace "
+has "35 unreadable priority starts over pace" "$W/out" "seat=stack started bead=s-1"
 # 36. a live idle seat over pace is nudged only for P0
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-1; live_idle stack; mkdir -p "$W/prio"; echo 1 >"$W/prio/s-1"; ptick
 has "36 P1 not nudged over pace: halted, not running (repos-1o8pn)" "$W/out" "seat=stack halted bead=s-1"
@@ -413,9 +417,9 @@ world; echo "0.50 0.95" >"$W/meter"; ready stack s-0; live_idle stack; mkdir -p 
 has "36 P0 nudged over pace" "$W/out" "seat=stack nudged bead=s-0"
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-9; live_idle stack; ptick
 has "36 unreadable priority not nudged over pace" "$W/out" "seat=stack halted bead=s-9"
-# 37. use at 90% still stops a P0
+# 37. use at 90% no longer stops a P0 (budget gate retired, repos-a875i)
 world; echo "0.92 0.95" >"$W/meter"; ready stack s-0; mkdir -p "$W/prio"; echo 0 >"$W/prio/s-0"; ptick
-pre "37 P0 stopped at 90% use" "$W/out" "seat=stack budget-stop bead=s-0 use "
+has "37 P0 starts at 90% use" "$W/out" "seat=stack started bead=s-0"
 # 38. the first breach profiles once; later ticks over pace do not; back under pace re-arms it
 # the profile runs detached: wait (up to 3 s) for the stub to have written n lines
 waitprof() { for _ in $(seq 30); do [ "$(wc -l <"$W/profiled" 2>/dev/null || echo 0)" -ge "$1" ] && return; sleep 0.1; done; }
@@ -494,6 +498,24 @@ world; for s in trading ndv; do nonclaude $s; done; touch "$W/alive/trading" "$W
 has "44 live non-Claude seats fill no Claude slot" "$W/out" "seat=stack started bead=s-1"
 world; nonclaude stack; ready stack s-1; live_idle stack; touch "$W/seats/claude.down"; ptick WAKER_SESSION_CMD="echo 0.99"
 has "44 live idle non-Claude seat nudged past session-out and claude.down" "$W/out" "seat=stack nudged bead=s-1"
+
+# 45b. a claim untouched for a day is abandoned: it neither blocks the offer nor earns a stall message
+printf '#!/bin/sh\necho "n-3 2000-01-01T00:00:00Z"\n' >"$tmp/bin/busy-dead"; chmod +x "$tmp/bin/busy-dead"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-dead"
+has "45b abandoned claim: the ready bead is offered" "$W/out" "seat=ndv nudged bead=n-7"
+
+# 45. repos-bn20q: a live idle seat that holds an in_progress bead (background workers) is busy, not nudged
+printf '#!/bin/sh\necho "n-3 $(date -u +%%FT%%TZ)"\n' >"$tmp/bin/busy"; chmod +x "$tmp/bin/busy"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy"
+has "45 holder is busy" "$W/out" "seat=ndv busy holds=n-3"
+check "45 holder not nudged" "$(nudged)" ""
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="true"
+has "45 no held bead: nudged" "$W/out" "seat=ndv nudged bead=n-7"
+# a held bead with no update for 20+ min on a quiet seat: the seat gets the stall check for that bead, not a new offer
+printf '#!/bin/sh\necho "n-3 $(date -u -d "1 hour ago" +%%FT%%TZ)"\n' >"$tmp/bin/busy-old"; chmod +x "$tmp/bin/busy-old"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-old"
+has "45 stalled holder flagged" "$W/out" "seat=ndv stalled holds=n-3"
+check "45 stall check names the held bead" "$(nudged)" "ndv n-3,"
 
 [ $fails = 0 ] && echo "waker-test: PASS" || echo "waker-test: FAIL"
 exit $fails
