@@ -50,7 +50,13 @@ set -u
 
 # Herdr seam functions for nc=1 (pi) seats (repos-9ma8e)
 herdr_alive() {
-    herdr agent get "$1" >/dev/null 2>&1
+    local o
+    o=$(herdr agent get "$1" 2>/dev/null) || return 1
+    [ "$(jq -r '.host // empty' "$SEATS/$1.json" 2>/dev/null)" = herdr ] || return 0
+    # A Claude seat hosted in herdr: a pi agent still holding its name is alive only while it works. Once it is idle the
+    # seat counts as dead, and the launcher closes that pane and starts Claude in its place.
+    [ "$(jq -r '.result.agent.agent // empty' <<<"$o")" = claude ] && return 0
+    [ "$(jq -r '.result.agent.agent_status // empty' <<<"$o")" = working ]
 }
 
 herdr_idle() {
@@ -62,9 +68,14 @@ herdr_idle() {
     esac
 }
 
+# The offer, or (kind=stalled) the stall check for a bead the seat holds with no change in WAKER_HOLD_STALE_S.
+nudge_text() {
+    if [ "$2" = stalled ]; then echo "Waker: you hold bead $1 and nothing has changed on it or in this seat for 20+ min. Report its state (bd comments add $1 ...), release it (bd update $1 --status open), or mark it blocked (bd update $1 --status blocked) with a comment on what it waits on."
+    else echo "Waker: bead $1 is ready and this seat looks idle. Run: bd show $1. Then one of: take it (bd update $1 --status in_progress); waiting on something (bd update $1 --status blocked, and bd comments add $1 with what it waits on); not now (bd defer $1 --until=<time> --reason=<why>); not yours (bd update $1 --assignee <seat>). A reason said only in this session changes nothing: the bead is offered again."; fi
+}
 herdr_nudge() {
     local seat="$1" bead="$2"
-    herdr agent prompt "$seat" "Waker: bead $bead is ready and this seat looks idle. Run: bd show $bead, then take it or say why not." </dev/null 2>&1
+    herdr agent prompt "$seat" "$(nudge_text "$bead" "${3:-}")" </dev/null 2>&1
 }
 
 # R3 stuck detection (repos-9ma8e follow-on): a "working" seat whose pi session jsonl has not
@@ -161,6 +172,8 @@ SEATS="${WAKER_SEATS:-$HOME/vault/director/seats}"
 BUDGET="${WAKER_BUDGET:-$HOME/vault/director/.budget}"
 SLOTS="${WAKER_CLAUDE_SLOTS:-2}"
 case "$SLOTS" in ''|*[!0-9]*) SLOTS=2 ;; esac   # not a count: fall back to the default, never to "no limit"
+MAX_ACTIVE="${WAKER_MAX_ACTIVE:-3}"
+case "$MAX_ACTIVE" in ''|*[!0-9]*|0) MAX_ACTIVE=3 ;; esac   # hard cap on total active seats (all models)
 DRY_RUN=0
 
 # Default seam commands (only used if env vars unset)
@@ -182,9 +195,42 @@ if [ -z "${WAKER_READY_CMD:-}" ]; then
     }
     WAKER_READY_CMD="default_ready"
 fi
+# A live seat that holds an in_progress bead in its queue is busy, even when its prompt looks idle (background workers,
+# subagents): offering it another bead is a false nudge (owner 2026-11-30, repos-bn20q). Prints the held id, or nothing.
+if [ -z "${WAKER_BUSY_CMD:-}" ]; then
+    default_busy() {
+        # a comment does not move updated_at, so the newer of the two is the heartbeat
+        local id at c
+        read -r id at < <(cd "$1" && bd list --status in_progress --label "$2" --assignee "$name" --json --limit 100 | jq -r 'sort_by(.updated_at) | .[-1] // empty | "\(.id) \(.updated_at)"')
+        [ -n "$id" ] || return 0
+        c=$(cd "$1" && bd comments "$id" --json 2>/dev/null | jq -r '.[-1].created_at // empty' 2>/dev/null)
+        [[ "$c" > "$at" ]] && at="$c"
+        echo "$id $at"
+    }
+    WAKER_BUSY_CMD="default_busy"
+fi
+# held_by prints "<id>" (busy) or "<id> stalled" (held, but not updated for WAKER_HOLD_STALE_S, default 1200; the idle
+# check already says the seat's screen has been quiet). ponytail: bead updated_at is the heartbeat; workers that never touch
+# the bead look stalled after 20 min, which costs one check-in message per nudge gap, not a lost turn.
+held_by() {
+    local h id at age
+    h=$($WAKER_BUSY_CMD "$1" "$2" </dev/null 2>/dev/null 9>&-) || h=""
+    read -r id at <<<"$h"
+    [[ $id =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+    age=$(( $(date +%s) - $(date -d "$at" +%s 2>/dev/null || date +%s) ))
+    # ponytail: a claim untouched for a day is abandoned, not held (agents-lead carried ~40 of them, 200+ h old); it
+    # neither blocks an offer nor earns a stall message. Sweeping those claims back to open is a bead, not the waker.
+    [ "$age" -ge 86400 ] && return 0
+    # one stall message per bead per nudge gap: without the stamp a herdr seat got it every tick (controller, 11-30)
+    local f="$BUDGET/stall.$id"
+    if [ "$age" -ge "${WAKER_HOLD_STALE_S:-1200}" ] && ! { [ -f "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt "$NUDGE_GAP_S" ]; }; then
+        [ "$DRY_RUN" -eq 1 ] || touch "$f"; echo "$id stalled"
+    else echo "$id"; fi
+}
 if [ -z "${WAKER_ALIVE_CMD:-}" ]; then
     default_alive() {
-        tmux has-session -t "=$1"
+        # a session started by hand (no tmux) counts too, so the waker never doubles a seat's --remote-control name
+        tmux has-session -t "=$1" || pgrep -f "claude .*--remote-control '?$1'?( |\$)" >/dev/null
     }
     WAKER_ALIVE_CMD="default_alive"
 fi
@@ -215,7 +261,7 @@ if [ -z "${WAKER_NUDGE_CMD:-}" ]; then
     default_nudge() {
         local seat="$1" bead="$2"
         # Text and Enter must be separate calls: one call looks like a paste and is never submitted.
-        tmux send-keys -t "=$seat:" -l "Waker: bead $bead is ready and this seat looks idle. Run: bd show $bead, then take it or say why not." || return $?
+        tmux send-keys -t "=$seat:" -l "$(nudge_text "$bead" "${3:-}")" || return $?
         sleep 0.3
         tmux send-keys -t "=$seat:" Enter
     }
@@ -371,13 +417,94 @@ for file in "$SEATS"/*.json; do
     label=$(jq -r '.label' "$file")
     env_json=$(jq -r '.env | join(",")' "$file")
     start=$(jq -r '.start' "$file")
-    nc=$(jq -r 'if (.model // "claude") == "claude" then 0 else 1 end' "$file")
+    # nc=1: the herdr seam (alive, idle, nudge through herdr). A pi seat, or a Claude seat with "host":"herdr" (the infra
+    # managers, operator 2026-11-30). Whether a seat spends Claude budget is its model, read again as cg in the second pass.
+    nc=$(jq -r 'if (.model // "claude") == "claude" and (.host // "tmux") != "herdr" then 0 else 1 end' "$file")
     seats+=("$stem|$priority|$pace_max|$nc|$repo|$label|$env_json|$start")
 done
 
-# Sort seats by priority ascending, then by name
-# Use sort -t'|' -k2,2n -k1,1
-sorted_seats=$(printf '%s\n' "${seats[@]}" | sort -t'|' -k2,2n -k1,1)
+# Sort seats by <seats>/order (one seat per line, first = highest; a seat not listed goes after every listed one, by its
+# priority number, so a new studio's lead lands last), else by priority number, then name. The order file also turns on
+# the one-lead rule below (operator 2026-11-30: inference is serial, so only one lead may be active at a time).
+ONE_LEAD=0; [ -f "$SEATS/order" ] && ONE_LEAD=1
+sorted_seats=$(printf '%s\n' "${seats[@]}" | awk -F'|' -v of="$SEATS/order" '
+    BEGIN { while ((getline l < of) > 0) { sub(/^[ \t]+/, "", l); if (l == "" || l ~ /^#/) continue; split(l, f, /[ \t]+/); if (!(f[1] in r)) r[f[1]] = ++n } }
+    { k = ($1 in r) ? r[$1] : 1000 + $2; print k "|" $0 }' | sort -t'|' -k1,1n -k2,2 | cut -d'|' -f2-)
+
+# One-lead rule: while any lead (pi seat) is working, no other idle lead is nudged or started; the first idle lead in
+# order with a ready bead is woken, then the rest wait. $active names the holder. ponytail: a turn already running
+# is never preempted, so rollout converges as working leads finish; add a pause call if herdr gets one.
+active=""
+# "infra" seats (order file: "<seat> infra"; "free" is the old word) are the infrastructure managers: they run on Claude outside
+# the studios, never held, never the holder.
+# "infra" (owner 2026-11-30): a critical seat, ahead of the studios, that must not rely on what it builds (it runs on
+# claude opus low, failing over to pi v100/fast/<best> or kilo deepseek-4.1-flash high). It still takes the one turn
+# like every seat ("all same count"); is_free only lifts the pace stop and the Claude slot count.
+is_free() { [ "$ONE_LEAD" -eq 1 ] && awk -v n="$1" '$1 == n && ($2 == "infra" || $2 == "free") { f = 1 } END { exit !f }' "$SEATS/order"; }
+# A free Claude seat (controller, inference-lead, agents-lead) runs outside the studios' queue: it is exempt from the pace gate
+# and takes no Claude slot from the studio leads. Hard stops (claude.down, session out, use >= 0.90) still hold it.
+count_slot() { is_free "$1" || used=$((used + 1)); }
+# Session cap (owner 2026-11-30, repos-ltwkv first slice): at most WAKER_SESSIONS (default 4) local-model seats work at
+# once, so the GPU prompt queue stays short; the first idle seats in order with a ready bead take the free places. A
+# cloud-model seat (model "claude") is not counted and not held: the Claude budget gates are its limit. $holders lists
+# the working local seats in order; $active is the lowest of them while the cap is full, else empty.
+# ponytail: counts seats, not the workers a seat starts in-session; those move to beads next (repos-ltwkv).
+CAP="${WAKER_SESSIONS:-4}"; case "$CAP" in ''|*[!0-9]*|0) CAP=4 ;; esac
+holders=()
+local_seat() { [ "$(jq -r '.model // "claude"' "$SEATS/$1.json" 2>/dev/null)" != claude ]; }
+set_active() { active=""; [ "${#holders[@]}" -ge "$CAP" ] && active="${holders[-1]}"; return 0; }
+took() { [ "$ONE_LEAD" -eq 1 ] && local_seat "$1" && { holders+=("$1"); set_active; }; return 0; }
+# Pause (owner 2026-11-30): while <seats>/paused exists no studio seat is nudged or started; infra seats carry on, so
+# one can change the support systems or hold the estate off a known bug. Write who and why into the file; rm resumes.
+held_back() {
+    if [ -f "$SEATS/paused" ] && ! is_free "$1"; then why=paused; return 0; fi
+    [ "$ONE_LEAD" -eq 1 ] && [ -n "$active" ] && local_seat "$1" && { why="behind=$active"; return 0; }
+    return 1
+}
+if [ "$ONE_LEAD" -eq 1 ]; then
+    while IFS= read -r s; do
+        [ -z "$s" ] && continue
+        IFS='|' read -r name _ _ nc _ <<<"$s"
+        [ "$nc" -eq 1 ] || continue
+        local_seat "$name" || continue
+        [ "$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty')" = working ] && holders+=("$name")
+    done <<<"$sorted_seats"
+    set_active
+fi
+
+# A start that keeps failing (ndv-lead: 310 failed respawns in 5.6 h on 11-29, seen by nobody) files one bead at the 5th
+# failure in a row; a good start clears the count. WAKER_ESCALATE_CMD "<cmd> <seat> <count> <rc>" (default: bd create, P1).
+if [ -z "${WAKER_ESCALATE_CMD:-}" ]; then
+    default_escalate() {
+        bd -C "$HOME/repos" create --title="waker: $1 failed to start $2 times in a row (rc=$3)" --description="The waker's start command for seat $1 has failed $2 ticks in a row, last rc=$3. See ~/vault/director/waker.log around $(date -u +%FT%TZ) for the error and the seat's start line in ~/vault/director/seats/$1.json. Check: the next tick logs started or respawned for $1." -p 1 --assignee controller -l controller >/dev/null
+    }
+    WAKER_ESCALATE_CMD="default_escalate"
+fi
+start_failed() {
+    local f="$BUDGET/startfail.$1" n
+    [ "$2" -eq 0 ] && { rm -f "$f"; return 0; }
+    n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
+    [ "$n" -eq 5 ] && { $WAKER_ESCALATE_CMD "$1" "$n" "$2" </dev/null 9>&- && echo "seat=$1 start-escalated fails=$n"; }
+    return 0
+}
+# One turn, by order: a working holder is never preempted, so a seat lower in the order kept the turn for hours while a
+# higher one waited (11-30: trading queued 189 ticks behind ndv, llc, hitl). When the queued seat is ahead of the holder
+# the holder is asked, once per nudge gap, to end its turn. ponytail: an ask, not a pause; herdr has no pause call.
+# WAKER_YIELD_CMD "<cmd> <holder> <waiting seat> <bead>".
+if [ -z "${WAKER_YIELD_CMD:-}" ]; then
+    default_yield() {
+        herdr agent prompt "$1" "Waker: $2 is ahead of you in the wake order and has bead $3 waiting. One seat works at a time: finish the step you are on, write your state to your bead, and end your turn now. You are woken again in order." </dev/null >/dev/null 2>&1
+    }
+    WAKER_YIELD_CMD="default_yield"
+fi
+ask_yield() {
+    local f="$BUDGET/yield.$active"
+    awk -F'|' -v a="$1" -v b="$active" '$1 == a { x = NR } $1 == b { y = NR } END { exit !(x && y && x < y) }' <<<"$sorted_seats" || return 0
+    [ -f "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt "$NUDGE_GAP_S" ] && return 0
+    if [ "$DRY_RUN" -eq 1 ]; then echo "seat=$active would-yield for=$1"; return 0; fi
+    $WAKER_YIELD_CMD "$active" "$1" "$2" 9>&- && { touch "$f"; echo "seat=$active yield-asked for=$1 bead=$2"; }
+    return 0
+}
 
 # Pace breach: profile once per breach, detached; the marker re-arms when pace is back under
 if [ "$override" -eq 0 ] && [ "$meter_ok" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -419,13 +546,30 @@ while IFS= read -r s; do
             if herdr_idle "$name"; then
                 nudge_bead=$($WAKER_READY_CMD "$repo" "$label" </dev/null 2>/dev/null 9>&-) || nudge_bead=""
                 [[ $nudge_bead =~ ^[A-Za-z0-9._-]+$ ]] || nudge_bead=""
+                kind=""
+                if [ -n "$nudge_bead" ] && held=$(held_by "$repo" "$label") && [ -n "$held" ]; then
+                    if [ "${held#* }" = stalled ]; then nudge_bead="${held% *}"; kind=stalled; echo "seat=$name stalled holds=$nudge_bead"
+                    else echo "seat=$name busy holds=$held"; nudge_bead=""; fi
+                fi
             fi
-            if [ -n "$nudge_bead" ] && [ "$DRY_RUN" -eq 1 ]; then
+            if [ -n "$nudge_bead" ] && held_back "$name"; then
+                echo "seat=$name queued bead=$nudge_bead $why"
+                [ "$why" = paused ] || ask_yield "$name" "$nudge_bead"
+                nudge_bead=""; queued=1
+            else queued=0; fi
+            if [ "$queued" -eq 1 ]; then :
+            elif [ -n "$nudge_bead" ] && [ "$DRY_RUN" -eq 1 ]; then
                 echo "seat=$name would-nudge bead=$nudge_bead"
+                took "$name"
+            elif [ -n "$nudge_bead" ] && [ -f "$BUDGET/hnudge.$name.$nudge_bead" ] && [ $(( $(date +%s) - $(stat -c %Y "$BUDGET/hnudge.$name.$nudge_bead") )) -lt "$NUDGE_GAP_S" ]; then
+                # the same bead is offered to a herdr seat once per nudge gap, not every tick (controller, 11-30 19:48Z)
+                echo "seat=$name offered bead=$nudge_bead"
             elif [ -n "$nudge_bead" ]; then
                 rc=0
-                herdr_nudge "$name" "$nudge_bead" || rc=$?
+                herdr_nudge "$name" "$nudge_bead" $kind || rc=$?
                 if [ $rc -eq 0 ]; then
+                    touch "$BUDGET/hnudge.$name.$nudge_bead"
+                    took "$name"
                     echo "seat=$name nudged bead=$nudge_bead"
                 else
                     echo "seat=$name nudge-failed bead=$nudge_bead rc=$rc"
@@ -441,7 +585,7 @@ while IFS= read -r s; do
         nudge_bead=""
         if [ "$session_out" -eq 1 ] && [ "$nc" -eq 0 ]; then
             echo "seat=$name session-out"
-            used=$((used + 1))
+            count_slot "$name"
             running+=("$name")
             continue
         fi
@@ -449,6 +593,14 @@ while IFS= read -r s; do
             nudge_bead=$($WAKER_READY_CMD "$repo" "$label" </dev/null 2>/dev/null 9>&-) || nudge_bead=""
             # the id is typed into a live session: anything but a plain id is dropped
             [[ $nudge_bead =~ ^[A-Za-z0-9._-]+$ ]] || nudge_bead=""
+            kind=""
+            if [ -n "$nudge_bead" ] && held=$(held_by "$repo" "$label") && [ -n "$held" ]; then
+                if [ "${held#* }" = stalled ]; then nudge_bead="${held% *}"; kind=stalled; echo "seat=$name stalled holds=$nudge_bead"
+                else echo "seat=$name busy holds=$held"; nudge_bead=""; fi
+            fi
+            if [ -n "$nudge_bead" ] && [ -f "$SEATS/paused" ] && ! is_free "$name"; then
+                echo "seat=$name queued bead=$nudge_bead paused"; nudge_bead=""
+            fi
         fi
         # Decide whether to nudge
         should_nudge=0
@@ -516,7 +668,7 @@ while IFS= read -r s; do
                 echo "seat=$name would-nudge bead=$nudge_bead"
             else
                 rc=0
-                $WAKER_NUDGE_CMD "$name" "$nudge_bead" </dev/null 2>/dev/null 9>&- || rc=$?
+                $WAKER_NUDGE_CMD "$name" "$nudge_bead" $kind </dev/null 2>/dev/null 9>&- || rc=$?
                 if [ $rc -eq 0 ]; then
                     mkdir -p "$SEATS/.nudge" && date +%s >"$nudge_file"
                     echo "seat=$name nudged bead=$nudge_bead"
@@ -525,7 +677,7 @@ while IFS= read -r s; do
                 fi
             fi
         fi
-        [ "$nc" -eq 1 ] || used=$((used + 1))
+        [ "$nc" -eq 1 ] || count_slot "$name"
         running+=("$name")
     fi
 done <<<"$sorted_seats"
@@ -539,6 +691,11 @@ is_running() {
     return 1
 }
 
+# Global active seat counter (MAX_ACTIVE cap replaces budget gate)
+# Seed from first pass: used = running Claude seats (nc=0), holders = working local seats (nc=1, model!=claude)
+# These sets are disjoint: used counts model=claude seats; holders only has model!=claude seats
+active_count=$((used + ${#holders[@]}))
+
 # Second pass: try to start seats that aren't running
 while IFS= read -r s; do
     [ -z "$s" ] && continue
@@ -547,7 +704,9 @@ while IFS= read -r s; do
         continue
     fi
 
-    if [ "$session_out" -eq 1 ] && [ "$nc" -eq 0 ]; then
+    # cg=1: this seat spends Claude budget, so the Claude gates below hold it (tmux or herdr host alike)
+    cg=$(jq -r 'if (.model // "claude") == "claude" then 1 else 0 end' "$SEATS/$name.json" 2>/dev/null) || cg=$((1 - nc))
+    if [ "$session_out" -eq 1 ] && [ "$cg" -eq 1 ]; then
         echo "seat=$name session-out"
         continue
     fi
@@ -561,38 +720,38 @@ while IFS= read -r s; do
         : # fall through to start below with empty bead
     fi
 
+    # one-lead rule: a started lead runs its intro turn at once, so a dead lead waits for the holder like an idle one
+    if [ "$DRY_RUN" -eq 0 ] && held_back "$name"; then
+        echo "seat=$name queued${bead:+ bead=$bead} $why"
+        [ -n "$bead" ] && [ "$why" != paused ] && ask_yield "$name" "$bead"
+        continue
+    fi
+
     # claude.down
-    if [ "$nc" -eq 0 ] && [ -e "$SEATS/claude.down" ]; then
+    if [ "$cg" -eq 1 ] && [ -e "$SEATS/claude.down" ]; then
         echo "seat=$name claude-down bead=$bead"
         continue
     fi
 
-    # Budget checks (unless overridden)
-    if [ "$override" -eq 0 ] && [ "$nc" -eq 0 ]; then
-        if [ "$meter_ok" -eq 0 ]; then
-            echo "seat=$name budget-stop bead=$bead meter unreadable"
-            continue
-        fi
-        if awk -v a="$util" -v b="0.90" 'BEGIN{exit !(a>=b)}'; then
-            echo "seat=$name budget-stop bead=$bead use $util >= 0.90"
-            continue
-        fi
-        if awk -v a="$pace" -v b="$pace_max" 'BEGIN{exit !(a>b)}' && ! is_p0 "$repo" "$bead"; then
-            echo "seat=$name budget-stop bead=$bead pace $pace > $pace_max"
-            continue
-        fi
-    fi
+    # Budget gate removed (repos-a875i): replaced by MAX_ACTIVE hard cap
 
     # Slot check (only applies to Claude seats with work)
-    if [ "$nc" -eq 0 ] && [ -n "$bead" ] && [ "$used" -ge "$SLOTS" ]; then
+    if [ "$cg" -eq 1 ] && [ -n "$bead" ] && [ "$used" -ge "$SLOTS" ] && ! is_free "$name"; then
         echo "seat=$name no-slot bead=$bead"
+        continue
+    fi
+
+    # MAX_ACTIVE hard cap: limit total active beads across ALL seats
+    if [ -n "$bead" ] && [ "$active_count" -ge "$MAX_ACTIVE" ]; then
+        echo "seat=$name no-slot bead=$bead (max-active $MAX_ACTIVE reached)"
         continue
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
         if [ -n "$bead" ]; then
             echo "seat=$name would-start bead=$bead"
-            used=$((used + 1))
+            count_slot "$name"
+            active_count=$((active_count + 1))
         else
             # Respawn (no bead) does not consume a slot: the seat is alive but not working
             echo "seat=$name would-respawn"
@@ -612,10 +771,13 @@ while IFS= read -r s; do
     rc=0
     # timeout: a start command that hangs would hold the tick lock, and no later tick would run
     ( cd "$repo" && timeout 120 env -i "${vars[@]}" bash -c "$start" </dev/null 9>&- ) || rc=$?
+    start_failed "$name" "$rc"
     if [ $rc -eq 0 ]; then
+        [ "$nc" -eq 1 ] && took "$name"
         if [ -n "$bead" ]; then
             echo "seat=$name started bead=$bead"
-            used=$((used + 1))
+            count_slot "$name"
+            active_count=$((active_count + 1))
         else
             # Respawn (no bead) does not consume a slot: the seat is alive but not working
             echo "seat=$name respawned"
@@ -628,6 +790,8 @@ while IFS= read -r s; do
         fi
     fi
 done <<<"$sorted_seats"
+
+[ "$ONE_LEAD" -eq 1 ] && echo "cap local-sessions=${#holders[@]}/$CAP${holders[*]:+ (${holders[*]})}$([ -f "$SEATS/paused" ] && echo " PAUSED: $(head -c 120 "$SEATS/paused" | tr '\n' ' ')")"
 
 # Drain (unless dry-run)
 if [ "$DRY_RUN" -eq 0 ] && [ -n "$WAKER_DRAIN_CMD" ]; then
