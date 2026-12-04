@@ -47,13 +47,13 @@ rm -f "$d/seats/paused"
 rm -f "$d"/budget/hnudge.*; rm -f "$d/sent" "$d/seats/order"; echo idle > "$d/status/b-lead"; echo idle > "$d/status/f-lead"
 out=$(run)
 ck "no order file: rule off, every idle lead with a bead is nudged" "[ \"\$(grep -c nudged <<<\"\$out\")\" = 3 ]"
-# Claude seats (no "model"): a free seat ignores the pace gate and the slot cap; a normal seat keeps both.
+# Claude seats (no "model"): a free seat ignores the slot cap; no pace gate at all (retired repos-a875i).
 rm -f "$d/seats/"*.json "$d/seats/order"
 for n in c-free c-norm; do echo "{\"seat\":\"$n\",\"kind\":\"lead\",\"repo\":\"/tmp\",\"label\":\"$n\",\"priority\":1,\"pace_max\":0.9,\"env\":[\"HOME\"],\"start\":\"true\"}" > "$d/seats/$n.json"; done
 printf '%s\n' 'c-free free' 'c-norm' > "$d/seats/order"
 crun() { PATH=$d/bin:$PATH WAKER_SESSIONS=1 WAKER_SEATS=$d/seats WAKER_BUDGET=$d/budget WAKER_READY_CMD=$d/ready.sh WAKER_ALIVE_CMD=false WAKER_METER_CMD="echo 0.5 $1" WAKER_SESSION_CMD="echo 0.1" WAKER_CLAUDE_SLOTS=$2 "$B/waker" 2>&1; }
 out=$(crun 1.5 2)
-ck "over pace: a free Claude seat starts, a normal one is held" "grep -q 'seat=c-free started' <<<\"\$out\" && grep -q 'seat=c-norm budget-stop.*pace' <<<\"\$out\""
+ck "over pace: a free seat starts and a normal one starts too (pace gate retired)" "grep -q 'seat=c-free started' <<<\"\$out\" && grep -q 'seat=c-norm started' <<<\"\$out\""
 out=$(crun 0.5 0)
 ck "no slots: a free Claude seat starts, a normal one waits" "grep -q 'seat=c-free started' <<<\"\$out\" && grep -q 'seat=c-norm no-slot' <<<\"\$out\""
 # A Claude seat hosted in herdr ("host":"herdr"): herdr seam (nudge), Claude gates kept unless the seat is infra, and a pi agent
