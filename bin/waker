@@ -172,6 +172,8 @@ SEATS="${WAKER_SEATS:-$HOME/vault/director/seats}"
 BUDGET="${WAKER_BUDGET:-$HOME/vault/director/.budget}"
 SLOTS="${WAKER_CLAUDE_SLOTS:-2}"
 case "$SLOTS" in ''|*[!0-9]*) SLOTS=2 ;; esac   # not a count: fall back to the default, never to "no limit"
+MAX_ACTIVE="${WAKER_MAX_ACTIVE:-3}"
+case "$MAX_ACTIVE" in ''|*[!0-9]*|0) MAX_ACTIVE=3 ;; esac   # hard cap on total active seats (all models)
 DRY_RUN=0
 
 # Default seam commands (only used if env vars unset)
@@ -689,6 +691,9 @@ is_running() {
     return 1
 }
 
+# Global active seat counter (MAX_ACTIVE cap replaces budget gate)
+active_count=0
+
 # Second pass: try to start seats that aren't running
 while IFS= read -r s; do
     [ -z "$s" ] && continue
@@ -726,21 +731,7 @@ while IFS= read -r s; do
         continue
     fi
 
-    # Budget checks (unless overridden)
-    if [ "$override" -eq 0 ] && [ "$cg" -eq 1 ]; then
-        if [ "$meter_ok" -eq 0 ]; then
-            echo "seat=$name budget-stop bead=$bead meter unreadable"
-            continue
-        fi
-        if awk -v a="$util" -v b="0.90" 'BEGIN{exit !(a>=b)}'; then
-            echo "seat=$name budget-stop bead=$bead use $util >= 0.90"
-            continue
-        fi
-        if awk -v a="$pace" -v b="$pace_max" 'BEGIN{exit !(a>b)}' && ! is_free "$name" && ! is_p0 "$repo" "$bead"; then
-            echo "seat=$name budget-stop bead=$bead pace $pace > $pace_max"
-            continue
-        fi
-    fi
+    # Budget gate removed (repos-a875i): replaced by MAX_ACTIVE hard cap
 
     # Slot check (only applies to Claude seats with work)
     if [ "$cg" -eq 1 ] && [ -n "$bead" ] && [ "$used" -ge "$SLOTS" ] && ! is_free "$name"; then
@@ -748,10 +739,17 @@ while IFS= read -r s; do
         continue
     fi
 
+    # MAX_ACTIVE hard cap: limit total active beads across ALL seats
+    if [ -n "$bead" ] && [ "$active_count" -ge "$MAX_ACTIVE" ]; then
+        echo "seat=$name no-slot bead=$bead (max-active $MAX_ACTIVE reached)"
+        continue
+    fi
+
     if [ "$DRY_RUN" -eq 1 ]; then
         if [ -n "$bead" ]; then
             echo "seat=$name would-start bead=$bead"
             count_slot "$name"
+            active_count=$((active_count + 1))
         else
             # Respawn (no bead) does not consume a slot: the seat is alive but not working
             echo "seat=$name would-respawn"
@@ -777,6 +775,7 @@ while IFS= read -r s; do
         if [ -n "$bead" ]; then
             echo "seat=$name started bead=$bead"
             count_slot "$name"
+            active_count=$((active_count + 1))
         else
             # Respawn (no bead) does not consume a slot: the seat is alive but not working
             echo "seat=$name respawned"
