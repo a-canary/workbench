@@ -418,9 +418,9 @@ world; echo "0.50 0.95" >"$W/meter"; ready stack s-0; live_idle stack; mkdir -p 
 has "36 P0 nudged over pace" "$W/out" "seat=stack nudged bead=s-0"
 world; echo "0.50 0.95" >"$W/meter"; ready stack s-9; live_idle stack; ptick
 has "36 unreadable priority not nudged over pace" "$W/out" "seat=stack halted bead=s-9"
-# 37. use at 90% still stops a P0
+# 37. use at 90% no longer stops a P0 (budget gate retired, repos-a875i)
 world; echo "0.92 0.95" >"$W/meter"; ready stack s-0; mkdir -p "$W/prio"; echo 0 >"$W/prio/s-0"; ptick
-pre "37 P0 stopped at 90% use" "$W/out" "seat=stack budget-stop bead=s-0 use "
+has "37 P0 starts at 90% use" "$W/out" "seat=stack started bead=s-0"
 # 38. the first breach profiles once; later ticks over pace do not; back under pace re-arms it
 # the profile runs detached: wait (up to 3 s) for the stub to have written n lines
 waitprof() { for _ in $(seq 30); do [ "$(wc -l <"$W/profiled" 2>/dev/null || echo 0)" -ge "$1" ] && return; sleep 0.1; done; }
