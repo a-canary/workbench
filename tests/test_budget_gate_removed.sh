@@ -46,7 +46,8 @@ jq -r '.5h.util' "$1/meter.json"
 EOF
 chmod +x "$TEST_DIR/session_cmd"
 
-WAKER_BIN="$HOME/.paseo/worktrees/0uqz38je/fix-a875i-waker-retire-meter/bin/waker"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WAKER_BIN="$REPO_ROOT/bin/waker"
 
 OUTPUT=$(WAKER_SEATS="$SEATS" \
 WAKER_BUDGET="$BUDGET" \

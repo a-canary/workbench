@@ -2,11 +2,11 @@
 # waker — one tick of the director's seat waker (control-pane spec section 7).
 #
 # Reads seat files from the seat folder, validates them, and for each lead seat
-# that has a ready bead, starts a Claude session — subject to budget, priority,
-# and slot limits. For a live seat that is idle and has a ready bead, sends one
-# nudge message instead of starting a second session. Prints one line per seat:
+# that has a ready bead, starts a Claude session — subject to priority,
+# slot limits, and the WAKER_MAX_ACTIVE cap. For a live seat that is idle and has a
+# ready bead, sends one nudge message instead of starting a second session. Prints one line per seat:
 #   seat=<name> <verdict> [bead=<id>] [reason]
-# Verdicts: started, running, idle, budget-stop, claude-down, no-slot,
+# Verdicts: started, running, idle, claude-down, no-slot,
 #           bad-seat, drainer, would-start (--dry-run), start-failed,
 #           nudged, would-nudge (--dry-run), nudge-failed, session-out.
 # session-out: the 5h session window is used up; no start, no nudge, even under
@@ -20,6 +20,7 @@
 #   WAKER_SEATS        seat folder
 #   WAKER_BUDGET       folder holding ignore-until
 #   WAKER_CLAUDE_SLOTS max concurrent lead sessions (default 2)
+#   WAKER_MAX_ACTIVE  hard cap on total active seats across ALL seats (all models, default 3)
 #   WAKER_METER_CMD    prints "<util> <pace>" or "? ?" when unreadable
 #   WAKER_READY_CMD    "<cmd> <repo> <label>" prints top ready bead id or nothing
 #   WAKER_ALIVE_CMD    "<cmd> <seat>" exits 0 when seat has a live session
@@ -33,7 +34,7 @@
 #   WAKER_NUDGE_GAP_S  seconds between nudges to same seat (default 1800)
 #   WAKER_DRAIN_CMD    run once at end of tick; "" = none
 #   WAKER_PRIO_CMD     "<cmd> <repo> <bead>" prints the bead's priority (default: bd show --json).
-#                      Over its pace (use under 0.90) a seat still starts or is nudged for a P0 bead
+#                      Over its pace (use under 0.90) a live idle seat is still nudged for a P0 bead
 #                      (priority exactly "0"); anything else, or unreadable, stays halted.
 #   WAKER_PROFILE_CMD  "<cmd> <seat>" runs once per pace breach, not per seat (no override, readable meter,
 #                      not --dry-run). Launched on the first tick where any seat is over its pace_max, with
@@ -442,7 +443,7 @@ active=""
 # like every seat ("all same count"); is_free only lifts the pace stop and the Claude slot count.
 is_free() { [ "$ONE_LEAD" -eq 1 ] && awk -v n="$1" '$1 == n && ($2 == "infra" || $2 == "free") { f = 1 } END { exit !f }' "$SEATS/order"; }
 # A free Claude seat (controller, inference-lead, agents-lead) runs outside the studios' queue: it is exempt from the pace gate
-# and takes no Claude slot from the studio leads. Hard stops (claude.down, session out, use >= 0.90) still hold it.
+# and takes no Claude slot from the studio leads. Hard stops (claude.down, session out) still hold it.
 count_slot() { is_free "$1" || used=$((used + 1)); }
 # Session cap (owner 2026-11-30, repos-ltwkv first slice): at most WAKER_SESSIONS (default 4) local-model seats work at
 # once, so the GPU prompt queue stays short; the first idle seats in order with a ready bead take the free places. A
@@ -691,10 +692,12 @@ is_running() {
     return 1
 }
 
-# Global active seat counter (MAX_ACTIVE cap replaces budget gate)
-# Seed from first pass: used = running Claude seats (nc=0), holders = working local seats (nc=1, model!=claude)
-# These sets are disjoint: used counts model=claude seats; holders only has model!=claude seats
-active_count=$((used + ${#holders[@]}))
+# Global active seat counter (MAX_ACTIVE cap replaces budget gate).
+# Seed with every seat the first pass counted as running ($running): all models, all hosts
+# (tmux or herdr), free/infra and normal seats alike. The old seed (used + holders) skipped
+# free/infra seats, herdr-hosted Claude seats, and local seats when no order file exists
+# (the one-lead rule is off), so the cap undercounted real active seats — count them all instead.
+active_count=${#running[@]}
 
 # Second pass: try to start seats that aren't running
 while IFS= read -r s; do

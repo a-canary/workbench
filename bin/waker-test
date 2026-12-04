@@ -9,9 +9,8 @@
 #                and ready when work arrives (operator 2026-11-19, repos-h0x50)
 #   running      the seat already has a live session; nothing started
 #   idle         no ready bead (only printed for seats that are not lead seats, i.e. never printed)
-#   budget-stop  Claude use is at 90% or more, or pace is above the seat's pace_max, or the meter is unreadable
 #   claude-down  the file claude.down exists in the seat folder
-#   no-slot      every Claude slot is taken by seats of higher priority
+#   no-slot      every Claude slot is taken by seats of higher priority, or the WAKER_MAX_ACTIVE cap is reached
 #   bad-seat     the seat file failed validation; it is named, skipped, and never stops the tick
 # Off switch: while <seats>/waker.off exists the tick prints "waker: off" and does nothing else (exit 0).
 #
