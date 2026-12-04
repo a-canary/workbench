@@ -136,10 +136,10 @@ world; echo "0.90 0.10" >"$W/meter"; ready trading t-1; tick
 has "6 trading starts at 90% use" "$W/out" "seat=trading started bead=t-1"
 check "6 trading started" "$(started)" "trading t-1,"
 
-# 7. unreadable meter fails closed
+# 7. unreadable meter no longer fails closed (budget gate retired, repos-a875i)
 world; echo "? ?" >"$W/meter"; ready trading t-1; tick
-has "7 meter unreadable" "$W/out" "seat=trading budget-stop bead=t-1 meter unreadable"
-check "7 nothing started" "$(started)" ""
+has "7 meter unreadable: seat still starts" "$W/out" "seat=trading started bead=t-1"
+check "7 trading started" "$(started)" "trading t-1,"
 
 # 8. operator override: ignore-until in the future lifts the pace and use stops; in the past it does nothing
 world; echo "0.95 3.00" >"$W/meter"; ready trading t-1; echo $(( $(date +%s) + 600 )) >"$W/budget/ignore-until"; tick
