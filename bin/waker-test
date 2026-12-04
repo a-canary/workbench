@@ -158,10 +158,11 @@ world; ready trading t-1; touch "$W/alive/stack"; tick WAKER_CLAUDE_SLOTS=1
 has "10 trading no-slot" "$W/out" "seat=trading no-slot bead=t-1"
 check "10 nothing started" "$(started)" ""
 
-# 11. a seat stopped by budget does not take a slot from a lower-priority seat
+# 11. one slot, two ready seats, no budget stop: the higher-priority seat takes it
 world; echo "0.50 1.05" >"$W/meter"; ready trading t-1; ready ndv n-1; tick WAKER_CLAUDE_SLOTS=1
-pre "11 trading stopped" "$W/out" "seat=trading budget-stop bead=t-1 pace "
-check "11 ndv took the slot" "$(started)" "ndv n-1,"
+has "11 trading started (no budget stop)" "$W/out" "seat=trading started bead=t-1"
+has "11 ndv no-slot" "$W/out" "seat=ndv no-slot bead=n-1"
+check "11 ndv did not start" "$(started)" "trading t-1,"
 
 # 12. claude.down: no Lead starts; the drainer still runs
 world; ready trading t-1; touch "$W/seats/claude.down"; tick
