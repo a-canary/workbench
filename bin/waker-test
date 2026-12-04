@@ -141,11 +141,11 @@ world; echo "? ?" >"$W/meter"; ready trading t-1; tick
 has "7 meter unreadable: seat still starts" "$W/out" "seat=trading started bead=t-1"
 check "7 trading started" "$(started)" "trading t-1,"
 
-# 8. operator override: ignore-until in the future lifts the pace and use stops; in the past it does nothing
+# 8. operator override: ignore-until is dead weight for starts (budget gate retired, repos-a875i); both start
 world; echo "0.95 3.00" >"$W/meter"; ready trading t-1; echo $(( $(date +%s) + 600 )) >"$W/budget/ignore-until"; tick
 check "8 future override starts" "$(started)" "trading t-1,"
 world; echo "0.95 3.00" >"$W/meter"; ready trading t-1; echo $(( $(date +%s) - 600 )) >"$W/budget/ignore-until"; tick
-check "8 expired override does not" "$(started)" ""
+check "8 expired override also starts (no budget gate)" "$(started)" "trading t-1,"
 
 # 9. strict priority: one slot, three ready seats: the highest priority takes it
 world; ready trading t-1; ready ndv n-1; ready stack s-1; tick WAKER_CLAUDE_SLOTS=1
