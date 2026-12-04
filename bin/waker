@@ -692,7 +692,9 @@ is_running() {
 }
 
 # Global active seat counter (MAX_ACTIVE cap replaces budget gate)
-active_count=0
+# Seed from first pass: used = running Claude seats (nc=0), holders = working local seats (nc=1, model!=claude)
+# These sets are disjoint: used counts model=claude seats; holders only has model!=claude seats
+active_count=$((used + ${#holders[@]}))
 
 # Second pass: try to start seats that aren't running
 while IFS= read -r s; do
