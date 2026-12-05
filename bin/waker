@@ -189,7 +189,7 @@ if [ -z "${WAKER_SESSION_CMD:-}" ]; then
 fi
 if [ -z "${WAKER_READY_CMD:-}" ]; then
     default_ready() {
-        cd "$1" && bd ready --label "$2" --json --limit 1 | jq -r '.[0].id // empty'
+        "${SEAT_READY_CMD:-$HOME/vault/director/scripts/seat-ready.sh}" "$1" "$2"
     }
     WAKER_READY_CMD="default_ready"
 fi
