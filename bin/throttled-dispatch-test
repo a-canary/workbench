@@ -21,20 +21,23 @@ contains() { # file pattern
 # ---------- fixture scaffolding ----------
 setup() {
   T=$(mktemp -d "${TMPDIR:-/tmp}/td-test.XXXXXX")
+  export T   # single-quoted bash -c checks below expand $T in the child; without export they
+             # would grep "/…" at the filesystem root and pass/fail vacuously
   mkdir -p "$T/bin" "$T/state/sessions" "$T/briefs"
   NOW=$(( $(date +%s) / 60 * 60 ))  # whole-minute epoch, deterministic
   echo "$NOW" > "$T/now"
 
-  # stub bd: comments -> log; show -> status file ("bead status" per line)
+  # stub bd: comments add -> log; show <id> -> status file ("bead status" per line).
+  # NB: match on "$1" — the dispatcher calls `bd show <id> --json` / `bd comments add <id> <text>`.
   cat > "$T/bin/bd" <<'EOF'
 #!/usr/bin/env bash
-case "$1 $2" in
-  "comments add") printf '%s\t%s\n' "$3" "$4" >> "$TD_FIXTURE/bd-comments.log";;
-  "show")
-    st=$(grep -m1 "^$3 " "$TD_FIXTURE/bead-status" 2>/dev/null | awk '{print $2}')
+case "$1" in
+  comments)
+    if [ "$2" = add ]; then printf '%s\t%s\n' "$3" "$4" >> "$TD_FIXTURE/bd-comments.log"; fi;;
+  show)
+    st=$(grep -m1 "^$2 " "$TD_FIXTURE/bead-status" 2>/dev/null | awk '{print $2}')
     [ -n "$st" ] || st=open
-    printf '[{"id":"%s","status":"%s"}]\n' "$3" "$st";;
-  *) exit 0;;
+    printf '[{"id":"%s","status":"%s"}]\n' "$2" "$st";;
 esac
 EOF
   # stub curl: /props
@@ -76,9 +79,15 @@ EOF
 run_dispatch() { # extra args...
   local now
   now=$(cat "$T/now")
+  # TD_STATUS_FILE / TD_WAKER_OFF_FILE / TD_BD_REPO are pinned: the dispatcher's defaults point at
+  # LIVE paths (~/vault/director/state, seats/waker.off, ~/repos/repos) — hermetic runs must not
+  # touch them, and the live waker.off would hard-stop every tick.
   env TD_NOW="$now" \
       TD_QUEUE="$T/queue.txt" \
       TD_STATE_DIR="$T/state" \
+      TD_STATUS_FILE="$T/status.log" \
+      TD_WAKER_OFF_FILE="$T/waker-off" \
+      TD_BD_REPO="$T" \
       TD_PAUSED_FILE="$T/paused" \
       TD_REQ_LOG="$T/req.log" \
       TD_PASEO="$T/bin/paseo" TD_BD="$T/bin/bd" TD_CURL="$T/bin/curl" TD_JQ=jq \
@@ -121,10 +130,11 @@ check "T2 session file written" test -f "$T/state/sessions/repos-aaa.env"
 check "T2 queue consumed aaa" bash -c "! grep -q repos-aaa '$T/queue.txt'"
 check "T2 bbb still queued" contains "$T/queue.txt" "repos-bbb"
 
-# T3: exactly one status line per tick, appended to status.log
-: > "$T/state/status.log"
+# T3: exactly one status line per tick, appended to the status file (default path is the live
+# throttled-pi-dispatch.log; hermetic runs pin TD_STATUS_FILE)
+: > "$T/status.log"
 run_dispatch --cap 2 --dispatch-cmd 'true'   # no sid -> no dispatch, but the tick still logs one line
-check "T3 one status line per tick" bash -c '[ "$(grep -c "^tick " "$T/state/status.log")" = 1 ]'
+check "T3 one status line per tick" bash -c '[ "$(grep -c " tick " "$T/status.log")" = 1 ]'
 
 # T4: paused blocks dispatch but not enforcement
 echo "paused by operator" > "$T/paused"
@@ -206,23 +216,31 @@ run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
 check "T11 trading line skipped" bash -c "grep -q 'trading' '$T/err.txt'"
 check "T11 nothing dispatched" contains "$T/out.txt" "dispatched=0"
 
-# T12: closed beads are not dispatched
+# T12: closed beads are not dispatched (repos-ccc is 'closed' in the bead-status fixture)
 printf 'repos-ccc|%s/briefs/aaa.md\n' "$T" > "$T/queue.txt"
 run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
 check "T12 closed bead skipped" bash -c "grep -q 'not open' '$T/err.txt'"
 
 # T13: empty queue / no headroom = no-op tick, still exactly one status line
 rm -f "$T/state/requeue.txt"
-before=$(wc -l < "$T/state/status.log")
+before=$(wc -l < "$T/status.log")
 printf '# only comments\n' > "$T/queue.txt"
 run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
-after=$(wc -l < "$T/state/status.log")
+after=$(wc -l < "$T/status.log")
 check "T13 one status line per tick" bash -c '[ "$(( '$after' - '$before' ))" = 1 ]'
 check "T13 no dispatch" contains "$T/out.txt" "dispatched=0"
 
-# T14: cap default comes from /props (literal, per operator ruling) — stub says 2
+# T14: cap default = operator FOUR (2026-12-09 refinement on repos-wjvqx.1), NOT /props.
+# /props (stub: total_slots 2) is observability only: reported in the status line and the
+# discrepancy logged to stderr — never applied silently. --cap flag overrides.
+: > "$T/err.txt"
 run_dispatch --dispatch-cmd 'echo "sid=pid:$$"'
-check "T14 cap from props" contains "$T/out.txt" "cap=2(props)"
+check "T14 cap default op 4" contains "$T/out.txt" "cap=4(op)"
+check "T14 props reported in status" contains "$T/out.txt" "props=2"
+check "T14 props discrepancy logged" bash -c "grep -q 'differs from operator cap=4' '$T/err.txt'"
+run_dispatch --cap 5 --dispatch-cmd 'echo "sid=pid:$$"'
+check "T14 cap flag override" contains "$T/out.txt" "cap=5(flag)"
+check "T14 flag cap: no discrepancy note" bash -c "! grep -q 'differs from operator' '$T/err.txt'"
 
 # T15: max-attempts — bead that ended MAX times is not requeued, flagged for a human
 echo "$NOW" > "$T/now"
@@ -232,6 +250,94 @@ printf 'repos-aaa|%s/briefs/aaa.md\n' "$T" > "$T/queue.txt"
 run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
 check "T15 human-look comment" bash -c "grep -q 'needs a human look' '$T/bd-comments.log'"
 check "T15 not dispatched" contains "$T/out.txt" "dispatched=0"
+
+# T16: waker.off = HARD STOP (deploy gate 2026-12-09): one status line per tick, no dispatch,
+# no enforcement, pause file untouched. Lifting it (operator act) resumes normal ticks.
+echo "$NOW" > "$T/now"; : > "$T/req.log"
+rm -f "$T/state"/sessions/*.env "$T/state/requeue.txt" "$T/state/rewake"/*.txt "$T/state/attempts"/*
+printf 'repos-aaa|%s/briefs/aaa.md\n' "$T" > "$T/queue.txt"
+: > "$T/bd-comments.log"; : > "$T/paseo-actions.log"
+: > "$T/waker-off"   # empty file = hard stop (same -e test the waker uses)
+before16=$(wc -l < "$T/status.log")
+run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
+check "T16 off=1 status line" contains "$T/out.txt" "off=1"
+check "T16 reason names the file" contains "$T/out.txt" "waker-off-file"
+check "T16 no dispatch" contains "$T/out.txt" "dispatched=0"
+check "T16 no bead comments" bash -c '[ ! -s "$T/bd-comments.log" ]'
+check "T16 exactly one status line" bash -c '[ "$(( $(wc -l < "$T/status.log") - '"$before16"' ))" = 1 ]'
+check "T16 waker.off untouched" test -f "$T/waker-off"
+check "T16 queue intact" contains "$T/queue.txt" "repos-aaa"
+rm -f "$T/waker-off"
+run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
+check "T16 dispatch resumes after deliberate lift" contains "$T/out.txt" "dispatched=1"
+
+# T17: compensation (operator 2026-12-09): halted-waiting sessions are excluded from the
+# GPU-active load so a replacement dispatches; parked sessions are exempt from enforcement;
+# when the wait target finishes the bead is re-woken (session gone -> requeued, exactly once).
+echo "$NOW" > "$T/now"; : > "$T/req.log"
+rm -f "$T/state"/sessions/*.env "$T/state/requeue.txt" "$T/state/rewake"/*.txt "$T/state/attempts"/*
+req_line "$NOW" caller-a                                  # 1 genuinely GPU-active user
+req_line $((NOW - 300)) caller-h1                         # halted sessions' last (in-window) reqs
+req_line $((NOW - 300)) caller-h2
+session repos-aaa agent-h1 paseo "$((NOW - 40*60))" 0 caller-h1
+session repos-bbb agent-h2 paseo "$((NOW - 50*60))" 0 caller-h2
+printf '[{"id":"agent-h1","status":"running"},{"id":"agent-h2","status":"running"}]\n' > "$T/paseo-ls.json"
+mkdir -p "$T/state/rewake"
+printf 'bead=repos-aaa\nsid=agent-h1\nkind=paseo\nwaitfile=%s/bg1.done\nsince=%d\nbrief=%s/briefs/aaa.md\n' "$T" "$NOW" "$T" > "$T/state/rewake/repos-aaa.txt"
+printf 'bead=repos-bbb\nsid=agent-h2\nkind=paseo\nwaitfile=%s/bg2.done\nsince=%d\nbrief=%s/briefs/bbb.md\n' "$T" "$NOW" "$T" > "$T/state/rewake/repos-bbb.txt"
+printf 'repos-ddd|%s/briefs/aaa.md\n' "$T" > "$T/queue.txt"
+run_dispatch --cap 2 --dispatch-cmd 'echo "sid=pid:$$"'
+check "T17 load counts all lane users" contains "$T/out.txt" "load=3"
+check "T17 waiting=2" contains "$T/out.txt" "waiting=2"
+check "T17 halted excluded from load" contains "$T/out.txt" "halted=2"
+check "T17 eff_load=1" contains "$T/out.txt" "eff_load=1"
+check "T17 replacement dispatched (compensation)" contains "$T/out.txt" "dispatched=1"
+check "T17 queue consumed ddd" bash -c "! grep -q repos-ddd '$T/queue.txt'"
+check "T17 parked session not stall-killed" bash -c '! grep -qE "^(stop|delete)" "$T/paseo-actions.log"'
+# re-wake: bg1 finishes, agent-h1 gone -> requeued exactly once; agent-h2 still alive -> stays parked
+touch "$T/bg1.done"
+printf '[{"id":"agent-h2","status":"running"}]\n' > "$T/paseo-ls.json"
+: > "$T/bd-comments.log"; : > "$T/paseo-actions.log"
+run_dispatch --cap 2
+check "T17 rewaked=1" contains "$T/out.txt" "rewaked=1"
+check "T17 re-wake comment on bead" bash -c "grep -q 're-wake' '$T/bd-comments.log'"
+check "T17 dead session requeued" bash -c "grep -q repos-aaa '$T/state/requeue.txt'"
+check "T17 single requeue (no double)" bash -c '[ "$(grep -c "^repos-aaa|" "$T/state/requeue.txt")" = 1 ]'
+check "T17 rewake record removed" bash -c '[ ! -f "$T/state/rewake/repos-aaa.txt" ]'
+check "T17 still-parked bead untouched" bash -c 'test -f "$T/state/rewake/repos-bbb.txt"'
+
+# T18: over-cap is logged and monitored, NOT blocked and NOT corrected (operator: exceeding
+# cap is acceptable and recoverable — no corrective kills, dispatch simply waits for headroom)
+echo "$NOW" > "$T/now"; : > "$T/req.log"
+rm -f "$T/state"/sessions/*.env "$T/state/requeue.txt" "$T/state/rewake"/*.txt
+printf '# empty queue\n' > "$T/queue.txt"
+req_line "$NOW" caller-a; req_line "$NOW" caller-b; req_line "$NOW" caller-c   # 3 lane users > cap 1
+: > "$T/paseo-actions.log"
+run_dispatch --cap 1
+check "T18 over_cap=1 logged" contains "$T/out.txt" "over_cap=1"
+check "T18 load=3" contains "$T/out.txt" "load=3"
+check "T18 no dispatch without headroom" contains "$T/out.txt" "dispatched=0"
+check "T18 negative headroom logged" contains "$T/out.txt" "headroom=-2"
+check "T18 no corrective kill" bash -c '! grep -qE "^(stop|delete)" "$T/paseo-actions.log"'
+
+# T19: simulation gate — a 12-job queue drains, >=10 jobs dispatched (brief: at least ten).
+# Lane contention is covered by T1/T17/T18; here req.log stays empty (simulated agents emit no
+# lane requests) and every tracked session shares one live pid so nothing ages out mid-sim.
+echo "$NOW" > "$T/now"; : > "$T/req.log"
+rm -f "$T/state"/sessions/*.env "$T/state/requeue.txt" "$T/state/rewake"/*.txt "$T/state/attempts"/*
+{ for i in $(seq -w 1 12); do printf 'repos-j%s|%s/briefs/aaa.md\n' "$i" "$T"; done; } > "$T/queue.txt"
+sleep 600 & SIM_PID=$!
+trap 'kill "$SIM_PID" 2>/dev/null' EXIT
+total=0
+for _ in $(seq 1 14); do
+  run_dispatch --dispatch-cmd "echo sid=pid:$SIM_PID"
+  d=$(sed -n 's/.*dispatched=\([0-9]*\).*/\1/p' "$T/out.txt" | tail -1)
+  total=$((total + ${d:-0}))
+done
+check "T19 >=10 jobs dispatched in simulation" bash -c '[ '"$total"' -ge 10 ]'
+check "T19 queue fully drained" bash -c '! grep -q "repos-j" "$T/queue.txt"'
+check "T19 sessions tracked" bash -c '[ "$(ls "$T/state/sessions" | grep -c "\.env")" -ge 10 ]'
+kill "$SIM_PID" 2>/dev/null || true
 
 # ---------- summary ----------
 echo

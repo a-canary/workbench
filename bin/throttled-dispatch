@@ -2,11 +2,39 @@
 # throttled-dispatch — one throttled pi dispatcher that replaces the waker's spawn loop (repos-wjvqx).
 #
 # One tick per invocation (cron-friendly, like bin/waker). Deterministic: no model calls, no heuristics.
-#   * cap      : active lane-using sessions (distinct pi caller ids with a req= line in the laneproxy
-#                req.log inside --window-s) must stay below the cap. Cap default = total_slots from
-#                /props; --cap overrides. Counted by lane requests, NOT process count (operator ruling).
+#   * cap      : FOUR agents actively using the GPU (operator refinement 2026-12-09 on repos-wjvqx.1).
+#                Not total agent count, not process count: counted by lane usage — distinct caller ids
+#                with a req= line in the laneproxy req.log inside --window-s. pi callers are keyed by
+#                pi-session uuid; other callers key on their full caller string. Default cap = 4 (operator);
+#                --cap overrides. /props total_slots is still fetched every tick for observability only
+#                (it reported 1 on 12-09; the discrepancy is logged to stderr and the status line,
+#                flagged on the bead — the operator's 4 wins; do NOT silently adopt /props).
 #   * queue    : ordered lines "bead|brief" in --queue (requeue file first). A bead is dispatched only
 #                when there is headroom, the bead is not closed, and --dispatch-cmd is configured.
+#                Blank and comment lines are ignored; the first real line is the head.
+#   * routing  : dispatched agents run V100 cued (pi/v100/queue, throughput-optimized); DX stays
+#                v100/fast. The --dispatch-cmd the kit owner wires must launch with provider
+#                pi/v100/queue (e.g. paseo run -q --provider pi/v100/queue ...). The dispatcher
+#                itself is deterministic: no model calls, ever.
+#   * waker.off: while ~/vault/director/seats/waker.off EXISTS (empty file included — same -e test the
+#                waker uses), the dispatcher is a hard stop: one status line per tick, no enforcement,
+#                no dispatch. It never removes or re-creates the pause files; lifting them is the
+#                operator's deliberate act.
+#   * halted   : compensation (operator 2026-12-09). A dispatched agent that halts waiting on a BG Run
+#                background process marks its bead (blocked, reason blocked-by-non-agentic-process) and
+#                writes a re-wake record: $STATE_DIR/rewake/<bead>.txt with lines
+#                  bead=<id>  sid=<paseo id or pid:N>  kind=paseo|pid
+#                  waitpid=<pid>        (optional: the background process pid)
+#                  waitfile=<path>      (optional: completion marker file)
+#                  since=<epoch>  brief=<brief path>
+#                The dispatcher excludes halted tracked sessions from the GPU-active load (they make no
+#                lane requests), so headroom opens and the next dispatch keeps FOUR agents active on the
+#                GPU. When the wait target finishes (pid gone / marker file present; with no target,
+#                after --wait-max-min default 60), the dispatcher re-wakes the bead: comment on it, send
+#                a wake message if the session is alive, else requeue the bead. Parked sessions are never
+#                stall-killed, lifetime-killed, noticed, or reaped — the re-wake record governs them.
+#                Over-cap and waiting states are logged on the status line (over_cap=, waiting=),
+#                monitored, NOT blocked: exceeding cap is acceptable and recoverable; no corrective kills.
 #   * sandbox  : the dispatcher never spawns an unsandboxed pi session. --dispatch-cmd is the seam the
 #                kit owner wires to the sandboxed studio pi lead spawner (worker-sandbox / kit path).
 #                Empty dispatch cmd => dispatch disabled (enforcement still runs). dw82e sandbox-first.
@@ -28,12 +56,19 @@
 #                or an explicit "killed without handoff" flag (repos-wjvqx acceptance).
 #   * trading  : never touched. Only sessions this dispatcher tracks are acted on; queue lines that look
 #                like trading are skipped; crontab, trading cron and money paths are never read/written.
-#   * status   : exactly one status line per tick, appended to $STATE_DIR/status.log and echoed.
+#   * status   : exactly one status line per tick, appended to --status-file (default
+#                ~/vault/director/state/throttled-pi-dispatch.log — the path Orchestrator and DX read)
+#                and echoed to stdout.
 #
 # Flags (env seams TD_* exist for the hermetic test harness, mirroring WAKER_* in bin/waker-test):
-#   --queue FILE            default ~/vault/director/state/pi-queue-current.txt
+#   --queue FILE            default ~/vault/director/state/pi-queue-.txt (lines bead|brief)
+#   --bd-repo DIR           beads repo bd runs in (default ~/repos/repos — bd resolves .beads from cwd;
+#                           cron cwd is arbitrary, so pin it or every bead looks open)
 #   --state-dir DIR         default ~/vault/director/state/throttled-dispatch
+#   --status-file FILE      default ~/vault/director/state/throttled-pi-dispatch.log
+#   --waker-off-file FILE   default ~/vault/director/seats/waker.off (existence = hard stop, read-only)
 #   --paused-file FILE      default ~/vault/director/seats/paused (read-only)
+#   --wait-max-min N        default 60: re-wake a halted bead with no wait target after this long
 #   --req-log FILE          default ~/.local/state/laneproxy/req.log (read-only)
 #   --props-url URL         default http://127.0.0.1:8099/props
 #   --cap N                 override the /props cap (operator ruling: /props is the literal default)
@@ -48,13 +83,16 @@
 set -uo pipefail
 
 TD_HOME=${TD_HOME:-$HOME}
-QUEUE=${TD_QUEUE:-$TD_HOME/vault/director/state/pi-queue-current.txt}
+QUEUE=${TD_QUEUE:-$TD_HOME/vault/director/state/pi-queue-.txt}
 STATE_DIR=${TD_STATE_DIR:-$TD_HOME/vault/director/state/throttled-dispatch}
+STATUS_FILE=${TD_STATUS_FILE:-$TD_HOME/vault/director/state/throttled-pi-dispatch.log}
+WAKER_OFF_FILE=${TD_WAKER_OFF_FILE:-$TD_HOME/vault/director/seats/waker.off}
 PAUSED_FILE=${TD_PAUSED_FILE:-$TD_HOME/vault/director/seats/paused}
 REQ_LOG=${TD_REQ_LOG:-$HOME/.local/state/laneproxy/req.log}
 PROPS_URL=${TD_PROPS_URL:-http://127.0.0.1:8099/props}
 PASEO=${TD_PASEO:-paseo}
 BD=${TD_BD:-bd}
+BD_REPO=${TD_BD_REPO:-$HOME/repos/repos}
 JQ=${TD_JQ:-jq}
 CURL=${TD_CURL:-curl}
 NOW=${TD_NOW:-}
@@ -65,6 +103,7 @@ KILL_MIN=${TD_KILL_MIN:-90}
 STALL_MIN=${TD_STALL_MIN:-20}
 GRACE_S=${TD_GRACE_S:-900}
 REAP_IDLE_MIN=${TD_REAP_IDLE_MIN:-120}
+WAIT_MAX_MIN=${TD_WAIT_MAX_MIN:-60}
 MAX_ATTEMPTS=${TD_MAX_ATTEMPTS:-3}
 DISPATCH_CMD=${TD_DISPATCH_CMD:-}
 DRY_RUN=${TD_DRY_RUN:-0}
@@ -72,7 +111,11 @@ DRY_RUN=${TD_DRY_RUN:-0}
 while [ $# -gt 0 ]; do
   case "$1" in
     --queue) QUEUE=$2; shift 2;;
+    --bd-repo) BD_REPO=$2; shift 2;;
     --state-dir) STATE_DIR=$2; shift 2;;
+    --status-file) STATUS_FILE=$2; shift 2;;
+    --waker-off-file) WAKER_OFF_FILE=$2; shift 2;;
+    --wait-max-min) WAIT_MAX_MIN=$2; shift 2;;
     --paused-file) PAUSED_FILE=$2; shift 2;;
     --req-log) REQ_LOG=$2; shift 2;;
     --props-url) PROPS_URL=$2; shift 2;;
@@ -86,7 +129,7 @@ while [ $# -gt 0 ]; do
     --max-attempts) MAX_ATTEMPTS=$2; shift 2;;
     --dispatch-cmd) DISPATCH_CMD=$2; shift 2;;
     --dry-run) DRY_RUN=1; shift;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0;;
+    -h|--help) awk 'NR>1 && /^set -/{exit} NR>1' "$0"; exit 0;;
     *) echo "throttled-dispatch: unknown flag $1" >&2; exit 2;;
   esac
 done
@@ -94,7 +137,7 @@ done
 now_epoch() { if [ -n "$NOW" ]; then echo "$NOW"; else date +%s; fi; }
 iso() { date -u -d "@$1" +%FT%TZ 2>/dev/null || date -u +%FT%TZ; }
 
-mkdir -p "$STATE_DIR/sessions" "$STATE_DIR/attempts"
+mkdir -p "$STATE_DIR/sessions" "$STATE_DIR/attempts" "$STATE_DIR/rewake"
 LOCK=$STATE_DIR/.lock
 exec 9>"$LOCK"
 flock -n 9 || { echo "$(iso $(now_epoch)) tick skipped: another throttled-dispatch holds the lock"; exit 0; }
@@ -102,10 +145,22 @@ flock -n 9 || { echo "$(iso $(now_epoch)) tick skipped: another throttled-dispat
 NOW_E=$(now_epoch)
 TODAY=$(iso $NOW_E)
 
+# ---------- waker.off: hard stop (existence, empty file included — mirrors bin/waker's -e test) ----------
+# No enforcement, no dispatch, nothing but the status line. The dispatcher never removes the pause
+# files; lifting waker.off / paused is a deliberate operator act (repos-wjvqx.1 deploy 2026-12-09).
+if [ -e "$WAKER_OFF_FILE" ]; then
+  STATUS="tick off=1 dispatched=0 reason=waker-off-file:$WAKER_OFF_FILE action=none"
+  echo "$STATUS"
+  [ "$DRY_RUN" = 1 ] || echo "$TODAY $STATUS" >> "$STATUS_FILE"
+  exit 0
+fi
+
 # ---------- lane load: distinct pi callers with a req= line inside the window ----------
-# req.log lines look like:
-#   2026-12-09T05:09:06Z req=16 lane=fast slot=0 ... caller=pi_(linux; ...)/<pi-session-uuid> from=-@127.0.0.1 ...
+# req.log lines look like (verified 2026-12-09):
+#   2026-12-09T05:09:06Z req=16 lane=inference-fast slot=0 ... caller=pi_(linux_6.8.0-149-generic;_x64)/<pi-session-uuid> from=-@127.0.0.1 ...
 # ISO-Z timestamps sort lexicographically, so the window filter is a string compare (fast on a 70k+ line log).
+# pi callers are keyed by their pi-session uuid (the part after "/"); any other caller keys on its full
+# string (e.g. Python-urllib/-, node) — distinct non-pi tools each count as one lane user.
 cutoff_iso=$(iso $((NOW_E - WINDOW_S)))
 caller_last_file=$STATE_DIR/.caller-last
 : > "$caller_last_file"
@@ -116,8 +171,8 @@ if [ -r "$REQ_LOG" ]; then
       ts = $1
       for (i = 1; i <= NF; i++) if ($i ~ /^caller=/) {
         c = $i
-        sub(/^caller=[^ ]*\//, "", c)
-        sub(/ .*$/, "", c)
+        if (c ~ /^caller=pi_\(/) sub(/^caller=pi_\([^ ]*\//, "", c)
+        else sub(/^caller=/, "", c)
         last[c] = (last[c] > ts) ? last[c] : ts
         seen[c] = 1
       }
@@ -129,32 +184,37 @@ else
   echo "throttled-dispatch: WARN req log unreadable: $REQ_LOG (load treated as 0)" >&2
 fi
 
-# ---------- cap ----------
+# ---------- cap (operator refinement 2026-12-09: FOUR agents actively using the GPU) ----------
+# Default 4 per the operator ruling; --cap / TD_CAP overrides. /props is fetched every tick for
+# observability only — it reported total_slots:1 on 12-09 while the operator's number is 4; the
+# discrepancy is flagged on repos-wjvqx.1 and logged here, NOT applied silently.
 cap_src="flag"
-if [ -z "$CAP" ]; then
-  CAP=$("$CURL" -s -m 5 "$PROPS_URL" 2>/dev/null | "$JQ" -r '.total_slots // empty' 2>/dev/null)
-  cap_src="props"
-fi
+if [ -z "$CAP" ]; then CAP=4; cap_src="op"; fi
 case "$CAP" in ''|*[!0-9]*) CAP=0;; esac
-if [ "$cap_src" = props ] && [ -n "$TD_CAP_EXPECT" ] && [ "$CAP" != "$TD_CAP_EXPECT" ]; then
-  echo "throttled-dispatch: NOTE /props cap=$CAP differs from expected $TD_CAP_EXPECT (reported on the bead, not overridden — operator ruling keeps /props literal)" >&2
+props_val=$("$CURL" -s -m 5 "$PROPS_URL" 2>/dev/null | "$JQ" -r '.total_slots // empty' 2>/dev/null)
+case "$props_val" in ''|*[!0-9]*) props_val=unreachable;; esac
+if [ "$cap_src" = op ] && [ "$props_val" != unreachable ] && [ "$props_val" != "$CAP" ]; then
+  echo "throttled-dispatch: NOTE /props total_slots=$props_val differs from operator cap=$CAP (operator refinement 2026-12-09 wins; discrepancy logged, not applied)" >&2
 fi
 
 # ---------- paused ----------
+# paused (dw82e sandbox-first) blocks NEW dispatches only; enforcement of already-tracked sessions
+# continues — it is protection, not spawning. waker.off above is the full hard stop.
 paused=0
 if [ -f "$PAUSED_FILE" ] && [ -s "$PAUSED_FILE" ]; then paused=1; fi
 
 # ---------- helpers ----------
+rw_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1; }   # rewake-record field reader (no sourcing: agent-written file)
 bd_comment() { # bead text
   [ "$DRY_RUN" = 1 ] && { echo "[dry-run] bd comments add $1"; return 0; }
-  "$BD" comments add "$1" "$2" >/dev/null 2>&1 || echo "throttled-dispatch: WARN bd comments add $1 failed" >&2
+  (cd "$BD_REPO" 2>/dev/null && "$BD" comments add "$1" "$2") >/dev/null 2>&1 || echo "throttled-dispatch: WARN bd comments add $1 failed" >&2
 }
 attempts_file() { echo "$STATE_DIR/attempts/$1"; }
 attempts_get() { local f; f=$(attempts_file "$1"); local v=""; [ -r "$f" ] && v=$(cat "$f"); case "$v" in ''|*[!0-9]*) echo 0;; *) echo "$v";; esac; }
 attempts_bump() { local f; f=$(attempts_file "$1"); echo $(( $(attempts_get "$1") + 1 )) > "$f"; }
 bead_open() { # bead -> 0 open, 1 closed
   local st
-  st=$("$BD" show "$1" --json 2>/dev/null | "$JQ" -r '.[0].status // .status // empty' 2>/dev/null)
+  st=$( (cd "$BD_REPO" 2>/dev/null && "$BD" show "$1" --json) 2>/dev/null | "$JQ" -r '.[0].status // .status // empty' 2>/dev/null)
   case "$st" in closed|done) return 1;; *) return 0;; esac
 }
 looks_like_trading() { # bead brief -> 0 yes (over-matches on purpose: skipping is always safe, dispatching trading work is not)
@@ -193,7 +253,7 @@ requeue_bead() { # line
   printf '%s\n' "$1" >> "$STATE_DIR/requeue.txt"
 }
 paseo_status() { # sid -> status or empty when gone
-  timeout 10 "$PASEO" ls --json 2>/dev/null | "$JQ" -r --arg s "$1" '.[] | select(.id == $1) | .status' 2>/dev/null | head -1
+  timeout 10 "$PASEO" ls --json 2>/dev/null | "$JQ" -r --arg s "$1" '.[] | select(.id == $s) | .status' 2>/dev/null | head -1
 }
 paseo_updated_epoch() { # sid -> epoch of UpdatedAt (0 if unknown)
   local u
@@ -201,14 +261,80 @@ paseo_updated_epoch() { # sid -> epoch of UpdatedAt (0 if unknown)
   if [ -n "$u" ]; then date -u -d "$u" +%s 2>/dev/null || echo 0; else echo 0; fi
 }
 
+# ---------- halted-waiting compensation (operator 2026-12-09) ----------
+# Tracked sessions with a re-wake record are NOT on the GPU (a halted agent makes no lane requests).
+# Exclude them from the load used for headroom so a replacement dispatches promptly and FOUR agents
+# stay active on the GPU. Over-cap is logged (over_cap=) and monitored, never corrected by killing:
+# exceeding cap is acceptable and recoverable (edge case, slows things slightly).
+waiting=0; halted_counted=0
+for rf in "$STATE_DIR"/rewake/*.txt; do
+  [ -e "$rf" ] || continue
+  waiting=$((waiting+1))
+  rb=$(rw_get "$rf" bead); [ -n "$rb" ] || continue
+  sf2="$STATE_DIR/sessions/$rb.env"
+  if [ -f "$sf2" ]; then
+    cv=$(sed -n 's/^caller=//p' "$sf2" | head -1); cv=${cv//\'/}
+    if [ -n "$cv" ] && grep -q "^$cv " "$caller_last_file" 2>/dev/null; then
+      halted_counted=$((halted_counted+1))
+    fi
+  fi
+done
+eff_load=$((lane_load - halted_counted)); [ "$eff_load" -lt 0 ] && eff_load=0
+over_cap=0; [ "$eff_load" -gt "$CAP" ] && over_cap=1
+
+noticed=0; killed=0; reaped=0; requeued=0; stalled=0; skipped_inflight=0; finished=0; rewaked=0
+
+# ---------- re-wake: halted-waiting beads whose background process finished ----------
+# Contract (see header): the halted agent writes $STATE_DIR/rewake/<bead>.txt. When the wait target
+# completes, re-wake the bead: comment on it; send a wake message if the session is alive, else
+# requeue the bead (the requeue is not a failure — it does not consume an attempt).
+for rf in "$STATE_DIR"/rewake/*.txt; do
+  [ -e "$rf" ] || continue
+  rb=$(rw_get "$rf" bead)
+  if [ -z "$rb" ]; then rm -f "$rf"; continue; fi
+  rsid=$(rw_get "$rf" sid); rkind=$(rw_get "$rf" kind)
+  rpid=$(rw_get "$rf" waitpid); rfile=$(rw_get "$rf" waitfile)
+  rsince=$(rw_get "$rf" since); rbrief=$(rw_get "$rf" brief)
+  case "$rsince" in ''|*[!0-9]*) rsince=$NOW_E;; esac
+  rdone=""
+  if [ -n "$rpid" ]; then
+    kill -0 "$rpid" 2>/dev/null || rdone="wait pid $rpid exited"
+  elif [ -n "$rfile" ]; then
+    [ -e "$rfile" ] && rdone="wait file $rfile present"
+  elif [ $(( (NOW_E - rsince) / 60 )) -ge "$WAIT_MAX_MIN" ]; then
+    rdone="no wait target; held ${WAIT_MAX_MIN} min (timeout)"
+  fi
+  [ -n "$rdone" ] || continue
+  ralive=0
+  if [ "$rkind" = paseo ] && [ -n "$rsid" ]; then
+    rps=$(paseo_status "$rsid"); { [ -n "$rps" ] && [ "$rps" != gone ]; } && ralive=1
+  elif [ -n "$rsid" ]; then
+    rp=${rsid#pid:}; kill -0 "$rp" 2>/dev/null && ralive=1
+  fi
+  bd_comment "$rb" "throttled-dispatch: re-wake — $rdone. Resuming $rb."
+  if [ "$ralive" = 1 ]; then
+    timeout 10 "$PASEO" send "$rsid" "throttled-dispatch: background process finished ($rdone); resume work on $rb." >/dev/null 2>&1 || true
+  else
+    requeue_bead "$rb|$rbrief"; requeued=$((requeued+1))
+    # the session is over and the re-wake record governed it: drop the tracking file so the
+    # enforcement loop's "session ended" path does not requeue the same bead a second time
+    rm -f "$STATE_DIR/sessions/$rb.env"
+  fi
+  rm -f "$rf"; rewaked=$((rewaked+1))
+done
+
 # ---------- enforcement over tracked sessions ----------
-noticed=0; killed=0; reaped=0; requeued=0; stalled=0; skipped_inflight=0; finished=0
 for sf in "$STATE_DIR"/sessions/*.env; do
   [ -e "$sf" ] || continue
   bead=""; sid=""; kind=""; start=0; notice=0; brief=""; caller=""
   # shellcheck disable=SC1090
   . "$sf" 2>/dev/null || true
   [ -n "$bead" ] && [ -n "$sid" ] || { rm -f "$sf"; continue; }
+
+  # parked = halted waiting on a background process (re-wake record exists): excluded from GPU-active
+  # load; never stall-killed, lifetime-killed, noticed, or reaped — the re-wake record governs it.
+  parked=0
+  [ -f "$STATE_DIR/rewake/$bead.txt" ] && parked=1
 
   alive=1; updated=$NOW_E; observable=0
   if [ "$kind" = paseo ]; then
@@ -241,7 +367,9 @@ $lm"
     else bd_comment "$bead" "throttled-dispatch: session ended without a capturable last message (killed without handoff flag)."
     fi
     finished=$((finished+1))
-    if [ "$att" -lt "$MAX_ATTEMPTS" ]; then
+    if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
+      bd_comment "$bead" "throttled-dispatch: session ended while halted-waiting; requeue deferred to re-wake (background process still pending)."
+    elif [ "$att" -lt "$MAX_ATTEMPTS" ]; then
       requeue_bead "$bead|$brief"; requeued=$((requeued+1))
     else
       bd_comment "$bead" "throttled-dispatch: marked stalled — session ended $att times (max $MAX_ATTEMPTS), not requeued."
@@ -251,8 +379,9 @@ $lm"
     continue
   fi
 
-  # reap: idle past threshold -> write last message to the bead, then end the session (paseo kind only)
-  if [ "$kind" = paseo ] && [ "$observable" = 1 ] && [ "$idle_s" -ge $((REAP_IDLE_MIN * 60)) ]; then
+  # reap: idle past threshold -> write last message to the bead, then end the session
+  # (any observable kind: paseo logs, or pid-with-caller which has no message source -> flagged)
+  if [ "$observable" = 1 ] && [ "$parked" = 0 ] && [ "$idle_s" -ge $((REAP_IDLE_MIN * 60)) ]; then
     lm=$(last_message "$sid" "$kind")
     if [ -n "$lm" ]; then bd_comment "$bead" "throttled-dispatch: reaped idle session after ${idle_s}s. last message:
 $lm"
@@ -260,34 +389,40 @@ $lm"
     fi
     kill_session "$sid" "$kind"
     reaped=$((reaped+1))
-    if [ "$att" -lt "$MAX_ATTEMPTS" ]; then requeue_bead "$bead|$brief"; requeued=$((requeued+1)); fi
+    if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
+      bd_comment "$bead" "throttled-dispatch: reaped while halted-waiting; requeue deferred to re-wake."
+    elif [ "$att" -lt "$MAX_ATTEMPTS" ]; then requeue_bead "$bead|$brief"; requeued=$((requeued+1)); fi
     rm -f "$sf"
     continue
   fi
 
-  # stall: tracked session with observable activity idle for --stall-min
-  if [ "$observable" = 1 ] && [ "$idle_s" -ge $((STALL_MIN * 60)) ] && [ "$age_min" -ge "$STALL_MIN" ]; then
+  # stall: tracked session with observable activity idle for --stall-min (parked sessions are exempt:
+  # waiting on a background process is a legitimate idle state, not a stall)
+  if [ "$observable" = 1 ] && [ "$parked" = 0 ] && [ "$idle_s" -ge $((STALL_MIN * 60)) ] && [ "$age_min" -ge "$STALL_MIN" ]; then
     bd_comment "$bead" "throttled-dispatch: marked stalled — no lane activity for ${idle_s}s."
     lm=$(last_message "$sid" "$kind")
     if [ -n "$lm" ]; then bd_comment "$bead" "throttled-dispatch: last message before stall:
 $lm"; fi
     kill_session "$sid" "$kind"
     stalled=$((stalled+1)); killed=$((killed+1))
-    if [ "$att" -lt "$MAX_ATTEMPTS" ]; then requeue_bead "$bead|$brief"; requeued=$((requeued+1)); fi
+    if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
+      bd_comment "$bead" "throttled-dispatch: stall-killed while halted-waiting; requeue deferred to re-wake."
+    elif [ "$att" -lt "$MAX_ATTEMPTS" ]; then requeue_bead "$bead|$brief"; requeued=$((requeued+1)); fi
     rm -f "$sf"
     continue
   fi
 
-  # handoff notice at --notice-min (once)
-  if [ "$age_min" -ge "$NOTICE_MIN" ] && [ "$notice" = 0 ]; then
+  # handoff notice at --notice-min (once; parked sessions are exempt — nothing to hand off yet)
+  if [ "$age_min" -ge "$NOTICE_MIN" ] && [ "$notice" = 0 ] && [ "$parked" = 0 ]; then
     notice_session "$sid" "$kind" "$bead" "session is ${age_min} min old; it will be killed and the bead requeued at ${KILL_MIN} min. Write state to the bead and files NOW: what is done, next steps, files touched, anything half-applied."
     noticed=$((noticed+1))
     notice=1
   fi
 
   # kill + requeue at --kill-min, deferred while in flight (only when activity is observable;
-  # a pid session without a caller id can never be deferred — documented on the bead)
-  if [ "$age_min" -ge "$KILL_MIN" ]; then
+  # a pid session without a caller id can never be deferred — documented on the bead).
+  # Parked sessions are exempt: the re-wake record governs their lifetime.
+  if [ "$age_min" -ge "$KILL_MIN" ] && [ "$parked" = 0 ]; then
     if [ "$observable" = 1 ] && [ "$idle_s" -lt "$GRACE_S" ]; then
       skipped_inflight=$((skipped_inflight+1))
     else
@@ -300,7 +435,9 @@ $lm"
       fi
       kill_session "$sid" "$kind"
       killed=$((killed+1))
-      if [ "$att" -lt "$MAX_ATTEMPTS" ]; then requeue_bead "$bead|$brief"; requeued=$((requeued+1)); fi
+      if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
+        bd_comment "$bead" "throttled-dispatch: lifetime-killed while halted-waiting; requeue deferred to re-wake."
+      elif [ "$att" -lt "$MAX_ATTEMPTS" ]; then requeue_bead "$bead|$brief"; requeued=$((requeued+1)); fi
       rm -f "$sf"
       continue
     fi
@@ -319,13 +456,13 @@ if [ "$paused" = 1 ]; then
 elif [ -z "$DISPATCH_CMD" ]; then
   : # dispatch disabled until the kit owner wires the sandboxed spawner (dw82e sandbox-first)
 else
-  headroom=$(( CAP - lane_load ))
+  headroom=$(( CAP - eff_load ))
   if [ "$headroom" -gt 0 ]; then
     next_line=""; next_src=""
     if [ -s "$STATE_DIR/requeue.txt" ]; then
       next_line=$(head -1 "$STATE_DIR/requeue.txt"); next_src=requeue
     elif [ -r "$queue_file" ]; then
-      next_line=$(grep -m1 -v '^#' "$queue_file" 2>/dev/null | head -1); next_src=queue
+      next_line=$(grep -m1 -vE '^[[:space:]]*(#|$)' "$queue_file" 2>/dev/null | head -1); next_src=queue
     fi
     if [ -n "$next_line" ]; then
       bead=${next_line%%|*}
@@ -375,7 +512,11 @@ else
         if [ "$next_src" = requeue ]; then
           sed -i '1d' "$STATE_DIR/requeue.txt" 2>/dev/null || true
         elif [ -r "$queue_file" ]; then
-          grep -v -F -x "$next_line" "$queue_file" > "$queue_file.tmp" 2>/dev/null && mv "$queue_file.tmp" "$queue_file" || true
+          # grep -v rc=1 means "no lines selected" = the consumed line was the only one — that is
+          # success for our purpose; rc>=2 is a real error. (Plain `grep && mv` never drains a
+          # single-line queue: grep outputs nothing and mv is skipped.)
+          grep -v -F -x "$next_line" "$queue_file" > "$queue_file.tmp" 2>/dev/null; grc=$?
+          if [ "$grc" -le 1 ]; then mv "$queue_file.tmp" "$queue_file"; else rm -f "$queue_file.tmp"; fi
         fi
       fi
     fi
@@ -383,10 +524,10 @@ else
 fi
 
 # ---------- status line: exactly one per tick ----------
-q_count=0; [ -r "$queue_file" ] && q_count=$(grep -c -v '^#' "$queue_file" 2>/dev/null); case "$q_count" in ''|*[!0-9]*) q_count=0;; esac
+q_count=0; [ -r "$queue_file" ] && q_count=$(grep -c -vE '^[[:space:]]*(#|$)' "$queue_file" 2>/dev/null); case "$q_count" in ''|*[!0-9]*) q_count=0;; esac
 r_count=0; [ -s "$STATE_DIR/requeue.txt" ] && r_count=$(wc -l < "$STATE_DIR/requeue.txt" | tr -d ' ')
 t_count=$(ls "$STATE_DIR"/sessions/*.env 2>/dev/null | wc -l | tr -d ' ')
-STATUS="tick cap=$CAP($cap_src) load=$lane_load window=${WINDOW_S}s headroom=$((CAP - lane_load)) paused=$paused queue=$q_count requeue=$r_count tracked=$t_count dispatched=$dispatched noticed=$noticed killed=$killed reaped=$reaped requeued=$requeued stalled=$stalled finished=$finished deferred_inflight=$skipped_inflight"
+STATUS="tick cap=$CAP($cap_src) props=$props_val load=$lane_load eff_load=$eff_load over_cap=$over_cap waiting=$waiting halted=$halted_counted window=${WINDOW_S}s headroom=$((CAP - eff_load)) paused=$paused queue=$q_count requeue=$r_count tracked=$t_count dispatched=$dispatched noticed=$noticed killed=$killed reaped=$reaped requeued=$requeued stalled=$stalled finished=$finished deferred_inflight=$skipped_inflight rewaked=$rewaked"
 echo "$STATUS"
-[ "$DRY_RUN" = 1 ] || echo "$TODAY $STATUS" >> "$STATE_DIR/status.log"
+[ "$DRY_RUN" = 1 ] || echo "$TODAY $STATUS" >> "$STATUS_FILE"
 exit 0
