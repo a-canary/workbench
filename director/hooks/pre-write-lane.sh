@@ -18,8 +18,12 @@ LEDGER_DB="${LEDGER_DB:-$HOME/vault/ledger.db}"
 input="$(cat)"
 tool="$(printf '%s' "$input" | jq -r '.tool_name // empty')"
 [ -z "$tool" ] && exit 0
+# Relative targets resolve against the session cwd from the hook JSON
+# (repos-w2vvr.1); check.ts honours a base only when it is itself in-lane.
+hook_cwd="$(printf '%s' "$input" | jq -r '.cwd // empty')"
 
 paths=""
+nf_paths=""
 case "$tool" in
   Write|Edit|MultiEdit)
     paths="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty')"
@@ -30,17 +34,25 @@ case "$tool" in
   Bash)
     cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
     if [ -n "$cmd" ]; then
-      # output redirections: > path, >> path, >| path, and explicit-fd forms
-      # (1> path). fd dups like 2>&1 still don't match: `&` is not in the target
-      # char class, so there is nothing to extract.
+      # output redirections: > path, >> path, >| path, >& path, &> path and
+      # explicit-fd forms (1> path). A bare digit after a plain `>`
+      # (`echo x > 5`) is a file and stays.
       # An opening quote is stepped over — `> "$HOME/bin/a"` is the common way an
       # out-of-lane target arrives, and skipping it made the gate fail OPEN.
       # `{}()` and backtick stay IN the class so `${HOME}/bin/a` and
       # `$(...)/bin/a` reach the check and are rejected there as unresolvable;
       # dropping them extracted a bare `$` instead, which resolved clean.
+      # An fd dup (`2>&1`, `>&2`, `>&-`) writes no file: it is cut out first, so a
+      # redirect glued to it (`2>&1>f`) still starts at a boundary and is extracted.
+      # Its fd digit counts only at a word start (in `out2>&1` the 2 is part of
+      # the target `out2`). After it, a quote or `$` ends the dup, so the common
+      # `bash -c "ls 2>&1"` is cut, not read as a file `1`; the price is that a
+      # crafted `>&2$X` (a file to bash) is cut too, as on main.
+      # ponytail: regex, not a shell parser; repos-0qthg.4 replaces it.
       redir="$(printf '%s' "$cmd" \
-        | grep -oE '(^|[[:space:];|&(])[0-9]?>>?\|?[[:space:]]*"?'"'"'?[~$`(){}A-Za-z0-9_./-]+' \
-        | sed -E 's/^[[:space:];|&()]*[0-9]?>>?\|?[[:space:]]*["'"'"']?//')"
+        | sed -E ':a; s/(^|[^A-Za-z0-9_./~"'"'"'$-])[0-9]?>&[[:space:]]*([0-9]+|-)([^A-Za-z0-9_./~-]|$)/\1 \3/; ta' \
+        | grep -oE '(^|[[:space:];|&(])[0-9]?>>?[|&]?[[:space:]]*"?'"'"'?[~$`(){}A-Za-z0-9_./-]+' \
+        | sed -E 's/^[[:space:];|&()]*[0-9]?>>?[|&]?[[:space:]]*["'"'"']?//')"
       # tee [ -a ] path... — an opening quote is stepped over, same as redirects:
       # the old char class excluded `"`, so a quoted destination extracted nothing.
       teed="$(printf '%s' "$cmd" \
@@ -71,10 +83,104 @@ case "$tool" in
       ofargs="$(printf '%s' "$cmd" \
         | grep -oE '\bof="?'"'"'?[^[:space:];|&<>"'"'"']+' \
         | sed -E 's/^of=["'"'"']?//')"
-      outargs="$(printf '%s' "$cmd" \
+      # -o is not an output file under grep/egrep/fgrep/rg/ps/pgrep, or a find
+      # of plain chars (no quote, brace or glob) with no exec/ok in it
+      # (repos-w2vvr.11). Positive rule: only a
+      # plain pipeline is split — after dropping ` 2>&1` and ` 2>/dev/null`,
+      # every unquoted char must be in the allowlist below (no ; & < > $ `
+      # ( ) # \ or newline) and a "..." holds no $ ` \, so the only
+      # operator is | and quotes are literal. Its quote-aware | segments
+      # whose first word is one of those tools are dropped. Anything else,
+      # an unmatched quote, a 0x01 byte or an awk error keeps the whole
+      # command (fail closed: the old behaviour).
+      # ponytail: shape filter, not a parser; repos-0qthg.4 replaces it.
+      case "$cmd" in *$'\001'*) segs="$cmd" ;; *)
+      segs="$(printf '%s' "$cmd" \
+        | awk 'BEGIN { RS = "\001" }
+          function emit(g,  w) {
+            w = g; sub(/^[ \t]+/, "", w); sub(/[ \t].*/, "", w)
+            if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep)$/ || (w == "find" && g ~ /^[A-Za-z0-9 \t._\/-]*$/ && g !~ /exec|ok/)) return
+            print g
+          }
+          { s = $0; gsub(/(^|[ \t])2>(&1|\/dev\/null)([ \t]|$)/, " ", s)
+            n = length(s); seg = ""; q = ""
+            for (i = 1; i <= n; i++) {
+              c = substr(s, i, 1)
+              if (q == "\"" && c ~ /[$`\\]/) { print $0; exit }
+              if (q != "") { if (c == q) q = ""; seg = seg c; continue }
+              if (c !~ /[][A-Za-z0-9 \t_.\/,:=@%+^*?!~{}"'"'"'|-]/) { print $0; exit }
+              if (c == "\"" || c == "'"'"'") q = c
+              if (c == "|") { emit(seg); seg = ""; continue }
+              seg = seg c
+            }
+            if (q != "") print $0; else emit(seg) }')" || segs="$cmd" ;; esac
+      outargs="$(printf '%s' "$segs" \
         | grep -oE '\-o[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
         | sed -E 's/^-o[[:space:]]+["'"'"']?//')"
-      paths="$(printf '%s\n%s\n%s\n%s\n%s' "$redir" "$teed" "$verbs" "$ofargs" "$outargs")"
+      # The base relative targets resolve against: the session cwd unless the
+      # command can move this shell's cwd. The gate catches honest mistakes,
+      # not a crafted command (an expansion such as `${X:-cd}` or `eval "$c"`
+      # is not seen), so a mover is seen by its WORD. Words: a `$` before a
+      # quote dropped (`$'cd'` reads as cd), then quotes and backslashes
+      # deleted (`"c"d` and `c\d` read as cd); ; & | ( ) { }, backtick and
+      # newline split off as a command boundary; < > and , break words but
+      # start no command (a brace list {cd,/etc} expands to words).
+      #  - `source` as a word, or `.` as the first word of a command (after
+      #    assignments, builtin, command, time, exec, env, nohup, ...) -> /
+      #    (out of lane): the file it runs can cd with no cd word in sight.
+      #    `source/main.c`, `--source`, `find . -name x`, `git add .` and
+      #    `grep foo . 2>/dev/null` are not movers.
+      #  - $' with a backslash before the next ' -> / : `$'\x63d'` can spell
+      #    any word. Without one it is a plain quote: `grep 'foo$' f` stays.
+      #  - a cd/pushd/popd word anywhere -> / , except ONE trusted form: the
+      #    command starts `cd <literal> &&` (literal absolute or ~/, plain
+      #    chars, no `..`, no CDPATH), that is its only cd/pushd/popd word,
+      #    what follows is plain chars and quotes only (no `;`, newline, `$`,
+      #    backtick, backslash, bracket or glob: after a failed cd those run in
+      #    the session cwd, and `c${E}d` spells a cd by expansion), with no `||`
+      #    or lone `&`, and the target is an existing dir -> the target. A
+      #    relative cd is not trusted.
+      # Quotes and backslashes alone never move the base: `grep -o "x" f`,
+      # `grep -o 'a\.b' f`, `find . -exec grep -o x {} \;` in an in-lane
+      # session resolve in lane. Absolute targets are unaffected: check.ts
+      # resolves them without a base.
+      cd_re='^[ 	]*cd[ 	]+((/|~/)[A-Za-z0-9_./~:=@%+,-]*)[ 	]*&&(.*)$'
+      rest_re='^[A-Za-z0-9 	_./~:=@%+,|&<>"'"'"'-]*$'
+      ansi_re='[$]'"'"'[^'"'"']*\\'
+      mv="$(printf '%s' "$cmd" | tr '\n' ';' | sed -E "s/[\$]([\"'])/\\1/g" | tr -d "\"'\\\\" \
+        | sed -E 's/[;&|(){}`]+/ ; /g; s/[<>,]+/ /g' | tr -s ' \t' '\n' \
+        | awk 'BEGIN { pos = 1 }
+          NF == 0 { next }
+          $0 == ";" { pos = 1; next }
+          $0 ~ /^(cd|pushd|popd)$/ { cd++ }
+          $0 == "source" || (pos && $0 == ".") { src = 1 }
+          pos && ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || $0 ~ /^(builtin|command|time|exec|env|nohup|nice|then|do|else|if|while|until|!)$/) { next }
+          { pos = 0 }
+          END { print (src ? "src" : cd + 0) }')"
+      if [[ "$mv" == src || "$cmd" =~ $ansi_re ]]; then
+        hook_cwd=/ base_why="it runs source, a . in command position, or a \$'...' quote with a backslash"
+      elif [ "$mv" != 0 ]; then
+        hook_cwd=/ base_why="it has a cd, pushd or popd word other than one leading 'cd /literal/dir &&'"
+        if [ "$mv" = 1 ] && [[ "$cmd" =~ $cd_re ]]; then
+          cdarg="${BASH_REMATCH[1]}"
+          rest="${BASH_REMATCH[3]}"
+          rest_amp="${rest//&&/}"
+          rest_amp="${rest_amp//>&/}"
+          rest_amp="${rest_amp//&>/}"
+          # shellcheck disable=SC2088 # the literal text ~/ is matched, then expanded by hand
+          case "$cdarg" in "~/"*) cdarg="$HOME/${cdarg#\~/}" ;; esac
+          # a `..` in the cd target is refused: bash's logical cd walks it
+          # textually, canon walks it physically, and through a symlink the
+          # two land in different places
+          if [[ "$cdarg" != *..* && "$rest" =~ $rest_re && "$rest" != *"||"* && "$rest_amp" != *"&"* ]] && [ -d "$cdarg" ]; then
+            hook_cwd="$cdarg" base_why=
+          fi
+        fi
+      fi
+      paths="$(printf '%s\n%s\n%s\n%s' "$redir" "$teed" "$ofargs" "$outargs")"
+      # cp/mv/ln destinations may act on a final symlink itself (ln -sfn, mv -T)
+      # or on what it points to: check.ts --nofollow gates both forms.
+      nf_paths="$verbs"
     fi
     ;;
   *)
@@ -93,20 +199,33 @@ if [ -z "$BUN" ]; then
 fi
 
 status=0
-while IFS= read -r p; do
-  [ -z "$p" ] && continue
-  # Device exemptions. /dev/null is a true discard. /dev/stdout and /dev/stderr
-  # only reach a file when the fd was already pointed at one, and that earlier
-  # redirect is itself extracted and gated here (bead repos-uqdk). /dev/fd/N is
-  # NOT exempt: it can name any fd (exec 3>file) and /dev/fd/N/name traverses.
-  # The redirect class keeps `(){}` and backtick, so `(cmd >/dev/null)` extracts
-  # `/dev/null)` — strip trailing closers for this comparison only.
-  dev="$(printf '%s' "$p" | sed -E 's/[)}`]+$//')"
-  case "$dev" in /dev/null|/dev/stdout|/dev/stderr) continue ;; esac
-  if ! out="$("$BUN" "$REPO/src/policy/check.ts" --db "$LEDGER_DB" "$p" 2>&1)"; then
-    printf '%s\n' "$out" >&2
-    status=2
-  fi
-done <<< "$paths"
+check_paths() { # $1 = newline list, rest = extra check.ts flags
+  local list="$1" p dev out
+  shift
+  while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    # Device exemptions. /dev/null is a true discard. /dev/stdout and /dev/stderr
+    # only reach a file when the fd was already pointed at one, and that earlier
+    # redirect is itself extracted and gated here (bead repos-uqdk). /dev/fd/N is
+    # NOT exempt: it can name any fd (exec 3>file) and /dev/fd/N/name traverses.
+    # The redirect class keeps `(){}` and backtick, so `(cmd >/dev/null)` extracts
+    # `/dev/null)` — strip trailing closers for this comparison only.
+    dev="$(printf '%s' "$p" | sed -E 's/[)}`]+$//')"
+    case "$dev" in /dev/null|/dev/stdout|/dev/stderr) continue ;; esac
+    # Seat-aware ownership check (repos-ztdrt): pass WAKER_SEAT if set.
+    local seat_args=()
+    [ -n "${WAKER_SEAT:-}" ] && seat_args=(--seat "$WAKER_SEAT")
+    [ -n "$hook_cwd" ] && seat_args+=(--base "$hook_cwd")
+    if ! out="$("$BUN" "$REPO/src/policy/check.ts" --db "$LEDGER_DB" "${seat_args[@]}" "$@" -- "$p" 2>&1)"; then
+      printf '%s\n' "$out" >&2
+      status=2
+      case "$p" in /* | "~"*) ;; *) rel_blocked=1 ;; esac
+    fi
+  done <<< "$list"
+}
+check_paths "$paths"
+check_paths "$nf_paths" --nofollow
+[ -z "${rel_blocked:-}" ] || [ -z "${base_why:-}" ] ||
+  printf 'pre-write-lane: relative targets were checked against / because %s; give the target as an absolute path\n' "$base_why" >&2
 
 exit "$status"

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# waker-default-ready-test — the default ready command (WAKER_READY_CMD unset) is the vault's
+# seat-ready.sh (SEAT_READY_CMD points at it), not the label-only bd query the waker used to restate.
+#
+# Regression for two false verdicts of the label-only default (bin/waker default_ready):
+#   (a) false-ALARM — a bead labelled for the seat but assigned to another seat is offered
+#       (repos-pr9hd: labelled trading, assigned inference-lead). The waker must NOT nudge.
+#   (b) false-NONE — a bead assigned to the seat under a different label is missed
+#       (agents-lead: beads labelled agent-stack). The waker must offer it.
+#
+# Hermetic: fake HOME, a stub bd on PATH (label filter when --label is given, exactly as the real
+# bd answers the old query), and a stub seat-ready.sh that stands in for the real vault script and
+# applies the same assignee-beats-label rule. No real tmux/bd is touched.
+set -u
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+waker=$here/waker
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/waker-default-ready-test.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+fails=0
+check() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got '$2' want '$3'"; fails=1; fi; }
+has() { if grep -qxF -- "$3" "$2" 2>/dev/null; then echo "PASS  $1"; else echo "FAIL  $1: no line '$3' in:"; sed 's/^/      /' "$2" 2>/dev/null; fails=1; fi; }
+
+mkdir -p "$tmp/bin" "$tmp/fakehm"
+
+# --- stub bd: serves $W/beads.json, filtered by --label and/or --assignee when given ---
+cat >"$tmp/bin/bd" <<'BDEOF'
+#!/bin/bash
+mode=""; label=""; assignee=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    ready|list|show) [ -z "$mode" ] && mode="$1" ;;
+    --label|--assignee) arg="$1"; shift; val="$1"; [ "$arg" = --label ] && label="$val" || assignee="$val" ;;
+  esac
+  shift
+done
+case "$mode" in
+  show) echo '[{"id":"x","priority":1}]' ;;
+  ready|list)
+    jq --arg l "$label" --arg a "$assignee" '
+      [.[] | select(($l == "" or .label == $l) and ($a == "" or .assignee == $a))]
+    ' "$W/beads.json" 2>/dev/null ;;
+  *) echo '[]' ;;
+esac
+BDEOF
+chmod +x "$tmp/bin/bd"
+
+# --- stub seat-ready.sh: the real vault script's contract (assignee beats label) ---
+# Receives <repo> <label>; prints the top ready bead id for the seat of <repo>, or nothing.
+cat >"$tmp/bin/seat-ready.sh" <<'SEATEOF'
+#!/bin/bash
+echo "called" >>"$W/seat-ready-called"
+repo=$1; label=$2
+seats=${WAKER_SEATS:-$HOME/vault/director/seats}
+seat=$(jq -r --arg r "$repo" 'select(.repo == $r) | .seat' "$seats"/*.json 2>/dev/null | head -n1)
+[ -n "$seat" ] || seat=$(basename "$repo")
+out=$(cd "$repo" 2>/dev/null && bd ready --json --limit 50 2>/dev/null)
+[ -z "$out" ] && exit 0
+id=$(jq -r --arg s "$seat" '[.[] | select(.assignee == $s)] | .[0].id // empty' <<<"$out")
+[ -n "$id" ] && { echo "$id"; exit 0; }
+# a label match that is not assigned to another seat may still be offered
+jq -r --arg l "$label" --arg s "$seat" \
+  '[.[] | select(.label == $l and ((.assignee // "") == "" or .assignee == $s))] | .[0].id // empty' <<<"$out"
+SEATEOF
+chmod +x "$tmp/bin/seat-ready.sh"
+
+cat >"$tmp/bin/meter" <<'EOF'
+#!/bin/bash
+cat "$W/meter" 2>/dev/null || echo "? ?"
+EOF
+cat >"$tmp/bin/alive" <<'EOF'
+#!/bin/bash
+[ -e "$W/alive/$1" ]
+EOF
+cat >"$tmp/bin/idle" <<'EOF'
+#!/bin/bash
+[ -e "$W/idle/$1" ]
+EOF
+cat >"$tmp/bin/nudge" <<'EOF'
+#!/bin/bash
+echo "$1 $2" >>"$W/nudged"
+EOF
+chmod +x "$tmp/bin/meter" "$tmp/bin/alive" "$tmp/bin/idle" "$tmp/bin/nudge"
+
+world() {
+  W=$tmp/w
+  rm -rf "$W"
+  mkdir -p "$W/seats" "$W/budget" "$W/repos/ndv" "$W/alive" "$W/idle"
+  echo "0.50 0.50" >"$W/meter"
+  cat >"$W/seats/ndv.json" <<WJEOF
+{"seat":"ndv","kind":"lead","repo":"$W/repos/ndv","label":"lead","priority":1,"pace_max":1.5,
+ "env":[],"start":"true"}
+WJEOF
+  touch "$W/alive/ndv" "$W/idle/ndv"
+}
+
+tick() {
+  # WAKER_READY_CMD deliberately unset: the waker must fall back to the vault seat-ready.sh.
+  env -i HOME="$tmp/fakehm" W="$W" PATH="$tmp/bin:$PATH" \
+    WAKER_SEATS="$W/seats" WAKER_BUDGET="$W/budget" SEAT_READY_CMD="$tmp/bin/seat-ready.sh" \
+    WAKER_METER_CMD="$tmp/bin/meter" WAKER_ALIVE_CMD="$tmp/bin/alive" \
+    WAKER_IDLE_CMD="$tmp/bin/idle" WAKER_NUDGE_CMD="$tmp/bin/nudge" WAKER_DRAIN_CMD="" \
+    "$waker" >"$W/out" 2>"$W/err"
+  echo $? >"$W/rc"
+}
+
+# --- case 1: foreign-assignee bead (label matches the seat, assignee does not) ---
+world
+cat >"$W/beads.json" <<'EOF'
+[{"id":"foreign-1","label":"lead","assignee":"inference-lead"}]
+EOF
+tick
+check "1 tick exit 0" "$(cat "$W/rc")" 0
+check "1 a foreign-assignee bead is not nudged (false-ALARM)" "$(grep -c '^seat=ndv nudged' "$W/out" 2>/dev/null || true)" 0
+check "1 nothing sent to the live session" "$(cat "$W/nudged" 2>/dev/null)" ""
+
+# --- case 2: bead assigned to the seat under a different label ---
+world
+cat >"$W/beads.json" <<'EOF'
+[{"id":"assignee-2","label":"agent-stack","assignee":"ndv"}]
+EOF
+tick
+has "2 a bead assigned to the seat wins under a different label (false-NONE)" "$W/out" "seat=ndv nudged bead=assignee-2"
+check "2 the nudge names the bead" "$(cat "$W/nudged" 2>/dev/null)" "ndv assignee-2"
+
+# --- case 3: the default goes through the vault seat-ready.sh, not the old label-only bd query ---
+world
+cat >"$W/beads.json" <<'EOF'
+[{"id":"assignee-3","label":"agent-stack","assignee":"ndv"}]
+EOF
+tick
+check "3 the default delegates to the vault seat-ready.sh" "$(cat "$W/seat-ready-called" 2>/dev/null)" "called"
+
+# --- case 4: with SEAT_READY_CMD unset, the default is $HOME/vault/director/scripts/seat-ready.sh ---
+world
+cat >"$W/beads.json" <<'EOF'
+[{"id":"assignee-4","label":"agent-stack","assignee":"ndv"}]
+EOF
+mkdir -p "$tmp/fakehm/vault/director/scripts"
+cp "$tmp/bin/seat-ready.sh" "$tmp/fakehm/vault/director/scripts/seat-ready.sh"
+env -i HOME="$tmp/fakehm" W="$W" PATH="$tmp/bin:$PATH" \
+  WAKER_SEATS="$W/seats" WAKER_BUDGET="$W/budget" \
+  WAKER_METER_CMD="$tmp/bin/meter" WAKER_ALIVE_CMD="$tmp/bin/alive" \
+  WAKER_IDLE_CMD="$tmp/bin/idle" WAKER_NUDGE_CMD="$tmp/bin/nudge" WAKER_DRAIN_CMD="" \
+  "$waker" >"$W/out" 2>"$W/err"
+echo $? >"$W/rc"
+check "4 tick exit 0" "$(cat "$W/rc")" 0
+check "4 the default is the fake vault seat-ready.sh" "$(cat "$W/seat-ready-called" 2>/dev/null)" "called"
+has "4 the vault script's bead is nudged" "$W/out" "seat=ndv nudged bead=assignee-4"
+
+[ $fails = 0 ] && echo "waker-default-ready-test: PASS" || echo "waker-default-ready-test: FAIL"
+exit $fails
