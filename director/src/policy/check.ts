@@ -170,13 +170,13 @@ function underPrefix(abs: string, prefixAbs: string): boolean {
  * human-gate note events, in seq order — later events win (revoke is how an
  * unlock expires). Returns the surviving approved prefixes.
  */
-function approvedPrefixes(dbPath: string, home: string): string[] {
-  if (!existsSync(dbPath)) return [];
+function approvedPrefixes(dbPath: string, home: string): { prefixes: string[]; error?: string } {
+  if (!existsSync(dbPath)) return { prefixes: [] };
   let db: Database;
   try {
     db = new Database(dbPath, { readonly: true });
-  } catch {
-    return [];
+  } catch (e) {
+    return { prefixes: [], error: oneLine(e) };
   }
   const live = new Set<string>();
   try {
@@ -193,21 +193,29 @@ function approvedPrefixes(dbPath: string, home: string): string[] {
         else live.delete(prefix);
       }
     }
+  } catch (e) {
+    return { prefixes: [], error: oneLine(e) };
   } finally {
     db.close();
   }
-  return [...live];
+  return { prefixes: [...live] };
+}
+
+function oneLine(e: unknown): string {
+  return String(e instanceof Error ? e.message : e).replace(/\s+/g, " ").trim();
 }
 
 /** Allowlist prefix match, plus any live `lane-approve` human-gate unlock. */
-function inLane(abs: string, home: string, opts: LaneOpts): boolean {
+function inLane(abs: string, home: string, opts: LaneOpts, ledger?: { error?: string }): boolean {
   for (const p of ALLOW_PREFIXES) {
     const prefixAbs = toAbs(p.replace(/\/\*+$/, ""), home);
     const real = safeCanon(prefixAbs);
     if (real !== null && underPrefix(abs, real)) return true;
   }
   if (opts.db) {
-    for (const prefix of approvedPrefixes(opts.db, home)) {
+    const { prefixes, error } = approvedPrefixes(opts.db, home);
+    if (error && ledger) ledger.error = error;
+    for (const prefix of prefixes) {
       const real = safeCanon(prefix);
       if (real !== null && underPrefix(abs, real)) return true;
     }
@@ -267,7 +275,14 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
     };
   }
 
-  if (!inLane(abs, home, opts)) {
+  const laneErr: { error?: string } = {};
+  if (!inLane(abs, home, opts, laneErr)) {
+    if (laneErr.error && opts.db) {
+      return {
+        ok: false,
+        reason: `write-lane violation: ${abs} is outside the write-lane allowlist, and the approvals ledger ${resolve(expandHome(opts.db, home))} is unreadable (${laneErr.error}), so no lane-approve unlock can apply. Restore the ledger by hand (operator), then retry.`,
+      };
+    }
     return {
       ok: false,
       reason: `write-lane violation: ${abs} is outside the write-lane allowlist [${ALLOWLIST_DISPLAY.join(", ")}]. ` + allowlistHint(),
