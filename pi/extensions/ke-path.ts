@@ -55,9 +55,51 @@ export function findEntryBySlug(slug: string, root: string): string | null {
 /**
  * Resolve a topic directory inside the vault.
  * Throws if the resolved path would escape the vault root.
+ *
+ * Containing a directory is NOT enough to contain a write: the entry name under
+ * it can itself be a symlink. Writes must go through resolveWriteTarget.
  */
 export function resolveTopicDir(topic: string, root: string): string {
   return contain(resolve(root, topic), root);
+}
+
+/**
+ * Resolve the absolute path a WRITE (ke_add) should land at.
+ *
+ * resolveTopicDir only contains the topic directory; ke_add then built its file
+ * with a bare join(targetDir, slug). A symlink planted at the entry name was
+ * never examined, so writeFileSync followed it out of the vault — confirmed
+ * live: a dangling `notes/pwn.md -> <outside>/pwned.md` made ke_add write
+ * "PWNED" to <outside>/pwned.md. The duplicate check (existsSync) follows
+ * symlinks too, so it only caught links whose target already existed; a dangling
+ * link sailed past it. Repos-9dg52.
+ *
+ * Writes get a stricter rule than reads: the entry itself must be a regular
+ * file (or not exist yet). Never write through a link, even one that resolves
+ * back inside the vault, since that silently overwrites a different entry.
+ * Parent directories are still allowed to be links as long as contain() keeps
+ * the result inside the vault.
+ */
+export function resolveWriteTarget(p: string, root: string): string {
+  const abs = isAbsolute(p) ? p : join(root, p);
+  const target = abs.toLowerCase().endsWith(".md") ? abs : `${abs}.md`;
+
+  // Inspect the entry that will actually be written, before contain() resolves
+  // anything away. lstat (not stat) so a dangling link is still seen as a link.
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch {
+    st = null; // does not exist yet — the normal ke_add case
+  }
+  if (st?.isSymbolicLink()) {
+    throw new Error(`ke: ${target} is a symlink; refusing to write through it`);
+  }
+  if (st && !st.isFile()) {
+    throw new Error(`ke: ${target} is not a regular file`);
+  }
+
+  return contain(target, root);
 }
 
 /**

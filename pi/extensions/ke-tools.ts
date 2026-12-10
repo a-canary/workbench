@@ -9,9 +9,9 @@ import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "child_process";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
-import { join, basename } from "path";
+import { join, basename, dirname } from "path";
 import os from "os";
-import { resolveEntryPath, resolveTopicDir } from "./ke-path.ts";
+import { resolveEntryPath, resolveWriteTarget } from "./ke-path.ts";
 
 const KE_ROOT = process.env.KE_ROOT || join(os.homedir(), "vault", "ke");
 const KE_BIN = process.env.KE_BIN || join(os.homedir(), ".bun", "bin", "ke");
@@ -147,13 +147,15 @@ const keAddTool = defineTool({
 
     const slug = slugify(params.title);
     const topicDir = params.topic.trim();
-    let targetDir: string;
+    let targetPath: string;
     try {
-      targetDir = resolveTopicDir(topicDir, KE_ROOT);
+      // Contain the whole entry path, not just its topic dir: a symlink at the
+      // entry name would otherwise send writeFileSync outside the vault.
+      targetPath = resolveWriteTarget(join(topicDir, `${slug}.md`), KE_ROOT);
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error: ${e.message}` }] };
     }
-    const targetPath = join(targetDir, `${slug}.md`);
+    const targetDir = dirname(targetPath);
 
     // Check for duplicate
     if (existsSync(targetPath)) {
