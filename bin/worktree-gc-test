@@ -20,14 +20,15 @@ fails=0
 check() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got '$2' want '$3'"; fails=1; fi; }
 g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
 
-# Hermetic gh: `gh pr list --head BR --base B --state merged ...` prints $tmp/merged/BR@B (merged PR head oids).
-mkdir -p "$tmp/bin" "$tmp/merged"
+# Hermetic gh: `gh pr list --head BR --base B --state merged ...` prints $tmp/merged/BR@B (merged PR head oids);
+# without --state (gh defaults to open) or with --state open it prints $tmp/open/BR@B.
+mkdir -p "$tmp/bin" "$tmp/merged" "$tmp/open"
 cat >"$tmp/bin/gh" <<EOF
 #!/usr/bin/env bash
-h=; b=; r=; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; -R) r=\$2;; esac; shift; done
+h=; b=; r=; s=open; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; -R) r=\$2;; --state) s=\$2;; esac; shift; done
 [ -n "\$GH_FAIL" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
 [ "\$r" = acme/repo ] || exit 0
-cat "$tmp/merged/\$h@\$b" 2>/dev/null; exit 0
+case "\$s" in merged) cat "$tmp/merged/\$h@\$b";; open) cat "$tmp/open/\$h@\$b";; esac 2>/dev/null; exit 0
 EOF
 chmod +x "$tmp/bin/gh"; export PATH="$tmp/bin:$PATH" TO_TRASH="${TO_TRASH:-$HOME/.local/bin/to-trash}"
 
@@ -142,7 +143,21 @@ out=$("$gc" --root "$root" --dry-run --min-idle 0 2>&1)
 check "squash + later edit, PR merged: would go" "$(verdict "$out" sqedit)" would-remove
 check "pushed past merged PR head: open" "$(verdict "$out" reuse)" open
 check "merged + dirty, fresh: kept dirty" "$(verdict "$out" trashme)" dirty
-old trashme; old nocommit; old logs; old heldpr; old stacked; old failtrash; old lockme; old onmain
+# openpr: dirty, idle, an OPEN (not merged) PR at HEAD -> kept dirty.
+mk openpr; commit openpr o; g -C "$root/openpr" push origin openpr; echo wip >"$root/openpr/notes"
+git -C "$root/openpr" rev-parse HEAD >"$tmp/open/openpr@main"
+# busy: PR merged, dirty, idle, but a process has its cwd inside -> active (checked via a symlinked root,
+# as ~/worktrees is a symlink in production).
+mk busy; commit busy b; g -C "$root/busy" push origin busy; echo wip >"$root/busy/notes"
+git -C "$root/busy" rev-parse HEAD >"$tmp/merged/busy@main"; ln -s "$root" "$tmp/rootlink"
+old trashme; old nocommit; old logs; old heldpr; old stacked; old failtrash; old lockme; old onmain; old openpr; old busy
+(cd "$root/busy/" && exec sleep 600) & busypid=$!
+out=$("$gc" --root "$tmp/rootlink" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "process cwd inside (via symlinked root): active" "$(grep -c "^active $tmp/rootlink/busy\$" <<<"$out")" 1
+kill "$busypid"; wait "$busypid" 2>/dev/null
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "process gone: would-trash" "$(verdict "$out" busy)" would-trash
+check "open PR at HEAD, dirty, idle: kept dirty" "$(verdict "$out" openpr)" dirty
 out=$(TO_TRASH=/bin/false "$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
 check "dry-run never calls to-trash" "$(verdict "$out" failtrash)" would-trash
 out=$(TO_TRASH=/bin/false "$gc" --root "$root" --min-idle 0 --trash-idle 60 2>&1)

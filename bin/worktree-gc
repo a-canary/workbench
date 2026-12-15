@@ -3,7 +3,7 @@
 #
 # For each direct child of --root that is a git worktree, print exactly one
 # line: "<verdict> <path>". Verdicts:
-#   active       - any file touched within --min-idle minutes; kept
+#   active       - any file touched within --min-idle minutes, or a process has its cwd inside; kept
 #   dirty        - uncommitted or untracked changes; kept
 #   unpushed     - HEAD has commits on no remote ref; kept
 #   removed      - clean, pushed, merged into origin default; worktree + branch deleted
@@ -162,6 +162,16 @@ is_active() {
     return 1
 }
 
+# A live process (agent pane, shell, server) has its cwd inside the worktree. /proc cwds are physical
+# paths, so compare against pwd -P (~/worktrees is a symlink to /mnt/fast/worktrees).
+# ponytail: own-user processes only (readlink on others' /proc/*/cwd fails); agents all run as this user.
+CWDS=$(for p in /proc/[0-9]*/cwd; do readlink "$p"; done 2>/dev/null)
+in_use() {
+    local phys
+    phys=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+    awk -v w="$phys" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' <<<"$CWDS"
+}
+
 # Check if HEAD is exactly at the commit of some remote ref.
 head_at_remote_ref() {
     local wt="$1"
@@ -192,8 +202,8 @@ for wt in "$root_abs"/*/; do
     dirty=0
     git -C "$wt" status --porcelain 2>/dev/null | grep -q . && dirty=1
 
-    # 1. Active check (recent file activity)
-    if is_active "$wt" "$MIN_IDLE"; then
+    # 1. Active check (recent file activity, or a process working inside)
+    if is_active "$wt" "$MIN_IDLE" || in_use "$wt"; then
         echo "active $wt"
         continue
     fi
