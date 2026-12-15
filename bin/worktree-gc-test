@@ -27,6 +27,8 @@ cat >"$tmp/bin/gh" <<EOF
 #!/usr/bin/env bash
 h=; b=; r=; s=open; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; -R) r=\$2;; --state) s=\$2;; esac; shift; done
 echo "\$r" >>"$tmp/gh.calls"
+# GH_SPAWN=DIR: a process enters DIR mid-run (gh runs between the step-1 cwd check and the trash lock).
+[ -n "\${GH_SPAWN:-}" ] && { (cd "\$GH_SPAWN" && exec sleep 600) >/dev/null 2>&1 </dev/null & echo \$! >"$tmp/spawn.pid"; }
 [ -n "\$GH_FAIL" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
 [ "\$r" = acme/repo ] || exit 0
 case "\$s" in merged) cat "$tmp/merged/\$h@\$b";; open) cat "$tmp/open/\$h@\$b";; esac 2>/dev/null; exit 0
@@ -231,5 +233,51 @@ check "failed trash releases its lock" "$(git -C "$tmp/main" worktree list --por
 g -C "$root/slugwt" checkout -q --detach; old slugwt
 out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
 check "detached HEAD, dirty, idle: kept dirty" "$(verdict "$out" slugwt)" dirty
+
+# Untracked work hidden by status.showUntrackedFiles=no, and a git status that errors: both count
+# as dirty, never a clean remove (git worktree remove deletes untracked files it was told to hide).
+mk hidden; echo work >"$root/hidden/untracked"; mk broken
+echo junk >"$(git -C "$root/broken" rev-parse --path-format=absolute --git-path index)"
+old hidden; old broken
+g -C "$tmp/main" config status.showUntrackedFiles no
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+g -C "$tmp/main" config --unset status.showUntrackedFiles
+check "untracked hidden by config: dirty" "$(verdict "$out" hidden)" dirty
+check "git status error: dirty" "$(verdict "$out" broken)" dirty
+
+# Failure branches of the trash path: each a PR-merged, dirty, idle worktree alone in its own root,
+# every run under HOME=$tmp so nothing reaches the real trash.
+admin() { git -C "$1" rev-parse --path-format=absolute --git-dir; }
+for w in lockfail movedfail unlockfail; do mk $w; commit $w $w; g -C "$root/$w" push origin $w; echo wip >"$root/$w/notes"
+  git -C "$root/$w" rev-parse HEAD >"$tmp/merged/$w@main"; mkdir -p "$tmp/r-$w"; mv "$root/$w" "$tmp/r-$w/$w"
+  g -C "$tmp/main" worktree repair "$tmp/r-$w/$w"; find "$tmp/r-$w/$w" -exec touch -h -d '3 days ago' {} +; done
+# lock fails (admin dir read-only): trash-failed, to-trash never runs, work in place.
+a=$(admin "$tmp/r-lockfail/lockfail"); chmod a-w "$a"
+out=$(HOME="$tmp" TO_TRASH=/bin/false "$gc" --root "$tmp/r-lockfail" --min-idle 0 --trash-idle 60 2>/dev/null); chmod u+w "$a"
+check "lock failure: trash-failed, work kept" "$out $(cat "$tmp/r-lockfail/lockfail/notes")" "trash-failed $tmp/r-lockfail/lockfail wip"
+# to-trash moves the dir away, then exits 1: trash-incomplete, lock kept so the registration survives.
+printf '#!/bin/sh\nmv "$1" "%s/moved"; exit 1\n' "$tmp" >"$tmp/bin/movefail"; chmod +x "$tmp/bin/movefail"
+a=$(admin "$tmp/r-movedfail/movedfail")
+out=$(HOME="$tmp" TO_TRASH="$tmp/bin/movefail" "$gc" --root "$tmp/r-movedfail" --min-idle 0 --trash-idle 60 2>/dev/null)
+check "to-trash fails after moving: trash-incomplete" "$out" "trash-incomplete $tmp/r-movedfail/movedfail"
+check "trash-incomplete keeps the lock" "$([ -e "$a/locked" ] && echo y || echo n)" y
+# to-trash fails in place, then the unlock fails too: warned on stderr, not swallowed.
+printf '#!/bin/sh\nchmod a-w "$(git -C "$1" rev-parse --path-format=absolute --git-dir)"; exit 1\n' >"$tmp/bin/unlockfail"
+chmod +x "$tmp/bin/unlockfail"; a=$(admin "$tmp/r-unlockfail/unlockfail")
+out=$(HOME="$tmp" TO_TRASH="$tmp/bin/unlockfail" "$gc" --root "$tmp/r-unlockfail" --min-idle 0 --trash-idle 60 2>&1); chmod u+w "$a"
+check "unlock failure is warned" "$(grep -c "^warn: unlock failed for $tmp/r-unlockfail/unlockfail" <<<"$out")" 1
+# Look-alike hosts are not GitHub.
+g -C "$tmp/main" config remote.origin.url https://evilgithub.com/acme/repo.git; : >"$tmp/gh.calls"
+"$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 >/dev/null 2>&1
+g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
+check "look-alike host: gh never asked" "$(grep -c . "$tmp/gh.calls")" 0
+
+# A process cd's into the worktree after the step-1 check: the re-check before the lock keeps it.
+mk race; commit race r; g -C "$root/race" push origin race; echo wip >"$root/race/notes"
+git -C "$root/race" rev-parse HEAD >"$tmp/merged/race@main"; mkdir -p "$tmp/r-race"; mv "$root/race" "$tmp/r-race/race"
+g -C "$tmp/main" worktree repair "$tmp/r-race/race"; find "$tmp/r-race/race" -exec touch -h -d '3 days ago' {} +
+out=$(HOME="$tmp" TO_TRASH=/bin/false GH_SPAWN="$tmp/r-race/race" "$gc" --root "$tmp/r-race" --min-idle 0 --trash-idle 60 2>/dev/null)
+kill "$(cat "$tmp/spawn.pid")" 2>/dev/null
+check "process entering mid-run: active" "$out" "active $tmp/r-race/race"
 
 exit $fails
