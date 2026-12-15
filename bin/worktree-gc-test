@@ -26,6 +26,7 @@ mkdir -p "$tmp/bin" "$tmp/merged" "$tmp/open"
 cat >"$tmp/bin/gh" <<EOF
 #!/usr/bin/env bash
 h=; b=; r=; s=open; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; -R) r=\$2;; --state) s=\$2;; esac; shift; done
+echo "\$r" >>"$tmp/gh.calls"
 [ -n "\$GH_FAIL" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
 [ "\$r" = acme/repo ] || exit 0
 case "\$s" in merged) cat "$tmp/merged/\$h@\$b";; open) cat "$tmp/open/\$h@\$b";; esac 2>/dev/null; exit 0
@@ -185,7 +186,10 @@ check "trashed dir gone" "$(test -e "$root/trashme" && echo y || echo n)" n
 check "trashed work recoverable" "$(cat "$tmp"/trash/*/trashme/notes 2>/dev/null)" wip
 check "trashed branch kept for restore" "$(git -C "$tmp/main" rev-parse -q --verify refs/heads/trashme >/dev/null && echo y || echo n)" y
 entry=$(basename "$(dirname "$(ls -d "$tmp"/trash/*/trashme)")")
+g -C "$tmp/main" worktree prune
+check "trashed registration survives a prune (locked)" "$(git -C "$tmp/main" worktree list | grep -c "$root/trashme ")" 1
 HOME="$tmp" "$TO_TRASH" "$entry" --restore >/dev/null 2>&1
+g -C "$tmp/main" worktree unlock "$root/trashme"
 check "restore = move back, worktree intact" "$(git -C "$root/trashme" status --porcelain 2>/dev/null)" "?? notes"
 out=$("$gc" --root "$tmp" --dry-run --min-idle 0 2>&1)
 check "main checkout never touched" "$(echo "$out" | awk -v p="$tmp/main" '$2==p {print $1}')" main
@@ -209,9 +213,23 @@ for u in git@github.com:acme/repo.git https://github.com/acme/repo.git https://g
   out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
   check "slug from $u" "$(verdict "$out" slugwt)" would-trash
 done
+g -C "$tmp/main" config remote.origin.url https://gitlab.com/acme/repo.git
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "non-GitHub remote: never trashed" "$(verdict "$out" slugwt)" dirty
+check "non-GitHub remote: gh never asked" "$(grep -c gitlab "$tmp/gh.calls")" 0
 g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
 
 out=$(GH_FAIL=1 "$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1 >/dev/null)
 check "gh failure is reported on stderr" "$(grep -c 'warn: gh failed for .*/slugwt' <<<"$out")" 1
+
+
+# to-trash exits 0 but the dir is still there: trash-failed, work kept, our lock released.
+out=$(TO_TRASH=/bin/true "$gc" --root "$root" --min-idle 0 --trash-idle 60 2>&1)
+check "to-trash ok but dir remains: trash-failed" "$(verdict "$out" slugwt)" trash-failed
+check "failed trash releases its lock" "$(git -C "$tmp/main" worktree list --porcelain | awk -v p="$root/slugwt" '$2==p {f=1} f && /^locked/ {print "locked"; exit} f && /^$/ {exit}')" ""
+# Detached HEAD at the merged commit, dirty, idle: no branch, so no PR proof -> kept dirty.
+g -C "$root/slugwt" checkout -q --detach; old slugwt
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "detached HEAD, dirty, idle: kept dirty" "$(verdict "$out" slugwt)" dirty
 
 exit $fails

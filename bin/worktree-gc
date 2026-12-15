@@ -169,7 +169,7 @@ CWDS=$(for p in /proc/[0-9]*/cwd; do readlink "$p"; done 2>/dev/null)
 in_use() {
     local phys
     phys=$(cd "$1" 2>/dev/null && pwd -P) || return 1
-    awk -v w="$phys" '$0 == w || index($0, w "/") == 1 { f = 1 } END { exit !f }' <<<"$CWDS"
+    W="$phys" awk '$0 == ENVIRON["W"] || index($0, ENVIRON["W"] "/") == 1 { f = 1 } END { exit !f }' <<<"$CWDS"
 }
 
 # Check if HEAD is exactly at the commit of some remote ref.
@@ -200,7 +200,9 @@ for wt in "$root_abs"/*/; do
     fi
 
     dirty=0
-    git -C "$wt" status --porcelain 2>/dev/null | grep -q . && dirty=1
+    # Fail closed: a git status error, or untracked files hidden by config, still counts as dirty.
+    st=$(git -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null) || st=error
+    [ -n "$st" ] && dirty=1
 
     # 1. Active check (recent file activity, or a process working inside)
     if is_active "$wt" "$MIN_IDLE" || in_use "$wt"; then
@@ -281,12 +283,18 @@ for wt in "$root_abs"/*/; do
             echo "locked $wt"
         elif [ "$DRY_RUN" -eq 1 ]; then
             echo "would-trash $wt"
-        elif msg=$("$TO_TRASH" "$wt" --reason "worktree-gc: branch ${branch:-?} PR merged, $keep, idle ${TRASH_IDLE}m" 2>&1) \
+        elif ! msg=$(git -C "$wt" worktree lock --reason "trashed by worktree-gc; restore: to-trash <entry> --restore, then git worktree unlock" "$wt" 2>&1); then
+            echo "trash-failed $wt"
+            echo "trash-failed $wt: lock: $(tr '\n' ' ' <<<"$msg" | cut -c1-200)" >&2
+        elif msg=$("$TO_TRASH" "$wt" --reason "worktree-gc: branch ${branch:-?} PR merged, $keep, idle ${TRASH_IDLE}m; registration locked, unlock after restore" 2>&1) \
             && [ ! -e "$wt" ]; then
-            # ponytail: registration and branch stay so a restore is a plain move back; git gc's
-            # gc.worktreePruneExpire (3 months) drops the stale registration later.
+            # Registration + branch stay, locked so no `git worktree prune` (any agent's, or git gc's) drops
+            # them while the dir sits in trash: restore = to-trash --restore + git worktree unlock.
+            # ponytail: the lock outlives the 30-day trash purge, so dead registrations pile up in
+            # `git worktree list` (and pin their branch names); sweep `unlock && prune` here if that bites.
             echo "trashed $wt"
         else
+            [ -e "$wt" ] && git -C "$wt" worktree unlock "$wt" 2>/dev/null
             echo "trash-failed $wt"
             echo "trash-failed $wt: $(tr '\n' ' ' <<<"${msg:-}" | cut -c1-200)" >&2
         fi
