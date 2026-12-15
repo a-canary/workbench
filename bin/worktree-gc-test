@@ -20,11 +20,12 @@ fails=0
 check() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got '$2' want '$3'"; fails=1; fi; }
 g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
 
-# Hermetic gh: `gh pr list --head BR --state merged ...` prints $tmp/merged/BR (a merged PR's head oid) if present.
+# Hermetic gh: `gh pr list --head BR --base B --state merged ...` prints $tmp/merged/BR@B (merged PR head oids).
 mkdir -p "$tmp/bin" "$tmp/merged"
 cat >"$tmp/bin/gh" <<EOF
 #!/usr/bin/env bash
-while [ \$# -gt 0 ]; do [ "\$1" = --head ] && { cat "$tmp/merged/\$2" 2>/dev/null; exit 0; }; shift; done
+h=; b=; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; esac; shift; done
+cat "$tmp/merged/\$h@\$b" 2>/dev/null; exit 0
 EOF
 chmod +x "$tmp/bin/gh"; export PATH="$tmp/bin:$PATH" TO_TRASH="${TO_TRASH:-$HOME/.local/bin/to-trash}"
 
@@ -109,32 +110,60 @@ out=$("$gc" --root "$root" --dry-run --park-days x 2>&1); check "non-numeric par
 mk sqedit; commit sqedit v1; g -C "$root/sqedit" push origin sqedit
 cp "$root/sqedit/sqedit.txt" "$tmp/main/"; g -C "$tmp/main" add -A; g -C "$tmp/main" commit -m sq
 echo v2 >"$tmp/main/sqedit.txt"; g -C "$tmp/main" commit -am edit; g -C "$tmp/main" push origin HEAD:main
-mk reuse; commit reuse r1; g -C "$root/reuse" push origin reuse; git -C "$root/reuse" rev-parse HEAD >"$tmp/merged/reuse"
+mk reuse; commit reuse r1; g -C "$root/reuse" push origin reuse; git -C "$root/reuse" rev-parse HEAD >"$tmp/merged/reuse@main"
 commit reuse r2; g -C "$root/reuse" push origin reuse
 # trashme: merged (PR) but carries untracked work; kept while fresh, trashed (reversibly) once idle.
-mk trashme; commit trashme t; g -C "$root/trashme" push origin trashme; git -C "$root/trashme" rev-parse HEAD >"$tmp/merged/trashme"
+mk trashme; commit trashme t; g -C "$root/trashme" push origin trashme; git -C "$root/trashme" rev-parse HEAD >"$tmp/merged/trashme@main"
 echo wip >"$root/trashme/notes"
+# heldpr: PR merged, clean but holds an ignored log -> trashed once idle.
+mk heldpr; printf '*.log\n' >"$root/heldpr/.gitignore"; commit heldpr h; g -C "$root/heldpr" push origin heldpr
+echo data >"$root/heldpr/run.log"; git -C "$root/heldpr" rev-parse HEAD >"$tmp/merged/heldpr@main"
+# stacked: PR merged into another branch, not the default one -> not merged, dirty kept.
+mk stacked; commit stacked s; g -C "$root/stacked" push origin stacked; echo wip >"$root/stacked/notes"
+git -C "$root/stacked" rev-parse HEAD >"$tmp/merged/stacked@develop"
+# failtrash / lockme: PR merged + dirty; to-trash fails / worktree is locked -> kept, and said so.
+for w in failtrash lockme; do mk $w; commit $w $w; g -C "$root/$w" push origin $w; echo wip >"$root/$w/notes"
+  git -C "$root/$w" rev-parse HEAD >"$tmp/merged/$w@main"; done
+g -C "$tmp/main" worktree lock "$root/lockme"
+# onmain: a second checkout on the default branch (a studio checkout) -> never touched.
+g -C "$tmp/main" worktree add -f "$root/onmain" main
 # nocommit: no commits of its own (trivially content-merged), uncommitted work, no PR: never trashed.
 mk nocommit; echo wip >"$root/nocommit/notes"
 g -C "$tmp/main" fetch origin
 out=$("$gc" --root "$root" --dry-run --min-idle 0 2>&1)
 check "squash + later edit, no PR: open" "$(verdict "$out" sqedit)" open
-git -C "$root/sqedit" rev-parse HEAD >"$tmp/merged/sqedit"
+git -C "$root/sqedit" rev-parse HEAD >"$tmp/merged/sqedit@main"
 out=$("$gc" --root "$root" --dry-run --min-idle 0 2>&1)
 check "squash + later edit, PR merged: would go" "$(verdict "$out" sqedit)" would-remove
 check "pushed past merged PR head: open" "$(verdict "$out" reuse)" open
 check "merged + dirty, fresh: kept dirty" "$(verdict "$out" trashme)" dirty
-old trashme; old nocommit; old logs
+old trashme; old nocommit; old logs; old heldpr; old stacked; old failtrash; old lockme; old onmain
+out=$(TO_TRASH=/bin/false "$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "dry-run never calls to-trash" "$(verdict "$out" failtrash)" would-trash
+out=$(TO_TRASH=/bin/false "$gc" --root "$root" --min-idle 0 --trash-idle 60 2>&1)
+check "to-trash failure is loud and kept" "$(verdict "$out" failtrash)" trash-failed
+check "squash + later edit removed" "$(verdict "$out" sqedit)" removed
+check "failed trash leaves work" "$(cat "$root/failtrash/notes" 2>/dev/null)" wip
+check "locked worktree kept" "$(verdict "$out" lockme)" locked
+check "default-branch checkout never touched" "$(verdict "$out" onmain)" main
+check "PR merged into non-default base: dirty kept" "$(verdict "$out" stacked)" dirty
+out=$("$gc" --root "$root" --dry-run --trash-idle x 2>&1); check "non-numeric trash-idle is a usage error" "$?" 1
+out=$("$gc" --root "$root" --dry-run --min-idle x 2>&1); check "non-numeric min-idle is a usage error" "$?" 1
+out=$("$gc" --root "$root/heldpr" --dry-run --min-idle 0 2>&1)
+check "root inside a checkout: subdirs never judged" "$out" ""
 out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
 check "dry-run: merged + dirty idle would trash" "$(verdict "$out" trashme)" would-trash
 check "no own commits + dirty + no PR, idle: kept dirty" "$(verdict "$out" nocommit)" dirty
 check "content-merged + held + no PR, idle: kept held" "$(verdict "$out" logs)" held
 out=$(HOME="$tmp" "$gc" --root "$tmp/nope" --root "$root" --min-idle 0 --trash-idle 60 2>/dev/null); check "missing root skipped, exit 0" "$?" 0
-check "squash + later edit removed" "$(verdict "$out" sqedit)" removed
 check "merged + dirty idle trashed" "$(verdict "$out" trashme)" trashed
+check "PR merged + held idle trashed" "$(verdict "$out" heldpr)" trashed
 check "trashed dir gone" "$(test -e "$root/trashme" && echo y || echo n)" n
 check "trashed work recoverable" "$(cat "$tmp"/trash/*/trashme/notes 2>/dev/null)" wip
-check "trashed registration pruned" "$(git -C "$tmp/main" worktree list | grep -c trashme)" 0
+check "trashed branch kept for restore" "$(git -C "$tmp/main" rev-parse -q --verify refs/heads/trashme >/dev/null && echo y || echo n)" y
+entry=$(basename "$(dirname "$(ls -d "$tmp"/trash/*/trashme)")")
+HOME="$tmp" "$TO_TRASH" "$entry" --restore >/dev/null 2>&1
+check "restore = move back, worktree intact" "$(git -C "$root/trashme" status --porcelain 2>/dev/null)" "?? notes"
 out=$("$gc" --root "$tmp" --dry-run --min-idle 0 2>&1)
 check "main checkout never touched" "$(echo "$out" | awk -v p="$tmp/main" '$2==p {print $1}')" main
 
