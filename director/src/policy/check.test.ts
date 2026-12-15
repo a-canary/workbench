@@ -113,6 +113,20 @@ test("human-gate lane-approve event unlocks the approved prefix", () => {
   expect(checkWritePath("~/scratch/x", { home, db }).ok).toBe(true);
 });
 
+test("an agent-recorded approval with a trailing owner-ok citation unlocks the prefix", () => {
+  const db = ledgerWith([`lane-approve ${join(home, "scratch")}/ (owner ok: Orca item 4 e32/e36)`]);
+  expect(checkWritePath("~/scratch/x", { home, db }).ok).toBe(true);
+  expect(checkWritePath("~/scratchy/x", { home, db }).ok).toBe(false);
+});
+
+test("the block message tells the agent to record the owner's ok itself, with a citation", () => {
+  const v = checkWritePath("~/scratch/x", { home, db: ledgerWith([]) });
+  expect(v.ok).toBe(false);
+  expect(v.reason).toMatch(/record it yourself/);
+  expect(v.reason).toMatch(/owner ok: /);
+  expect(v.reason).not.toMatch(/never by an agent/);
+});
+
 test("no approval event: out-of-lane path still rejected even with a db present", () => {
   const db = ledgerWith(["some unrelated note"]);
   const v = checkWritePath("~/scratch/x", { home, db });

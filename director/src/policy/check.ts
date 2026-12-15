@@ -355,10 +355,9 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
 }
 
 function allowlistHint(): string {
-  // The operator writes the lane-approve event; an agent writing it would be forging the approval.
-  return 'To unlock, post a /decide card asking the operator to approve the prefix ' +
-    '(bun ~/repos/arc-skills/skills/human-gate-post-webui/decide.ts ask). ' +
-    'The approval is a ledger event kind=note, payload "lane-approve <prefix>", written by the operator, never by an agent.';
+  // Owner ruling 2026-12-15 (Orca item 4): the agent records the owner's plain-words ok itself, citing where it came from.
+  return 'To unlock, get the owner\'s ok in plain words (an Orca item, a /decide card, a chat reply), ' +
+    'then record it yourself: ledger event kind=note, payload "lane-approve <prefix> (owner ok: <where the ok came from>)".';
 }
 
 // --- CLI: the merge-gate / diff-review entry point.
