@@ -20,10 +20,28 @@ fails=0
 check() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got '$2' want '$3'"; fails=1; fi; }
 g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
 
+# Hermetic gh: `gh pr list --head BR --base B --state merged ...` prints $tmp/merged/BR@B (merged PR head oids);
+# without --state (gh defaults to open) or with --state open it prints $tmp/open/BR@B.
+mkdir -p "$tmp/bin" "$tmp/merged" "$tmp/open"
+cat >"$tmp/bin/gh" <<EOF
+#!/usr/bin/env bash
+h=; b=; r=; s=open; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; -R) r=\$2;; --state) s=\$2;; esac; shift; done
+echo "\$r" >>"$tmp/gh.calls"
+# GH_SPAWN=DIR: a process enters DIR mid-run (gh runs between the step-1 cwd check and the trash lock).
+[ -n "\${GH_SPAWN:-}" ] && { (cd "\$GH_SPAWN" && exec sleep 600) >/dev/null 2>&1 </dev/null & echo \$! >"$tmp/spawn.pid"; }
+[ -n "\$GH_FAIL" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
+[ "\$r" = acme/repo ] || exit 0
+case "\$s" in merged) cat "$tmp/merged/\$h@\$b";; open) cat "$tmp/open/\$h@\$b";; esac 2>/dev/null; exit 0
+EOF
+chmod +x "$tmp/bin/gh"; export PATH="$tmp/bin:$PATH" TO_TRASH="${TO_TRASH:-$HOME/.local/bin/to-trash}"
+
 g init --bare "$tmp/origin.git"
 g clone "$tmp/origin.git" "$tmp/main"
 echo base >"$tmp/main/f"; g -C "$tmp/main" add f; g -C "$tmp/main" commit -m base; g -C "$tmp/main" push origin HEAD:main
 g -C "$tmp/main" remote set-head origin main
+# Remote reads as GitHub (gh_slug -> acme/repo); insteadOf keeps fetch/push on the local bare repo.
+g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
+g -C "$tmp/main" config url."$tmp/origin.git".insteadOf git@github.com:acme/repo.git
 root=$tmp/wt; mkdir -p "$root"
 mk() { g -C "$tmp/main" worktree add -b "$1" "$root/$1" origin/main; }
 commit() { echo "$2" >"$root/$1/$1.txt"; g -C "$root/$1" add -A; g -C "$root/$1" commit -m "$2"; }
@@ -95,5 +113,171 @@ check "ahead commit survives" "$(git -C "$root/ahead" log -1 --format=%s 2>/dev/
 check "open data survives" "$(cat "$root/opendata/run.log" 2>/dev/null)" trade
 check "one held check, shared by both paths" "$(grep -c 'ls-files --others --ignored' "$gc")" 1
 out=$("$gc" --root "$root" --dry-run --park-days x 2>&1); check "non-numeric park-days is a usage error" "$?" 1
+
+# Delete on merge (operator 2026-12-15). A squash merge whose lines main later edited defeats merge-tree;
+# a MERGED PR whose head is HEAD settles it. A branch pushed past its merged PR head is not merged.
+mk sqedit; commit sqedit v1; g -C "$root/sqedit" push origin sqedit
+cp "$root/sqedit/sqedit.txt" "$tmp/main/"; g -C "$tmp/main" add -A; g -C "$tmp/main" commit -m sq
+echo v2 >"$tmp/main/sqedit.txt"; g -C "$tmp/main" commit -am edit; g -C "$tmp/main" push origin HEAD:main
+mk reuse; commit reuse r1; g -C "$root/reuse" push origin reuse; git -C "$root/reuse" rev-parse HEAD >"$tmp/merged/reuse@main"
+commit reuse r2; g -C "$root/reuse" push origin reuse
+# trashme: merged (PR) but carries untracked work; kept while fresh, trashed (reversibly) once idle.
+mk trashme; commit trashme t; g -C "$root/trashme" push origin trashme; git -C "$root/trashme" rev-parse HEAD >"$tmp/merged/trashme@main"
+echo wip >"$root/trashme/notes"
+# heldpr: PR merged, clean but holds an ignored log -> trashed once idle.
+mk heldpr; printf '*.log\n' >"$root/heldpr/.gitignore"; commit heldpr h; g -C "$root/heldpr" push origin heldpr
+echo data >"$root/heldpr/run.log"; git -C "$root/heldpr" rev-parse HEAD >"$tmp/merged/heldpr@main"
+# stacked: PR merged into another branch, not the default one -> not merged, dirty kept.
+mk stacked; commit stacked s; g -C "$root/stacked" push origin stacked; echo wip >"$root/stacked/notes"
+git -C "$root/stacked" rev-parse HEAD >"$tmp/merged/stacked@develop"
+# failtrash / lockme: PR merged + dirty; to-trash fails / worktree is locked -> kept, and said so.
+for w in failtrash lockme; do mk $w; commit $w $w; g -C "$root/$w" push origin $w; echo wip >"$root/$w/notes"
+  git -C "$root/$w" rev-parse HEAD >"$tmp/merged/$w@main"; done
+g -C "$tmp/main" worktree lock "$root/lockme"
+# onmain: a second checkout on the default branch (a studio checkout) -> never touched.
+g -C "$tmp/main" worktree add -f "$root/onmain" main
+# nocommit: no commits of its own (trivially content-merged), uncommitted work, no PR: never trashed.
+mk nocommit; echo wip >"$root/nocommit/notes"
+g -C "$tmp/main" fetch origin
+out=$("$gc" --root "$root" --dry-run --min-idle 0 2>&1)
+check "squash + later edit, no PR: open" "$(verdict "$out" sqedit)" open
+git -C "$root/sqedit" rev-parse HEAD >"$tmp/merged/sqedit@main"
+out=$("$gc" --root "$root" --dry-run --min-idle 0 2>&1)
+check "squash + later edit, PR merged: would go" "$(verdict "$out" sqedit)" would-remove
+check "pushed past merged PR head: open" "$(verdict "$out" reuse)" open
+check "merged + dirty, fresh: kept dirty" "$(verdict "$out" trashme)" dirty
+# openpr: dirty, idle, an OPEN (not merged) PR at HEAD -> kept dirty.
+mk openpr; commit openpr o; g -C "$root/openpr" push origin openpr; echo wip >"$root/openpr/notes"
+git -C "$root/openpr" rev-parse HEAD >"$tmp/open/openpr@main"
+# busy: PR merged, dirty, idle, but a process has its cwd inside -> active (checked via a symlinked root,
+# as ~/worktrees is a symlink in production).
+mk busy; commit busy b; g -C "$root/busy" push origin busy; echo wip >"$root/busy/notes"
+git -C "$root/busy" rev-parse HEAD >"$tmp/merged/busy@main"; ln -s "$root" "$tmp/rootlink"
+old trashme; old nocommit; old logs; old heldpr; old stacked; old failtrash; old lockme; old onmain; old openpr; old busy
+(cd "$root/busy/" && exec sleep 600) & busypid=$!
+out=$("$gc" --root "$tmp/rootlink" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "process cwd inside (via symlinked root): active" "$(grep -c "^active $tmp/rootlink/busy\$" <<<"$out")" 1
+kill "$busypid"; wait "$busypid" 2>/dev/null
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "process gone: would-trash" "$(verdict "$out" busy)" would-trash
+check "open PR at HEAD, dirty, idle: kept dirty" "$(verdict "$out" openpr)" dirty
+out=$(TO_TRASH=/bin/false "$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "dry-run never calls to-trash" "$(verdict "$out" failtrash)" would-trash
+out=$(TO_TRASH=/bin/false "$gc" --root "$root" --min-idle 0 --trash-idle 60 2>&1)
+check "to-trash failure is loud and kept" "$(verdict "$out" failtrash)" trash-failed
+check "squash + later edit removed" "$(verdict "$out" sqedit)" removed
+check "failed trash leaves work" "$(cat "$root/failtrash/notes" 2>/dev/null)" wip
+check "locked worktree kept" "$(verdict "$out" lockme)" locked
+out2=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "dry-run agrees on locked" "$(verdict "$out2" lockme)" locked
+check "default-branch checkout never touched" "$(verdict "$out" onmain)" main
+check "PR merged into non-default base: dirty kept" "$(verdict "$out" stacked)" dirty
+out=$("$gc" --root "$root" --dry-run --trash-idle x 2>&1); check "non-numeric trash-idle is a usage error" "$?" 1
+out=$("$gc" --root "$root" --dry-run --min-idle x 2>&1); check "non-numeric min-idle is a usage error" "$?" 1
+mkdir -p "$root/onmain/sub"; echo x >"$root/onmain/sub/f"
+out=$("$gc" --root "$root/onmain" --dry-run --min-idle 0 2>&1)
+check "root inside a checkout: subdirs never judged" "$out" ""
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "dry-run: merged + dirty idle would trash" "$(verdict "$out" trashme)" would-trash
+check "no own commits + dirty + no PR, idle: kept dirty" "$(verdict "$out" nocommit)" dirty
+check "content-merged + held + no PR, idle: kept held" "$(verdict "$out" logs)" held
+out=$(HOME="$tmp" "$gc" --root "$tmp/nope" --root "$root" --min-idle 0 --trash-idle 60 2>/dev/null); check "missing root skipped, exit 0" "$?" 0
+check "merged + dirty idle trashed" "$(verdict "$out" trashme)" trashed
+check "PR merged + held idle trashed" "$(verdict "$out" heldpr)" trashed
+check "trashed dir gone" "$(test -e "$root/trashme" && echo y || echo n)" n
+check "trashed work recoverable" "$(cat "$tmp"/trash/*/trashme/notes 2>/dev/null)" wip
+check "trashed branch kept for restore" "$(git -C "$tmp/main" rev-parse -q --verify refs/heads/trashme >/dev/null && echo y || echo n)" y
+entry=$(basename "$(dirname "$(ls -d "$tmp"/trash/*/trashme)")")
+g -C "$tmp/main" worktree prune
+check "trashed registration survives a prune (locked)" "$(git -C "$tmp/main" worktree list | grep -c "$root/trashme ")" 1
+HOME="$tmp" "$TO_TRASH" "$entry" --restore >/dev/null 2>&1
+g -C "$tmp/main" worktree unlock "$root/trashme"
+check "restore = move back, worktree intact" "$(git -C "$root/trashme" status --porcelain 2>/dev/null)" "?? notes"
+out=$("$gc" --root "$tmp" --dry-run --min-idle 0 2>&1)
+check "main checkout never touched" "$(echo "$out" | awk -v p="$tmp/main" '$2==p {print $1}')" main
+
+# A main checkout (its own .git dir) on a feature branch with a merged PR at HEAD, dirty and idle:
+# still "main" - trashing it would take .git, every branch and every linked worktree's admin dir.
+g clone "$tmp/origin.git" "$root/clone2"; g -C "$root/clone2" config remote.origin.url git@github.com:acme/repo.git
+g -C "$root/clone2" config url."$tmp/origin.git".insteadOf git@github.com:acme/repo.git
+g -C "$root/clone2" remote set-head origin main; g -C "$root/clone2" checkout -b feat2
+echo f >"$root/clone2/f2"; g -C "$root/clone2" add -A; g -C "$root/clone2" commit -m f2; g -C "$root/clone2" push origin feat2
+git -C "$root/clone2" rev-parse HEAD >"$tmp/merged/feat2@main"; echo wip >"$root/clone2/notes"; old clone2
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "main checkout on a feature branch, PR merged, dirty, idle: main" "$(verdict "$out" clone2)" main
+
+# Every GitHub remote form resolves to acme/repo (the stub answers only that slug).
+mk slugwt; commit slugwt sl; g -C "$root/slugwt" push origin slugwt; echo wip >"$root/slugwt/notes"
+git -C "$root/slugwt" rev-parse HEAD >"$tmp/merged/slugwt@main"; old slugwt
+for u in git@github.com:acme/repo.git https://github.com/acme/repo.git https://github.com/acme/repo \
+         https://github.com/acme/repo/ ssh://git@github.com/acme/repo.git; do
+  g -C "$tmp/main" config remote.origin.url "$u"
+  out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+  check "slug from $u" "$(verdict "$out" slugwt)" would-trash
+done
+g -C "$tmp/main" config remote.origin.url https://gitlab.com/acme/repo.git
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "non-GitHub remote: never trashed" "$(verdict "$out" slugwt)" dirty
+check "non-GitHub remote: gh never asked" "$(grep -c gitlab "$tmp/gh.calls")" 0
+g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
+
+out=$(GH_FAIL=1 "$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1 >/dev/null)
+check "gh failure is reported on stderr" "$(grep -c 'warn: gh failed for .*/slugwt' <<<"$out")" 1
+
+
+# to-trash exits 0 but the dir is still there: trash-failed, work kept, our lock released.
+out=$(TO_TRASH=/bin/true "$gc" --root "$root" --min-idle 0 --trash-idle 60 2>&1)
+check "to-trash ok but dir remains: trash-failed" "$(verdict "$out" slugwt)" trash-failed
+check "failed trash releases its lock" "$(git -C "$tmp/main" worktree list --porcelain | awk -v p="$root/slugwt" '$2==p {f=1} f && /^locked/ {print "locked"; exit} f && /^$/ {exit}')" ""
+# Detached HEAD at the merged commit, dirty, idle: no branch, so no PR proof -> kept dirty.
+g -C "$root/slugwt" checkout -q --detach; old slugwt
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "detached HEAD, dirty, idle: kept dirty" "$(verdict "$out" slugwt)" dirty
+
+# Untracked work hidden by status.showUntrackedFiles=no, and a git status that errors: both count
+# as dirty, never a clean remove (git worktree remove deletes untracked files it was told to hide).
+mk hidden; echo work >"$root/hidden/untracked"; mk broken
+echo junk >"$(git -C "$root/broken" rev-parse --path-format=absolute --git-path index)"
+old hidden; old broken
+g -C "$tmp/main" config status.showUntrackedFiles no
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+g -C "$tmp/main" config --unset status.showUntrackedFiles
+check "untracked hidden by config: dirty" "$(verdict "$out" hidden)" dirty
+check "git status error: dirty" "$(verdict "$out" broken)" dirty
+
+# Failure branches of the trash path: each a PR-merged, dirty, idle worktree alone in its own root,
+# every run under HOME=$tmp so nothing reaches the real trash.
+admin() { git -C "$1" rev-parse --path-format=absolute --git-dir; }
+for w in lockfail movedfail unlockfail; do mk $w; commit $w $w; g -C "$root/$w" push origin $w; echo wip >"$root/$w/notes"
+  git -C "$root/$w" rev-parse HEAD >"$tmp/merged/$w@main"; mkdir -p "$tmp/r-$w"; mv "$root/$w" "$tmp/r-$w/$w"
+  g -C "$tmp/main" worktree repair "$tmp/r-$w/$w"; find "$tmp/r-$w/$w" -exec touch -h -d '3 days ago' {} +; done
+# lock fails (admin dir read-only): trash-failed, to-trash never runs, work in place.
+a=$(admin "$tmp/r-lockfail/lockfail"); chmod a-w "$a"
+out=$(HOME="$tmp" TO_TRASH=/bin/false "$gc" --root "$tmp/r-lockfail" --min-idle 0 --trash-idle 60 2>/dev/null); chmod u+w "$a"
+check "lock failure: trash-failed, work kept" "$out $(cat "$tmp/r-lockfail/lockfail/notes")" "trash-failed $tmp/r-lockfail/lockfail wip"
+# to-trash moves the dir away, then exits 1: trash-incomplete, lock kept so the registration survives.
+printf '#!/bin/sh\nmv "$1" "%s/moved"; exit 1\n' "$tmp" >"$tmp/bin/movefail"; chmod +x "$tmp/bin/movefail"
+a=$(admin "$tmp/r-movedfail/movedfail")
+out=$(HOME="$tmp" TO_TRASH="$tmp/bin/movefail" "$gc" --root "$tmp/r-movedfail" --min-idle 0 --trash-idle 60 2>/dev/null)
+check "to-trash fails after moving: trash-incomplete" "$out" "trash-incomplete $tmp/r-movedfail/movedfail"
+check "trash-incomplete keeps the lock" "$([ -e "$a/locked" ] && echo y || echo n)" y
+# to-trash fails in place, then the unlock fails too: warned on stderr, not swallowed.
+printf '#!/bin/sh\nchmod a-w "$(git -C "$1" rev-parse --path-format=absolute --git-dir)"; exit 1\n' >"$tmp/bin/unlockfail"
+chmod +x "$tmp/bin/unlockfail"; a=$(admin "$tmp/r-unlockfail/unlockfail")
+out=$(HOME="$tmp" TO_TRASH="$tmp/bin/unlockfail" "$gc" --root "$tmp/r-unlockfail" --min-idle 0 --trash-idle 60 2>&1); chmod u+w "$a"
+check "unlock failure is warned" "$(grep -c "^warn: unlock failed for $tmp/r-unlockfail/unlockfail" <<<"$out")" 1
+# Look-alike hosts are not GitHub.
+g -C "$tmp/main" config remote.origin.url https://evilgithub.com/acme/repo.git; : >"$tmp/gh.calls"
+"$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 >/dev/null 2>&1
+g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
+check "look-alike host: gh never asked" "$(grep -c . "$tmp/gh.calls")" 0
+
+# A process cd's into the worktree after the step-1 check: the re-check before the lock keeps it.
+mk race; commit race r; g -C "$root/race" push origin race; echo wip >"$root/race/notes"
+git -C "$root/race" rev-parse HEAD >"$tmp/merged/race@main"; mkdir -p "$tmp/r-race"; mv "$root/race" "$tmp/r-race/race"
+g -C "$tmp/main" worktree repair "$tmp/r-race/race"; find "$tmp/r-race/race" -exec touch -h -d '3 days ago' {} +
+out=$(HOME="$tmp" TO_TRASH=/bin/false GH_SPAWN="$tmp/r-race/race" "$gc" --root "$tmp/r-race" --min-idle 0 --trash-idle 60 2>/dev/null)
+kill "$(cat "$tmp/spawn.pid")" 2>/dev/null
+check "process entering mid-run: active" "$out" "active $tmp/r-race/race"
 
 exit $fails
