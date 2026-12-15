@@ -119,15 +119,24 @@ is_merged() {
 # Exact match only: a stale checkout behind a merged head (develop, release/*) is not merged.
 # Any gh failure (offline, non-GitHub remote) = not merged.
 pr_merged() {
-    local wt="$1" base="$2" branch url slug head
+    local wt="$1" base="$2" branch url slug head heads
     [ -n "$base" ] || return 1
     branch=$(git -C "$wt" symbolic-ref --short -q HEAD) || return 1
-    url=$(git -C "$wt" remote get-url origin 2>/dev/null) || return 1
-    slug=$(sed -E 's#^.*github\.com[:/]##; s#\.git$##' <<<"$url")
+    url=$(git -C "$wt" config --get remote.origin.url) || return 1
+    [[ "$url" == *github.com[:/]* ]] || return 1
+    slug=$(gh_slug "$url")
     head=$(git -C "$wt" rev-parse HEAD) || return 1
-    gh pr list -R "$slug" --head "$branch" --base "${base#origin/}" --state merged \
-        --json headRefOid --jq '.[].headRefOid' 2>/dev/null | grep -qx "$head"
+    # A gh failure (auth, network, rate limit) must not pass for "no merged PR": say so on stderr.
+    if ! heads=$(gh pr list -R "$slug" --head "$branch" --base "${base#origin/}" --state merged \
+        --json headRefOid --jq '.[].headRefOid' 2>&1); then
+        echo "warn: gh failed for $wt ($slug): $(tr '\n' ' ' <<<"$heads" | cut -c1-200)" >&2
+        return 1
+    fi
+    grep -qx "$head" <<<"$heads"
 }
+
+# owner/repo from any GitHub remote form: git@github.com:o/r(.git), https://github.com/o/r(.git)(/), ssh://git@github.com/o/r
+gh_slug() { sed -E 's#/+$##; s#\.git$##; s#^.*github\.com[:/]+##' <<<"$1"; }
 
 # Main repo dir (parent of the common git dir); empty on failure.
 main_repo_of() {
@@ -258,10 +267,10 @@ for wt in "$root_abs"/*/; do
     if [ -n "$keep" ]; then
         if is_active "$wt" "$TRASH_IDLE"; then
             echo "$keep $wt"
-        elif [ "$DRY_RUN" -eq 1 ]; then
-            echo "would-trash $wt"
         elif [ -e "$(git -C "$wt" rev-parse --path-format=absolute --git-dir)/locked" ]; then
             echo "locked $wt"
+        elif [ "$DRY_RUN" -eq 1 ]; then
+            echo "would-trash $wt"
         elif msg=$("$TO_TRASH" "$wt" --reason "worktree-gc: branch ${branch:-?} PR merged, $keep, idle ${TRASH_IDLE}m" 2>&1) \
             && [ ! -e "$wt" ]; then
             # ponytail: registration and branch stay so a restore is a plain move back; git gc's

@@ -24,7 +24,9 @@ g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@" >/dev
 mkdir -p "$tmp/bin" "$tmp/merged"
 cat >"$tmp/bin/gh" <<EOF
 #!/usr/bin/env bash
-h=; b=; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; esac; shift; done
+h=; b=; r=; while [ \$# -gt 0 ]; do case "\$1" in --head) h=\$2;; --base) b=\$2;; -R) r=\$2;; esac; shift; done
+[ -n "\$GH_FAIL" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
+[ "\$r" = acme/repo ] || exit 0
 cat "$tmp/merged/\$h@\$b" 2>/dev/null; exit 0
 EOF
 chmod +x "$tmp/bin/gh"; export PATH="$tmp/bin:$PATH" TO_TRASH="${TO_TRASH:-$HOME/.local/bin/to-trash}"
@@ -33,6 +35,9 @@ g init --bare "$tmp/origin.git"
 g clone "$tmp/origin.git" "$tmp/main"
 echo base >"$tmp/main/f"; g -C "$tmp/main" add f; g -C "$tmp/main" commit -m base; g -C "$tmp/main" push origin HEAD:main
 g -C "$tmp/main" remote set-head origin main
+# Remote reads as GitHub (gh_slug -> acme/repo); insteadOf keeps fetch/push on the local bare repo.
+g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
+g -C "$tmp/main" config url."$tmp/origin.git".insteadOf git@github.com:acme/repo.git
 root=$tmp/wt; mkdir -p "$root"
 mk() { g -C "$tmp/main" worktree add -b "$1" "$root/$1" origin/main; }
 commit() { echo "$2" >"$root/$1/$1.txt"; g -C "$root/$1" add -A; g -C "$root/$1" commit -m "$2"; }
@@ -145,11 +150,14 @@ check "to-trash failure is loud and kept" "$(verdict "$out" failtrash)" trash-fa
 check "squash + later edit removed" "$(verdict "$out" sqedit)" removed
 check "failed trash leaves work" "$(cat "$root/failtrash/notes" 2>/dev/null)" wip
 check "locked worktree kept" "$(verdict "$out" lockme)" locked
+out2=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "dry-run agrees on locked" "$(verdict "$out2" lockme)" locked
 check "default-branch checkout never touched" "$(verdict "$out" onmain)" main
 check "PR merged into non-default base: dirty kept" "$(verdict "$out" stacked)" dirty
 out=$("$gc" --root "$root" --dry-run --trash-idle x 2>&1); check "non-numeric trash-idle is a usage error" "$?" 1
 out=$("$gc" --root "$root" --dry-run --min-idle x 2>&1); check "non-numeric min-idle is a usage error" "$?" 1
-out=$("$gc" --root "$root/heldpr" --dry-run --min-idle 0 2>&1)
+mkdir -p "$root/onmain/sub"; echo x >"$root/onmain/sub/f"
+out=$("$gc" --root "$root/onmain" --dry-run --min-idle 0 2>&1)
 check "root inside a checkout: subdirs never judged" "$out" ""
 out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
 check "dry-run: merged + dirty idle would trash" "$(verdict "$out" trashme)" would-trash
@@ -166,5 +174,29 @@ HOME="$tmp" "$TO_TRASH" "$entry" --restore >/dev/null 2>&1
 check "restore = move back, worktree intact" "$(git -C "$root/trashme" status --porcelain 2>/dev/null)" "?? notes"
 out=$("$gc" --root "$tmp" --dry-run --min-idle 0 2>&1)
 check "main checkout never touched" "$(echo "$out" | awk -v p="$tmp/main" '$2==p {print $1}')" main
+
+# A main checkout (its own .git dir) on a feature branch with a merged PR at HEAD, dirty and idle:
+# still "main" - trashing it would take .git, every branch and every linked worktree's admin dir.
+g clone "$tmp/origin.git" "$root/clone2"; g -C "$root/clone2" config remote.origin.url git@github.com:acme/repo.git
+g -C "$root/clone2" config url."$tmp/origin.git".insteadOf git@github.com:acme/repo.git
+g -C "$root/clone2" remote set-head origin main; g -C "$root/clone2" checkout -b feat2
+echo f >"$root/clone2/f2"; g -C "$root/clone2" add -A; g -C "$root/clone2" commit -m f2; g -C "$root/clone2" push origin feat2
+git -C "$root/clone2" rev-parse HEAD >"$tmp/merged/feat2@main"; echo wip >"$root/clone2/notes"; old clone2
+out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+check "main checkout on a feature branch, PR merged, dirty, idle: main" "$(verdict "$out" clone2)" main
+
+# Every GitHub remote form resolves to acme/repo (the stub answers only that slug).
+mk slugwt; commit slugwt sl; g -C "$root/slugwt" push origin slugwt; echo wip >"$root/slugwt/notes"
+git -C "$root/slugwt" rev-parse HEAD >"$tmp/merged/slugwt@main"; old slugwt
+for u in git@github.com:acme/repo.git https://github.com/acme/repo.git https://github.com/acme/repo \
+         https://github.com/acme/repo/ ssh://git@github.com/acme/repo.git; do
+  g -C "$tmp/main" config remote.origin.url "$u"
+  out=$("$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1)
+  check "slug from $u" "$(verdict "$out" slugwt)" would-trash
+done
+g -C "$tmp/main" config remote.origin.url git@github.com:acme/repo.git
+
+out=$(GH_FAIL=1 "$gc" --root "$root" --dry-run --min-idle 0 --trash-idle 60 2>&1 >/dev/null)
+check "gh failure is reported on stderr" "$(grep -c 'warn: gh failed for .*/slugwt' <<<"$out")" 1
 
 exit $fails
