@@ -1,0 +1,21 @@
+#!/bin/bash
+# deploy-stable-smoke: dry-run deploy-stable.sh into a throwaway HOME (stub bench, no
+# arc-skills fetch), then start pi on the deployed extensions dir. Fails if pi reports
+# any extension it cannot load: a top-level helper or test file breaks startup (repos-0b6il).
+# Usage: bin/deploy-stable-smoke   (PI=path/to/pi to override)
+set -euo pipefail
+WB="$(cd "$(dirname "$0")/.." && pwd)"
+PI="${PI:-$HOME/.pi/agent/bin/pi}"
+S=$(mktemp -d)
+trap 'rm -rf "$S"' EXIT
+mkdir -p "$S/home/.pi/agent/extensions" "$S/home/repos/arc-skills/.git" "$S/bench/bin"
+printf '#!/bin/sh\nexit 0\n' > "$S/bench/bin/bench"; chmod +x "$S/bench/bin/bench"
+
+HOME="$S/home" HARNESS_BENCH="$S/bench" DEPLOY_STATE="$S/state.json" LOG="$S/deploy.log" \
+  "$WB/bin/deploy-stable.sh" > /dev/null 2>&1 || { echo "FAIL: deploy-stable exited non-zero"; cat "$S/deploy.log"; exit 1; }
+grep -q 'deploy complete' "$S/deploy.log" || { echo "FAIL: deploy did not complete"; cat "$S/deploy.log"; exit 1; }
+
+out=$(HOME="$S/home" timeout 120 "$PI" --agent-dir "$S/home/.pi/agent" --no-session --list-models 2>&1 || true)
+n=$(ls "$S/home/.pi/agent/extensions"/*.ts | wc -l)
+if grep 'Failed to load extension' <<<"$out"; then echo "FAIL: pi could not load the deployed extensions"; exit 1; fi
+echo "PASS: pi loaded all $n deployed top-level extensions"
