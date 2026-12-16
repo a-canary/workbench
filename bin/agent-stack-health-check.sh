@@ -36,15 +36,15 @@ fi
 report_section "Blocked Beads"
 if ! blocked=$(cd ~/repos && bd list --status blocked --limit 20 2>&1); then
     report_issue "bd list --status blocked failed: ${blocked%%$'\n'*}"
-elif [[ -z "$blocked" ]]; then
+elif [[ -z "$blocked" || "$blocked" == "No issues found." ]]; then  # bd's own "none" answer
     report_ok "No blocked beads"
 else
     count=$(echo "$blocked" | grep -c '^●' || true)
     if [[ $count -gt 0 ]]; then
         report_issue "$count blocked beads:"
         echo "$blocked" | grep '^●' | head -10 | sed 's/^/    /'
-    else
-        report_ok "No blocked beads"
+    else  # never a quiet OK: output we cannot read is an issue, not "none"
+        report_issue "bd list --status blocked: unrecognised output: ${blocked%%$'\n'*}"
     fi
 fi
 

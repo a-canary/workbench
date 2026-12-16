@@ -36,6 +36,8 @@ world; echo '{"result":{"workspaces":[]}}' >"$d/herdr.json"; check "herdr listin
 world; echo '{"result":{"workspaces":[{"label":"x","agent_status":"crashed"}]}}' >"$d/herdr.json"
 check "an unexpected seat status is an issue" issue
 world; echo '● repos-x blocked thing' >"$d/bd.blocked"; check "a blocked bead is an issue" issue
+world; echo 'No issues found.' >"$d/bd.blocked"; check "bd's own none answer is OK" ok
+world; echo '  * repos-x blocked thing' >"$d/bd.blocked"; check "unrecognised bd output is an issue" issue
 world; echo 'ERROR boom' >"$d/home/.config/herdr/herdr-server.log"; check "a herdr server error is an issue" issue
 world; rm "$d/home/.config/herdr/herdr-client.log"; check "a missing herdr client log is an issue" issue
 world; : >"$d/herdr.json"; check "herdr down (empty answer) is an issue" issue
