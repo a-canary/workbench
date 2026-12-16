@@ -3,37 +3,56 @@
 #
 # For each direct child of --root that is a git worktree, print exactly one
 # line: "<verdict> <path>". Verdicts:
-#   active       - any file touched within --min-idle minutes; kept
+#   active       - any file touched within --min-idle minutes, or a process has its cwd inside; kept
 #   dirty        - uncommitted or untracked changes; kept
 #   unpushed     - HEAD has commits on no remote ref; kept
 #   removed      - clean, pushed, merged into origin default; worktree + branch deleted
 #   would-remove - same as removed but --dry-run; nothing deleted
-#   held         - merged but holds gitignored files other than build caches; kept
+#   held         - merged but holds gitignored files other than build caches, touched within --trash-idle; kept
+#   dirty        - (also) merged with uncommitted changes, touched within --trash-idle; kept
+#   trashed      - merged, idle --trash-idle or more, but dirty or held: moved to ~/trash via to-trash
+#                  (reversible: registration locked + branch kept; restore = to-trash --restore, then
+#                  git worktree unlock) (operator 2026-12-15)
+#   would-trash  - same as trashed but --dry-run
+#   trash-failed - lock or to-trash failed and the dir is still in place; kept, unlocked, reason on stderr
+#   trash-incomplete - to-trash failed after the dir left its path; registration stays locked, see stderr
+#   locked       - merged, would trash, but `git worktree lock`ed; kept
 #   open         - pushed but not merged; kept
 #   parked       - open, idle --park-days or more, and lossless; worktree removed, branch kept
 #   would-park   - same as parked but --dry-run; nothing removed
+#   main         - the repo's main checkout or a worktree on the default branch; never touched
 #
+# Merged = merge-tree says HEAD's content is already in origin default, OR GitHub has a PR from this
+# branch MERGED into the default branch whose head is exactly HEAD (squash merges after main moved on).
+# Trashing needs the PR: a branch with no commits of its own is trivially content-merged.
+# --root may repeat; a missing root is skipped with a note on stderr (so cron globs can be loose).
 # Non-git children are skipped silently. Never uses --force on worktree remove.
 set -u
 
-ROOT="${HOME}/worktrees"
+ROOTS=()
 DRY_RUN=0
 MIN_IDLE=60
+TRASH_IDLE=1440
 PARK_DAYS=-1
 IGNORED_CACHES="node_modules .venv venv __pycache__ dist build .pytest_cache target .next coverage .turbo"
+TO_TRASH="${TO_TRASH:-$HOME/.local/bin/to-trash}"
 
 usage() {
-    echo "Usage: worktree-gc [--root DIR] [--dry-run] [--min-idle MIN] [--park-days N]"
+    echo "Usage: worktree-gc [--root DIR]... [--dry-run] [--min-idle MIN] [--trash-idle MIN] [--park-days N]"
     exit 1
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --root)
-            ROOT="$2"; shift 2 ;;
+            ROOTS+=("$2"); shift 2 ;;
+        --trash-idle)
+            [[ "$2" =~ ^[0-9]+$ ]] || usage
+            TRASH_IDLE="$2"; shift 2 ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --min-idle)
+            [[ "$2" =~ ^[0-9]+$ ]] || usage
             MIN_IDLE="$2"; shift 2 ;;
         --park-days)
             if ! [[ "$2" =~ ^[0-9]+$ ]]; then usage; fi
@@ -43,8 +62,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Resolve root to absolute path
-ROOT=$(cd "$ROOT" 2>/dev/null && pwd) || { echo "error: root '$ROOT' not found" >&2; exit 1; }
+[ ${#ROOTS[@]} -eq 0 ] && ROOTS=("${HOME}/worktrees")
 
 # Determine the origin default branch for a worktree.
 # Falls back to origin/main, then origin/master.
@@ -98,6 +116,39 @@ is_merged() {
     [ -n "$merged_tree" ] && [ "$merged_tree" = "$base_tree" ]
 }
 
+# GitHub has a PR from this branch MERGED into the default branch whose head commit is exactly HEAD,
+# so nothing local postdates the merge. Covers squash merges whose lines main has since edited.
+# Exact match only: a stale checkout behind a merged head (develop, release/*) is not merged.
+# Any gh failure (offline, non-GitHub remote) = not merged.
+pr_merged() {
+    local wt="$1" base="$2" branch url slug head heads
+    [ -n "$base" ] || return 1
+    branch=$(git -C "$wt" symbolic-ref --short -q HEAD) || return 1
+    url=$(git -C "$wt" config --get remote.origin.url) || return 1
+    [[ "$url" =~ (^|@|//)github\.com[:/] ]] || return 1
+    slug=$(gh_slug "$url")
+    head=$(git -C "$wt" rev-parse HEAD) || return 1
+    # A gh failure (auth, network, rate limit) must not pass for "no merged PR": say so on stderr.
+    if ! heads=$(gh pr list -R "$slug" --head "$branch" --base "${base#origin/}" --state merged \
+        --json headRefOid --jq '.[].headRefOid' 2>&1); then
+        echo "warn: gh failed for $wt ($slug): $(tr '\n' ' ' <<<"$heads" | cut -c1-200)" >&2
+        return 1
+    fi
+    grep -qx "$head" <<<"$heads"
+}
+
+# owner/repo from any GitHub remote form: git@github.com:o/r(.git), https://github.com/o/r(.git)(/), ssh://git@github.com/o/r
+gh_slug() { sed -E 's#/+$##; s#\.git$##; s#^.*github\.com[:/]+##' <<<"$1"; }
+
+# Main repo dir (parent of the common git dir); empty on failure.
+main_repo_of() {
+    local wt="$1" common
+    common=$(git -C "$wt" rev-parse --git-common-dir 2>/dev/null) || return 1
+    [[ "$common" != /* ]] && common="$wt/$common"
+    common=$(cd "$common" 2>/dev/null && pwd) || return 1
+    dirname "$common"
+}
+
 # Check if any file (excluding .git) was modified within MIN_IDLE minutes.
 is_active() {
     local wt="$1" minutes="$2"
@@ -113,42 +164,83 @@ is_active() {
     return 1
 }
 
+# A live process (agent pane, shell, server) has its cwd inside the worktree. /proc cwds are physical
+# paths, so compare against pwd -P (~/worktrees is a symlink to /mnt/fast/worktrees).
+# Read fresh on every call (one find, ~20ms), so a shell that cd's in mid-run is still seen.
+# ponytail: own-user processes only (others' /proc/*/cwd is unreadable); agents all run as this user.
+# Open files with a cwd elsewhere (git -C, editors) are covered only by the mtime window.
+in_use() {
+    local phys
+    phys=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+    find /proc -mindepth 2 -maxdepth 2 -name cwd -printf '%l\n' 2>/dev/null \
+        | W="$phys" awk '$0 == ENVIRON["W"] || index($0, ENVIRON["W"] "/") == 1 { f = 1 } END { exit !f }'
+}
+
 # Check if HEAD is exactly at the commit of some remote ref.
 head_at_remote_ref() {
     local wt="$1"
     git -C "$wt" for-each-ref --points-at HEAD refs/remotes 2>/dev/null | grep -q .
 }
 
-for wt in "$ROOT"/*/; do
+for root in "${ROOTS[@]}"; do
+root_abs=$(cd "$root" 2>/dev/null && pwd) || { echo "skip root '$root': not found" >&2; continue; }
+for wt in "$root_abs"/*/; do
     [ -d "$wt" ] || continue
     wt="${wt%/}"
 
-    # Skip if not a git worktree
-    if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1; then
+    # Skip if not a git worktree, or only a subdirectory inside one (a --root pointed into a checkout)
+    if ! git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 \
+        || [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" != "$(cd "$wt" && pwd -P)" ]; then
         continue
     fi
 
-    # 1. Dirty check
-    if git -C "$wt" status --porcelain 2>/dev/null | grep -q .; then
-        echo "dirty $wt"
+    # 0. Never touch a main checkout or anything sitting on the default branch (studio checkouts).
+    base=$(get_base "$wt") || base=""
+    branch=$(git -C "$wt" symbolic-ref --short -q HEAD) || branch=""
+    if [ "$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null)" = "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ] \
+        || { [ -n "$branch" ] && [ "$branch" = "${base#origin/}" ]; }; then
+        echo "main $wt"
         continue
     fi
 
-    # 2. Active check (recent file activity)
-    if is_active "$wt" "$MIN_IDLE"; then
+    dirty=0
+    # Fail closed: a git status error, or untracked files hidden by config, still counts as dirty.
+    st=$(git -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null) || st=error
+    [ -n "$st" ] && dirty=1
+
+    # 1. Active check (recent file activity, or a process working inside)
+    if is_active "$wt" "$MIN_IDLE" || in_use "$wt"; then
         echo "active $wt"
         continue
     fi
 
-    # 3. Unpushed check
+    # 2. Unpushed check: commits that exist nowhere else are never touched
     if git -C "$wt" rev-list HEAD --not --remotes 2>/dev/null | grep -q .; then
         echo "unpushed $wt"
         continue
     fi
 
-    # 4. Merged check
-    base=$(get_base "$wt") || { echo "open $wt"; continue; }
-    if ! is_merged "$wt" "$base"; then
+    # 3. Merged check. Content-merged (merge-tree) is enough for a clean, lossless removal, but a branch
+    # with no commits of its own is trivially "content-merged"; only a MERGED PR may trash uncommitted work.
+    keep=""
+    [ "$dirty" -eq 1 ] && keep=dirty
+    [ -z "$keep" ] && holds_data "$wt" && keep=held
+    merged=0
+    if [ -n "$keep" ]; then
+        pr_merged "$wt" "$base" && merged=1
+    elif [ -n "$base" ] && is_merged "$wt" "$base"; then merged=1
+    elif pr_merged "$wt" "$base"; then merged=1
+    fi
+    if [ "$merged" -eq 0 ] && [ "$keep" = dirty ]; then
+        echo "dirty $wt"
+        continue
+    fi
+    if [ "$merged" -eq 0 ] && [ "$keep" = held ] && [ -n "$base" ] && is_merged "$wt" "$base"; then
+        echo "held $wt"   # content-merged with ignored data, no merged PR: kept as before
+        continue
+    fi
+    [ -z "$base" ] && [ "$merged" -eq 0 ] && { echo "open $wt"; continue; }
+    if [ "$merged" -eq 0 ]; then
         # Not merged. Check if we can park it (idle, pushed, clean, no held files).
         if [ "$PARK_DAYS" -ge 0 ]; then
             if is_active "$wt" $((PARK_DAYS * 1440)); then
@@ -185,27 +277,41 @@ for wt in "$ROOT"/*/; do
         continue
     fi
 
-    # 5. Held check: merged but holds gitignored files other than build caches
-    if holds_data "$wt"; then
-        echo "held $wt"
+    main_repo=$(main_repo_of "$wt") || { echo "open $wt"; continue; }
+
+    # 4. PR merged but dirty or holding data: trash it (reversible) once idle --trash-idle.
+    if [ -n "$keep" ]; then
+        if is_active "$wt" "$TRASH_IDLE"; then
+            echo "$keep $wt"
+        elif [ -e "$(git -C "$wt" rev-parse --path-format=absolute --git-dir)/locked" ]; then
+            echo "locked $wt"
+        elif [ "$DRY_RUN" -eq 1 ]; then
+            echo "would-trash $wt"
+        elif in_use "$wt"; then
+            # Re-checked right before the move: a process may have entered since step 1.
+            echo "active $wt"
+        elif ! msg=$(git -C "$wt" worktree lock --reason "trashed by worktree-gc; restore: to-trash <entry> --restore, then git worktree unlock" "$wt" 2>&1); then
+            echo "trash-failed $wt"
+            echo "trash-failed $wt: lock: $(tr '\n' ' ' <<<"$msg" | cut -c1-200)" >&2
+        elif msg=$("$TO_TRASH" "$wt" --reason "worktree-gc: branch ${branch:-?} PR merged, $keep, idle ${TRASH_IDLE}m; registration locked, unlock after restore" 2>&1) \
+            && [ ! -e "$wt" ]; then
+            # Registration + branch stay, locked so no `git worktree prune` (any agent's, or git gc's) drops
+            # them while the dir sits in trash: restore = to-trash --restore + git worktree unlock.
+            # ponytail: the lock outlives the 30-day trash purge, so dead registrations pile up in
+            # `git worktree list` (and pin their branch names); sweep `unlock && prune` here if that bites.
+            echo "trashed $wt"
+        elif [ ! -e "$wt" ]; then
+            echo "trash-incomplete $wt"
+            echo "trash-incomplete $wt: $(tr '\n' ' ' <<<"${msg:-}" | cut -c1-200)" >&2
+        else
+            echo "trash-failed $wt"
+            echo "trash-failed $wt: $(tr '\n' ' ' <<<"${msg:-}" | cut -c1-200)" >&2
+            u=$(git -C "$wt" worktree unlock "$wt" 2>&1) || echo "warn: unlock failed for $wt: $u" >&2
+        fi
         continue
     fi
 
-    # 6. Safe to remove
-    branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
-
-    # Find the main repo to run worktree remove from
-    common=$(git -C "$wt" rev-parse --git-common-dir 2>/dev/null)
-    if [ -z "$common" ]; then
-        echo "open $wt"
-        continue
-    fi
-    if [[ "$common" != /* ]]; then
-        common="$wt/$common"
-    fi
-    common=$(cd "$common" 2>/dev/null && pwd) || { echo "open $wt"; continue; }
-    main_repo=$(dirname "$common")
-
+    # 5. Safe to remove
     if [ "$DRY_RUN" -eq 1 ]; then
         echo "would-remove $wt"
     else
@@ -220,4 +326,5 @@ for wt in "$ROOT"/*/; do
             echo "open $wt"
         fi
     fi
+done
 done
