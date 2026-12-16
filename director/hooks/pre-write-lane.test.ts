@@ -22,7 +22,8 @@ function runHook(payload: object, db: string, cwd?: string, env: Record<string, 
   const r = spawnSync("bash", [HOOK], {
     cwd,
     input: JSON.stringify(payload),
-    env: { ...process.env, LEDGER_DB: db, ...env },
+    // WAKER_SEAT from the host would switch on the live ownership map: cleared unless a case sets it
+    env: { ...process.env, WAKER_SEAT: "", LEDGER_DB: db, ...env },
     encoding: "utf8",
   });
   return { code: r.status ?? -1, stderr: r.stderr };
@@ -595,4 +596,16 @@ test("ln -sfn onto an out-of-lane link pointing into the lane is blocked", () =>
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
+});
+
+// --- seat ownership through the hook (repos-ztdrt): WAKER_SEAT reaches check.ts ---
+test("hook: WAKER_SEAT enforces ownership; no seat passes", () => {
+  const map = join(sandbox, "ownership-hook.tsv");
+  writeFileSync(map, "lane-hook-own-test/\tother-seat\n");
+  const payload = { tool_name: "Write", tool_input: { file_path: `${process.env.HOME}/repos/lane-hook-own-test/x.ts` } };
+  const blocked = runHook(payload, emptyDb, undefined, { WAKER_SEAT: "me-seat", LANE_OWNERSHIP_MAP: map });
+  expect(blocked.code).toBe(2);
+  expect(blocked.stderr).toContain("owned by other-seat");
+  expect(runHook(payload, emptyDb, undefined, { LANE_OWNERSHIP_MAP: map }).code).toBe(0);
+  expect(runHook(payload, emptyDb, undefined, { WAKER_SEAT: "other-seat", LANE_OWNERSHIP_MAP: map }).code).toBe(0);
 });

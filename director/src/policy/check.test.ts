@@ -524,3 +524,43 @@ test("canon: /proc paths, /dev/fd and in-lane links into /proc are unresolvable"
     expect({ t, ok: checkWritePath(t, { home }).ok }).toEqual({ t, ok: false });
   }
 });
+
+// --- round-2 review (#192) ---
+test("ownership: the owned directory itself is blocked, with or without a trailing slash", () => {
+  const map = join(sandbox, "ownership.tsv");
+  makeOwnershipMap(map, ["rd-director/jobs/local-v100/\tinference-lead"]);
+  for (const target of ["~/repos/rd-director/jobs/local-v100", "~/repos/rd-director/jobs/local-v100/"]) {
+    const v = checkWritePath(target, { home, seat: "ml-rnd-lead", ownershipMap: map });
+    expect(v.ok).toBe(false);
+  }
+});
+
+test("ownership: a directory that holds an owned path is blocked (cp/mv into it)", () => {
+  const map = join(sandbox, "ownership.tsv");
+  makeOwnershipMap(map, ["rd-director/bin/jobs\tinference-lead"]);
+  const into = checkWritePath("~/repos/rd-director/bin/", { home, seat: "ml-rnd-lead", ownershipMap: map });
+  expect(into.ok).toBe(false);
+  if (!into.ok) expect(into.reason).toContain("holds rd-director/bin/jobs");
+  expect(checkWritePath("~/repos/rd-director/bin/", { home, seat: "inference-lead", ownershipMap: map }).ok).toBe(true);
+  expect(checkWritePath("~/repos/rd-director/src/x.ts", { home, seat: "ml-rnd-lead", ownershipMap: map }).ok).toBe(true);
+});
+
+test("ownership: an unreadable map blocks; a missing map does not", () => {
+  const dirMap = join(sandbox, "map-is-a-dir");
+  mkdirSync(dirMap);
+  const v = checkWritePath("~/repos/rd-director/x", { home, seat: "ml-rnd-lead", ownershipMap: dirMap });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("cannot be read");
+  expect(checkWritePath("~/repos/rd-director/x", { home, seat: "ml-rnd-lead", ownershipMap: join(sandbox, "none.tsv") }).ok).toBe(true);
+});
+
+test("an approval of /, a top-level dir, ~ or a parent of ~ unlocks nothing; a narrow one still works", () => {
+  const db = ledgerWith([
+    "lane-approve / (owner ok: x)", "lane-approve /etc (owner ok: x)", "lane-approve /home (owner ok: x)",
+    `lane-approve ${home} (owner ok: x)`, "lane-approve ~ (owner ok: x)", "lane-approve /opt/narrow-ok/ (owner ok: x)",
+  ]);
+  for (const target of ["/etc/passwd", "/usr/local/bin/x", "~/.ssh/authorized_keys", "/var/tmp/x"]) {
+    expect(checkWritePath(target, { home, db }).ok).toBe(false);
+  }
+  expect(checkWritePath("/opt/narrow-ok/f", { home, db }).ok).toBe(true);
+});

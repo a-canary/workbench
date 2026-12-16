@@ -215,6 +215,7 @@ check_paths() { # $1 = newline list, rest = extra check.ts flags
     # Seat-aware ownership check (repos-ztdrt): pass WAKER_SEAT if set.
     local seat_args=()
     [ -n "${WAKER_SEAT:-}" ] && seat_args=(--seat "$WAKER_SEAT")
+    [ -n "${LANE_OWNERSHIP_MAP:-}" ] && seat_args+=(--ownership-map "$LANE_OWNERSHIP_MAP")
     [ -n "$hook_cwd" ] && seat_args+=(--base "$hook_cwd")
     if ! out="$("$BUN" "$REPO/src/policy/check.ts" --db "$LEDGER_DB" "${seat_args[@]}" "$@" -- "$p" 2>&1)"; then
       printf '%s\n' "$out" >&2
