@@ -312,14 +312,17 @@ recover_ahead() {
 }
 
 # hidden_count — open beads in this lane the drain never offers (qwen-failed, human, lane-infra), all repos (repos-qm8jb)
-hidden_count() {
-  local r j n total=0
+hidden_count() {  # a repo bd/jq cannot read is named, never counted as 0: "2+ (unreadable: x)"
+  local r j n total=0 bad=()
   for r in "${repos[@]}"; do
-    j=$(bd -C "$r" list -l "$label" --status open --json 2>/dev/null) || continue
-    n=$(jq '[.[] | select(any(.labels[]?; . == "qwen-failed" or . == "human" or . == "lane-infra"))] | length' <<<"$j" 2>/dev/null) || continue
-    total=$((total + n))
+    if j=$(bd -C "$r" list -l "$label" --status open --json 2>/dev/null) &&
+       n=$(jq -e '[.[] | select(any(.labels[]?; . == "qwen-failed" or . == "human" or . == "lane-infra"))] | length' <<<"$j" 2>/dev/null); then
+      total=$((total + n))
+    else
+      bad+=("${r##*/}")
+    fi
   done
-  echo "$total"
+  if [ ${#bad[@]} -eq 0 ]; then echo "$total"; else echo "${total}+ (unreadable: ${bad[*]})"; fi
 }
 
 # sweep_qwen_failed <repo> — lift qwen-failed from this lane's beads untouched for QWEN_FAILED_TTL (72h), so each is
@@ -328,7 +331,8 @@ sweep_qwen_failed() {
   local r=$1 j ids i id updated_at age now
   local TTL=${QWEN_FAILED_TTL:-259200}  # 72h in seconds
   now=$(date +%s)
-  j=$(bd -C "$r" list -l qwen-failed -l "$label" --status open --json 2>/dev/null) || return 0
+  j=$(bd -C "$r" list -l qwen-failed -l "$label" --status open --json 2>/dev/null) || {
+    log "qwen-failed sweep: bd list failed in ${r##*/}; nothing lifted this pass"; return 0; }
   [ "$j" = "[]" ] && return 0
   mapfile -t ids < <(jq -c '.[]' <<<"$j")
   for i in "${ids[@]}"; do
@@ -336,11 +340,14 @@ sweep_qwen_failed() {
     updated_at=$(jq -r '.updated_at // ""' <<<"$i")
     if [ -z "$updated_at" ]; then continue; fi
     local ts
-    ts=$(date -d "$updated_at" +%s 2>/dev/null) || continue
+    ts=$(date -d "$updated_at" +%s 2>/dev/null) || { log "$id: qwen-failed sweep: unparsable updated_at '$updated_at'; skipped"; continue; }
     age=$((now - ts))
     if [ "$age" -gt "$TTL" ]; then
-      log "$id: qwen-failed expired ($((age / 3600))h); re-enabling for retry"
-      bd -C "$r" label remove "$id" qwen-failed >/dev/null 2>&1
+      if bd -C "$r" label remove "$id" qwen-failed >/dev/null 2>&1; then
+        log "$id: qwen-failed expired ($((age / 3600))h); re-enabled for retry"
+      else
+        log "$id: qwen-failed expired ($((age / 3600))h) but bd label remove failed; still hidden"
+      fi
     fi
   done
 }
