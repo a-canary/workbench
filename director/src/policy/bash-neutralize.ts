@@ -368,8 +368,13 @@ const INERT = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "
 const VAR_WRITERS = new Set(["declare", "typeset", "local", "readonly", "read", "mapfile", "readarray", "let", "getopts", "unset", "trap", "alias", "coproc", "compgen", "builtin", "command", "enable"]);
 const VAR_WRITER_WORD = new RegExp(`(^|[^A-Za-z0-9_-])(${[...VAR_WRITERS].join("|")})([^A-Za-z0-9_-]|$)`);
 const GH_CODE_SUBS = new Set(["alias", "extension", "ext"]);
+// Variables bash sets on its own (cd sets PWD, read sets REPLY, getopts OPTARG ...).
+const SHELL_SET = /^(PWD|OLDPWD|RANDOM|SRANDOM|SECONDS|LINENO|REPLY|OPTARG|OPTIND|OPTERR|PPID|UID|EUID|SHLVL|HOSTNAME|HOSTTYPE|MACHTYPE|OSTYPE|BASH[A-Z_]*|_|COLUMNS|LINES|PIPESTATUS|FUNCNAME|GROUPS|HISTCMD|HISTFILE|EPOCH[A-Z]*|COMP_[A-Z]*|DIRSTACK|MAILCHECK|HOME|PATH|CDPATH|SHELL|TMOUT)$/;
+// INERT commands that can write a file from stdin or prose (sort -o, uniq IN OUT,
+// xxd -r, cp /dev/stdin).
+const FILE_WRITERS = new Set(["tee", "sort", "uniq", "xxd", "cp", "mv", "ln"]);
 // Variables that make a plain command run other code (a pager, a hook, a lookup path).
-const CODE_VARS = /^(GIT_|PAGER$|MANPAGER$|LESS|BASH_ENV$|ENV$|PROMPT_COMMAND$|EDITOR$|VISUAL$|SHELL$|PS[0-4]$|LD_|PERL|NODE_|PYTHON|RUBY|IFS$|PATH$|CDPATH$|SHELLOPTS$|BASHOPTS$|GH_|BD_|BEADS_)/;
+const CODE_VARS = /^(GIT_|PAGER$|MANPAGER$|LESS|BASH_ENV$|ENV$|PROMPT_COMMAND$|EDITOR$|VISUAL$|SHELL$|PS[0-4]$|LD_|PERL|NODE_|PYTHON|RUBY|IFS$|PATH$|CDPATH$|SHELLOPTS$|BASHOPTS$|GH_|BD_|BEADS_|XDG_|HOME$)/;
 
 /** Can this plain-named command run text or a file? */
 function runsText(c: Cmd, writes: boolean): boolean {
@@ -475,6 +480,7 @@ const inRanges = (p: number, rs: Range[]) => rs.some(([a, b]) => p >= a && p < b
  */
 function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: string, inert: Range[], noVars: boolean): Edit[] {
   const edits: Edit[] = [];
+  if (!s.includes("$")) return edits; // every edit replaces a $NAME
   // Mention counting proves "assigned once" only while every assignment names its
   // variable: eval/source, the builtins that take a computed name (declare
   // "${n}=x", printf -v "$n", read "$n"), or a command word the lexer cannot
@@ -482,7 +488,11 @@ function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: strin
   if (noVars) return edits;
   if (VAR_WRITER_WORD.test(masked)) return edits;
   if (/(^|[^A-Za-z0-9_-])(printf[^;&|\n]*\s-v|wait[^;&|\n]*\s-p)/.test(masked)) return edits;
-  if (/\$\(\(|\$\{!/.test(masked)) return edits; // $(( n = 1 )) and ${!n} name variables by value
+  // Arithmetic contexts that can assign ($(( n = 1 )), x[n=0]=1, ${a[n=0]}, [[ 1 -eq n=0 ]],
+  // $[ ]) and every ${...} but ${NAME} (${!n}, ${X:=..}, ${X:off}) end all expansion.
+  if (/\$\(\(|\[\[|\$\[|[A-Za-z0-9_]\[|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})/.test(masked)) return edits;
+  // IFS splits an unquoted expansion into other words (IFS=/ turns /tmp/x into tmp x).
+  if (/(^|[^A-Za-z0-9_])IFS([^A-Za-z0-9_]|$)/.test(masked)) return edits;
   if (cmds.some((c) => c.name === "export" && c.args.some((w) => !/^[A-Za-z_][A-Za-z0-9_]*(=|$)/.test(w.raw)))) return edits;
   const evalish = /(^|[^A-Za-z0-9_-])(eval|source)([^A-Za-z0-9_-]|$)/.test(masked) || cmds.some((c) => {
     if (c.name === "eval" || c.name === "source" || c.name === ".") return true;
@@ -509,7 +519,7 @@ function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: strin
       const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(w.raw);
       if (!m) continue;
       const [, name, rawVal] = m;
-      if (name === "HOME") continue;
+      if (SHELL_SET.test(name)) continue; // HOME is handled below; the shell may reassign the rest
       if (identMentions(s, name, inert) !== 1) continue; // assigned again, read, looped, unset, or prose
       let val: string;
       if (/^"[^"$`\\]*"$/.test(rawVal) || /^'[^']*'$/.test(rawVal)) {
@@ -571,7 +581,7 @@ export function neutralize(s: string, home: string): string {
   // `cat <<'EOF' | sh`): when anything here runs a shell or a script file, quoted
   // prose and heredoc bodies keep their text.
   // A backtick or $(( )) can hide commands the levels below do not lex.
-  const writes = lv.some((l) => l.lx.toks.some((t) => t.kind === "redir" && t.op.includes(">")) || l.cmds.some((c) => c.name === "tee"));
+  const writes = lv.some((l) => l.lx.toks.some((t) => t.kind === "redir" && t.op.includes(">")) || l.cmds.some((c) => c.name !== null && FILE_WRITERS.has(c.name)));
   const named = lv.flatMap((l) => l.cmds).filter((c) => c.word);
   const runsCode = /`|\$\(\(/.test(s) || named.some((c) => runsText(c, writes));
   const noVars = named.some((c) => c.name === null || VAR_WRITERS.has(c.name));
@@ -581,7 +591,7 @@ export function neutralize(s: string, home: string): string {
     const at = (e: Edit): Edit => ({ start: e.start + offset, end: e.end + offset, text: e.text });
     cmds.forEach((c, ci) => {
       const nm = c.name;
-      if (!nm || c.assigns.length) return;
+      if (!nm || c.assigns.length || c.word?.raw.includes("/")) return; // a path is not the plain tool
       const a = c.eargs;
       if (nm === "find") {
         const f = findEdits(a);
@@ -622,7 +632,7 @@ export function neutralize(s: string, home: string): string {
     out = out.slice(0, e.start) + e.text + out.slice(e.end);
     last = e.start;
   }
-  return out;
+  return out.trim() || !s.trim() ? out : s; // never turn a command into nothing to check
 }
 
 if (import.meta.main) {

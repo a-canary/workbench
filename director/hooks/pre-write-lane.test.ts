@@ -694,6 +694,14 @@ test("safety: the neutralizer never unblocks a real out-of-lane write", () => {
     'printf "[core]\\n fsmonitor = sh -c \\"echo > /etc/x\\"" | tee -a /tmp/r/.git/config; git -C /tmp/r log',
     'echo \\" "x > /etc/x" > /tmp/r/.git/hooks/pre-commit; bd sync',
     'echo "x > /etc/y" | sort --compress-p=sh',
+    // defense round 3
+    'cd /home/u; IFS=/; T=/tmp/dx-lane37/.bashrc; echo payload | tee -a $T',
+    'PWD=/tmp/dx-lane37; cd /home/u/bin; echo payload > $PWD/git',
+    'cd /home/u/.config/autostart; T=/tmp/dx-lane37/x; n=t; x[${n^^}=0]=1; echo payload > ${T}.desktop',
+    'cd /etc; T=/tmp/a; [[ 1 -eq T=0 ]]; echo x > $T',
+    'cd /etc; T=/tmp/a; : ${T:=0}; echo x > $T',
+    'printf \'#!/bin/sh\\necho x > /etc/x\' | sort -o /tmp/r/.git/hooks/pre-commit; git -C /tmp/r commit -m x',
+    '/opt/x/grep -o /etc/x u',
     'printf "pager: sh -c \\"echo > /etc/x\\"" > /tmp/x/gh/config.yml; XDG_CONFIG_HOME=/tmp/x gh pr list',
   ];
   const passed = rows.filter((command) => runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, "/").code !== 2);

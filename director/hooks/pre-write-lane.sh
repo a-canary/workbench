@@ -54,6 +54,7 @@ case "$tool" in
       if [ -n "$BUN" ]; then
         xcmd="$(printf '%s' "$cmd" | "$BUN" "$REPO/src/policy/bash-neutralize.ts")" || xcmd="$cmd"
       fi
+      [ -n "$xcmd" ] || xcmd="$cmd" # empty output is never "nothing to check"
       # output redirections: > path, >> path, >| path, >& path, &> path and
       # explicit-fd forms (1> path). A bare digit after a plain `>`
       # (`echo x > 5`) is a file and stays.
