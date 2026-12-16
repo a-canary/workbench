@@ -198,12 +198,16 @@ if [ -z "${WAKER_READY_CMD:-}" ]; then
     WAKER_READY_CMD="default_ready"
 fi
 # A live seat that holds an in_progress bead in its queue is busy, even when its prompt looks idle (background workers,
-# subagents): offering it another bead is a false nudge (owner 2026-11-30, repos-bn20q). Prints the held id, or nothing.
+# subagents): offering it another bead is a false nudge (owner 2026-11-30, repos-bn20q).
+# WAKER_BUSY_CMD "<cmd> <repo> <label> <seat>" prints "<id> <timestamp>", "<id>" (held, age unknown: busy), or nothing.
 if [ -z "${WAKER_BUSY_CMD:-}" ]; then
     default_busy() {
-        # a comment does not move updated_at, so the newer of the two is the heartbeat
-        local id at c
-        read -r id at < <(cd "$1" && bd list --status in_progress --label "$2" --assignee "$name" --json --limit 100 | jq -r 'sort_by(.updated_at) | .[-1] // empty | "\(.id) \(.updated_at)"')
+        # a comment does not move updated_at, so the newer of the two is the heartbeat. The seat's queue is assignee
+        # first, as in seat-ready.sh: a bead assigned to the seat under another label still holds it; label is the
+        # fallback only when no seat is given.
+        local id at c sel=(--label "$2")
+        [ -n "${3:-}" ] && sel=(--assignee "$3")
+        read -r id at < <(cd "$1" && bd list --status in_progress "${sel[@]}" --json --limit 100 | jq -r 'sort_by(.updated_at) | .[-1] // empty | "\(.id) \(.updated_at)"')
         [ -n "$id" ] || return 0
         c=$(cd "$1" && bd comments "$id" --json 2>/dev/null | jq -r '.[-1].created_at // empty' 2>/dev/null)
         [[ "$c" > "$at" ]] && at="$c"
@@ -216,10 +220,11 @@ fi
 # the bead look stalled after 20 min, which costs one check-in message per nudge gap, not a lost turn.
 held_by() {
     local h id at age
-    h=$($WAKER_BUSY_CMD "$1" "$2" </dev/null 2>/dev/null 9>&-) || h=""
+    h=$($WAKER_BUSY_CMD "$1" "$2" "${name:-}" </dev/null 2>/dev/null 9>&-) || h=""
     read -r id at <<<"$h"
     [[ $id =~ ^[A-Za-z0-9._-]+$ ]] || return 0
-    age=$(( $(date +%s) - $(date -d "$at" +%s 2>/dev/null || date +%s) ))
+    # no or unparsable timestamp = busy (age 0): `date -d ""` is today 00:00, which made every id-only hold "stalled"
+    local ts; if [ -n "$at" ] && ts=$(date -d "$at" +%s 2>/dev/null); then age=$(( $(date +%s) - ts )); else age=0; fi
     # ponytail: a claim untouched for a day is abandoned, not held (agents-lead carried ~40 of them, 200+ h old); it
     # neither blocks an offer nor earns a stall message. Sweeping those claims back to open is a bead, not the waker.
     [ "$age" -ge 86400 ] && return 0
@@ -484,9 +489,12 @@ if [ -z "${WAKER_ESCALATE_CMD:-}" ]; then
 fi
 start_failed() {
     local f="$BUDGET/startfail.$1" n
-    [ "$2" -eq 0 ] && { rm -f "$f"; return 0; }
+    [ "$2" -eq 0 ] && { rm -f "$f" "$f.esc"; return 0; }
     n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
-    [ "$n" -eq 5 ] && { $WAKER_ESCALATE_CMD "$1" "$n" "$2" </dev/null 9>&- && echo "seat=$1 start-escalated fails=$n"; }
+    # once per run of failures (stamp .esc); a failed escalation is logged and retried next tick
+    [ "$n" -ge 5 ] && [ ! -f "$f.esc" ] || return 0
+    if $WAKER_ESCALATE_CMD "$1" "$n" "$2" </dev/null 9>&-; then touch "$f.esc"; echo "seat=$1 start-escalated fails=$n"
+    else echo "seat=$1 start-escalate-failed fails=$n rc=$?"; fi
     return 0
 }
 # One turn, by order: a working holder is never preempted, so a seat lower in the order kept the turn for hours while a
@@ -504,7 +512,8 @@ ask_yield() {
     awk -F'|' -v a="$1" -v b="$active" '$1 == a { x = NR } $1 == b { y = NR } END { exit !(x && y && x < y) }' <<<"$sorted_seats" || return 0
     [ -f "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt "$NUDGE_GAP_S" ] && return 0
     if [ "$DRY_RUN" -eq 1 ]; then echo "seat=$active would-yield for=$1"; return 0; fi
-    $WAKER_YIELD_CMD "$active" "$1" "$2" 9>&- && { touch "$f"; echo "seat=$active yield-asked for=$1 bead=$2"; }
+    if $WAKER_YIELD_CMD "$active" "$1" "$2" 9>&-; then touch "$f"; echo "seat=$active yield-asked for=$1 bead=$2"
+    else echo "seat=$active yield-failed for=$1 bead=$2 rc=$?"; fi
     return 0
 }
 

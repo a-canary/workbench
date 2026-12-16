@@ -31,6 +31,9 @@ ck "the tick reports both working local seats against the cap" "grep -q 'cap loc
 ck "the holder is asked to yield to the seat ahead of it, and only the holder is prompted" "grep -q 'seat=b-lead yield-asked for=a-lead bead=bead-a-lead' <<<\"\$out\" && [ \"\$(sort -u $d/sent | tr '\n' ' ')\" = 'b-lead ' ]"
 out=$(run)
 ck "the yield ask is not repeated inside the nudge gap" "! grep -q yield-asked <<<\"\$out\""
+rm -f "$d"/budget/yield.*; out=$(WAKER_YIELD_CMD=false run)
+ck "a failed yield ask is logged, not silent" "grep -q 'seat=b-lead yield-failed for=a-lead bead=bead-a-lead rc=1' <<<\"\$out\""
+ck "a failed yield ask leaves no stamp (asked again next tick)" "! ls $d/budget/yield.* >/dev/null 2>&1"
 # the same bead is offered to a herdr seat once per nudge gap
 for n in a-lead b-lead f-lead; do echo idle > "$d/status/$n"; done
 rm -f "$d"/budget/hnudge.*; run >/dev/null; out=$(run)
