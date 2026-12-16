@@ -31,7 +31,7 @@
 //   VASTAI_BIN     vastai binary (default ~/.local/bin/vastai, else `vastai`)
 //   VAULT_DIR      vault root (default ~/vault); state+log under <vault>/vast/
 //   REAP_IDLE_MIN  idle/stuck window in minutes (default 30)
-//   REAP_TICK_MIN  cron interval in minutes (default 10, crontab */10)
+//   REAP_TICK_MIN  cron interval in minutes (default 10, crontab */10); 2*tick must be <= the window
 //
 // Usage: vast-reap.ts [--apply]
 
@@ -147,6 +147,8 @@ function writeState(s: State): void {
 function main(): void {
   if (!Number.isFinite(WINDOW_MIN) || WINDOW_MIN <= 0) fail(`bad REAP_IDLE_MIN=${process.env.REAP_IDLE_MIN}`);
   if (!Number.isFinite(TICK_MIN) || TICK_MIN <= 0) fail(`bad REAP_TICK_MIN=${process.env.REAP_TICK_MIN}`);
+  // the gap bridged is 2 ticks; it must fit inside the window, or a clock could span time nobody watched
+  if (2 * TICK_MIN > WINDOW_MIN) fail(`REAP_TICK_MIN=${TICK_MIN} too large for REAP_IDLE_MIN=${WINDOW_MIN} (need 2*tick <= window)`);
   const bin = resolveBin();
   const instances = listInstances(bin);
   const prev = readState();

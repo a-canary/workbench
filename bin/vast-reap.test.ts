@@ -17,7 +17,10 @@ exit "\${STUB_EXIT:-0}"
 let dir: string;
 let state: string;
 
-function run(instances: unknown, opts: { exit?: number; raw?: string; args?: string[]; destroyExit?: number } = {}) {
+function run(
+  instances: unknown,
+  opts: { exit?: number; raw?: string; args?: string[]; destroyExit?: number; env?: Record<string, string> } = {},
+) {
   const json = join(dir, "instances.json");
   writeFileSync(json, opts.raw ?? JSON.stringify(instances));
   return spawnSync("bun", [BIN, ...(opts.args ?? [])], {
@@ -32,6 +35,7 @@ function run(instances: unknown, opts: { exit?: number; raw?: string; args?: str
       STUB_DESTROY_EXIT: String(opts.destroyExit ?? 0),
       REAP_IDLE_MIN: "30",
       REAP_TICK_MIN: "10",
+      ...opts.env,
     },
   });
 }
@@ -164,7 +168,14 @@ describe("vast-reap", () => {
 
   it("wrong-shape or future state restarts clocks, never destroys", () => {
     const inst = [{ id: 5, actual_status: "running", gpu_util: 0, dph_total: 0.3 }];
-    for (const bad of ["[1,2]", '{"5:idle":"x"}', `{"5:idle":${Date.now() + 3_600_000}}`, "null"]) {
+    const seen = Date.now() - 60_000; // a fresh "seen", so the bad clocks reach the per-clock guard
+    for (const bad of [
+      "[1,2]",
+      "null",
+      JSON.stringify({ "5:idle": "x", seen }),
+      JSON.stringify({ "5:idle": Date.now() + 3_600_000, seen }),
+      JSON.stringify({ "5:idle": null, seen }),
+    ]) {
       mkdirSync(join(dir, "vast"), { recursive: true });
       writeFileSync(state, bad);
       const r = run(inst, { args: ["--apply"] });
@@ -172,6 +183,24 @@ describe("vast-reap", () => {
       expect(r.stdout).not.toContain("DESTROY");
     }
     expect(existsSync(join(dir, "calls.log"))).toBe(false);
+  });
+
+  it("a bad window or tick refuses (exit 1) before any destroy", () => {
+    const inst = [{ id: 5, actual_status: "running", gpu_util: 0, dph_total: 0.3 }];
+    const bad: Record<string, string>[] = [
+      { REAP_IDLE_MIN: "" }, { REAP_IDLE_MIN: "0" }, { REAP_IDLE_MIN: "abc" }, { REAP_IDLE_MIN: "-5" },
+      { REAP_TICK_MIN: "" }, { REAP_TICK_MIN: "0" }, { REAP_TICK_MIN: "abc" },
+      { REAP_TICK_MIN: "10000" }, { REAP_TICK_MIN: "16" }, // 2*tick > the 30m window
+    ];
+    for (const env of bad) {
+      seedIdle(["5"], 45);
+      const r = run(inst, { args: ["--apply"], env });
+      expect([JSON.stringify(env), r.status]).toEqual([JSON.stringify(env), 1]);
+      expect(r.stdout).not.toContain("DESTROY");
+    }
+    expect(existsSync(join(dir, "calls.log"))).toBe(false);
+    seedIdle(["5"], 45); // the boundary 2*tick == window is allowed
+    expect(run(inst, { args: ["--apply"], env: { REAP_TICK_MIN: "15" } }).stdout).toContain("DESTROYED 5");
   });
 
   it("idle/stuck past window → WOULD DESTROY in dry-run, no destroy call; absent ids pruned", () => {
