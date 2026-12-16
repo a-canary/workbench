@@ -52,7 +52,8 @@ set -u
 herdr_alive() {
     local o
     o=$(herdr agent get "$1" 2>/dev/null) || return 1
-    [ "$(jq -r '.host // empty' "$SEATS/$1.json" 2>/dev/null)" = herdr ] || return 0
+    # only a Claude seat ("model" absent or "claude") hosted in herdr; a pi seat's idle agent is the seat itself, alive
+    [ "$(jq -r 'select((.model // "claude") == "claude") | .host // empty' "$SEATS/$1.json" 2>/dev/null)" = herdr ] || return 0
     # A Claude seat hosted in herdr: a pi agent still holding its name is alive only while it works. Once it is idle the
     # seat counts as dead, and the launcher closes that pane and starts Claude in its place.
     [ "$(jq -r '.result.agent.agent // empty' <<<"$o")" = claude ] && return 0
