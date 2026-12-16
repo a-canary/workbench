@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# agent-stack-health-check-test: a broken bd or an unreadable herdr answer is an issue, never HEALTH: OK.
+# Fakes herdr and bd first on PATH; the rest of the script's tools run for real.
+# Claude-Edit: a
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+fail=0
+check() { # name, herdr json, bd exit code, expect (ok|issue)
+  local d; d=$(mktemp -d)
+  printf '#!/bin/sh\n[ "$1 $2" = "workspace list" ] && printf "%%s" %q\nexit 0\n' "$2" > "$d/herdr"
+  printf '#!/bin/sh\n[ %s = 0 ] || { echo "bd: database locked" >&2; exit %s; }\nexit 0\n' "$3" "$3" > "$d/bd"
+  chmod +x "$d/herdr" "$d/bd"
+  local out; out=$(PATH="$d:$PATH" bash "$here/agent-stack-health-check.sh" 2>&1)
+  local got=issue; grep -q "HEALTH: OK" <<<"$out" && got=ok
+  if [ "$got" = "$4" ]; then echo "PASS $1"; else echo "FAIL $1 (got $got)"; echo "$out" | sed 's/^/    /'; fail=1; fi
+  rm -rf "$d"
+}
+good='{"result":{"workspaces":[{"label":"agents-lead","agent_status":"idle"}]}}'
+check "a broken bd is an issue" "$good" 1 issue
+check "an unparsable herdr answer is an issue" 'not json' 0 issue
+check "herdr listing no seats is an issue" '{"result":{"workspaces":[]}}' 0 issue
+grep -q "No blocked beads" <<<"$(d=$(mktemp -d); printf '#!/bin/sh\nexit 1\n' > "$d/bd"; chmod +x "$d/bd"; PATH="$d:$PATH" bash "$here/agent-stack-health-check.sh" 2>&1)" \
+  && { echo "FAIL a failed bd still prints 'No blocked beads'"; fail=1; } || echo "PASS a failed bd never prints 'No blocked beads'"
+exit $fail
