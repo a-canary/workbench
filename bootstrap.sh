@@ -61,7 +61,7 @@ echo "  → ~/.pi/ (changed files kept as *.bak-$STAMP)"
 
 # --- Pi extensions ---
 echo "extensions:"
-run "$WORKBENCH_DIR/bin/install-pi-extensions" "$WORKBENCH_DIR/pi/extensions" ~/.pi/agent/extensions
+run "$WORKBENCH_DIR/bin/install-pi-extensions" "$WORKBENCH_DIR/pi/extensions" ~/.pi/agent/extensions ".bak-$STAMP"
 echo "  → ~/.pi/agent/extensions/"
 
 # --- QA role dependencies (optional: a failure warns, it does not abort) ---
