@@ -119,7 +119,8 @@ function classify(inst: Instance): Kind {
 function readState(): State {
   if (!existsSync(STATE)) return {};
   try {
-    return JSON.parse(readFileSync(STATE, "utf8")) as State;
+    const s = JSON.parse(readFileSync(STATE, "utf8"));
+    return s && typeof s === "object" && !Array.isArray(s) ? (s as State) : {}; // wrong shape: restart clocks
   } catch {
     return {}; // corrupt state only restarts idle clocks — conservative
   }
@@ -148,8 +149,12 @@ function main(): void {
     const kind = classify(inst);
     counts[kind]++;
     if (kind === "keep" || kind === "busy") continue; // reset: not carried into next
-    const since = prev[id] ?? now;
-    next[id] = since;
+    // Clock per id AND kind: a box restarted after hours "stuck" starts a fresh idle window instead of
+    // inheriting the stuck clock and being destroyed on its first idle tick (#190 review).
+    const key = `${id}:${kind}`;
+    const p = prev[key];
+    const since = typeof p === "number" && Number.isFinite(p) && p <= now ? p : now;
+    next[key] = since;
     const mins = Math.floor((now - since) / 60_000);
     if (mins < WINDOW_MIN) continue;
     const dph = Number(inst.dph_total ?? 0).toFixed(3);
@@ -165,7 +170,7 @@ function main(): void {
     const d = Bun.spawnSync([bin, "destroy", "instance", id], { env: vastEnv() });
     if (d.exitCode === 0) {
       actions.push(`DESTROYED ${id} ${why}`);
-      delete next[id];
+      delete next[key];
     } else {
       destroyFailed = true;
       actions.push(`DESTROY FAILED ${id} exit ${d.exitCode}: ${d.stderr.toString().trim().slice(0, 160)}`);

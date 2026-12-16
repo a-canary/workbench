@@ -38,7 +38,7 @@ const readState = () => JSON.parse(readFileSync(state, "utf8")) as Record<string
 const seedIdle = (ids: string[], minsAgo: number) => {
   mkdirSync(join(dir, "vast"), { recursive: true });
   const t = Date.now() - minsAgo * 60_000;
-  writeFileSync(state, JSON.stringify(Object.fromEntries(ids.map((i) => [i, t]))));
+  writeFileSync(state, JSON.stringify(Object.fromEntries(ids.map((i) => [i.includes(":") ? i : `${i}:idle`, t]))));
 };
 
 beforeEach(() => {
@@ -94,7 +94,7 @@ describe("vast-reap", () => {
   });
 
   it("--apply destroys idle past the window, never a stopped box; a failed destroy exits 1", () => {
-    seedIdle(["5", "6"], 45);
+    seedIdle(["5", "6:stuck"], 45);
     const insts = [
       { id: 5, actual_status: "running", gpu_util: 1, dph_total: 0.25 },
       { id: 6, actual_status: "stopped", gpu_util: null, dph_total: 0.02 },
@@ -104,16 +104,40 @@ describe("vast-reap", () => {
     expect(r.stdout).toContain("DESTROYED 5 idle(running)");
     expect(r.stdout).toContain("STOPPED 6 stuck(stopped)");
     expect(readFileSync(join(dir, "calls.log"), "utf8").trim()).toBe("destroy instance 5");
-    expect(Object.keys(readState())).toEqual(["6"]);
+    expect(Object.keys(readState())).toEqual(["6:stuck"]);
     seedIdle(["5"], 45);
     const f = run([insts[0]], { args: ["--apply"], destroyExit: 2 });
     expect(f.status).toBe(1);
     expect(f.stdout).toContain("DESTROY FAILED 5 exit 2: nope");
-    expect(Object.keys(readState())).toEqual(["5"]);
+    expect(Object.keys(readState())).toEqual(["5:idle"]);
+  });
+
+  it("a box restarted after being stuck starts a fresh idle clock (never destroyed on its first idle tick)", () => {
+    // the stuck clock as the old per-id state held it ("9") and as the per-kind state holds it ("9:stuck")
+    mkdirSync(join(dir, "vast"), { recursive: true });
+    const t0 = Date.now() - 300 * 60_000;
+    writeFileSync(state, JSON.stringify({ "9": t0, "9:stuck": t0 }));
+    const r = run([{ id: 9, actual_status: "running", gpu_util: 0, dph_total: 0.3 }], { args: ["--apply"] });
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toContain("DESTROY");
+    expect(existsSync(join(dir, "calls.log"))).toBe(false);
+    expect(Object.keys(readState())).toEqual(["9:idle"]);
+  });
+
+  it("wrong-shape or future state restarts clocks, never destroys", () => {
+    const inst = [{ id: 5, actual_status: "running", gpu_util: 0, dph_total: 0.3 }];
+    for (const bad of ["[1,2]", '{"5:idle":"x"}', `{"5:idle":${Date.now() + 3_600_000}}`, "null"]) {
+      mkdirSync(join(dir, "vast"), { recursive: true });
+      writeFileSync(state, bad);
+      const r = run(inst, { args: ["--apply"] });
+      expect(r.status).toBe(0);
+      expect(r.stdout).not.toContain("DESTROY");
+    }
+    expect(existsSync(join(dir, "calls.log"))).toBe(false);
   });
 
   it("idle/stuck past window → WOULD DESTROY in dry-run, no destroy call; absent ids pruned", () => {
-    seedIdle(["5", "6", "99"], 45);
+    seedIdle(["5", "6:stuck", "99"], 45);
     const r = run([
       { id: 5, actual_status: "running", gpu_util: 1, dph_total: 0.25 },
       { id: 6, actual_status: "exited", gpu_util: null, dph_total: 0.02 },
@@ -124,7 +148,7 @@ describe("vast-reap", () => {
     expect(r.stdout).toContain("STOPPED 6 stuck(exited)");
     expect(r.stdout).not.toContain("WOULD DESTROY 8");
     expect(existsSync(join(dir, "calls.log"))).toBe(false);
-    expect(Object.keys(readState()).sort()).toEqual(["5", "6", "8"]);
+    expect(Object.keys(readState()).sort()).toEqual(["5:idle", "6:stuck", "8:idle"]);
     expect(readFileSync(join(dir, "vast", "reap.log"), "utf8")).toContain("tick dry-run n=3");
   });
 });

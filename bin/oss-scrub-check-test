@@ -15,6 +15,11 @@ printf 'by zzopname\n' >"$tmp/t/src/a.txt"
 check "env terms: identity hit"            "$(rc $nofile OSS_SCRUB_PATTERN=zzopname)" 1
 printf 'zzopname\n' >"$tmp/pat"
 check "file terms: identity hit"           "$(rc OSS_SCRUB_PATTERN_FILE=$tmp/pat)" 1
+printf 'zzother\n\nzzopname\n' >"$tmp/pat"
+check "file, one term per line: each term hit" "$(rc OSS_SCRUB_PATTERN_FILE=$tmp/pat)" 1
+printf '\n\n' >"$tmp/pat"
+check "file of blank lines: refuses"       "$(rc OSS_SCRUB_PATTERN_FILE=$tmp/pat)" 2
+check "malformed term: refuses, not clean" "$(rc $nofile 'OSS_SCRUB_PATTERN=zz(')" 2
 printf 'ok\n' >"$tmp/t/src/a.txt"; printf 'see /ho''me/bob/x\n' >"$tmp/t/src/b.txt"
 check "generic home path still caught"     "$(rc $nofile OSS_SCRUB_PATTERN=zzopname)" 1
 exit $fails
