@@ -26,6 +26,7 @@ const run = async (name: string, params: any) => (await tools[name].execute("id"
 const lastArgs = () => readFileSync(argLog, "utf-8").trim().split("\n");
 
 mkdirSync(join(root, "notes"), { recursive: true });
+symlinkSync(outside, join(root, "escape")); // a topic that passes TOPIC_RE but leads out of the vault
 mkdirSync(join(root, ".git"), { recursive: true });
 writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
 
@@ -37,8 +38,9 @@ test("ke_add writes a new entry inside the vault and refuses a duplicate", async
 
 test("ke_add refuses an empty slug, an escaping topic, and a planted link", async () => {
   expect(await run("ke_add", { topic: "notes", title: "!!!", content: "x" })).toContain("at least one letter");
-  expect(await run("ke_add", { topic: "../out", title: "x", content: "x" })).toContain("outside the KE vault");
-  expect(await run("ke_add", { topic: ".git", title: "hooks", content: "x" })).toContain("not a KE entry");
+  expect(await run("ke_add", { topic: "../out", title: "x", content: "x" })).toContain("topic must be plain");
+  expect(await run("ke_add", { topic: ".git", title: "hooks", content: "x" })).toContain("topic must be plain");
+  expect(await run("ke_add", { topic: "escape", title: "x", content: "x" })).toContain("outside the KE vault");
   symlinkSync(join(outside, "pwned.md"), join(root, "notes", "trap.md"));
   expect(await run("ke_add", { topic: "notes", title: "trap", content: "PWNED" })).toContain("symlink");
   expect(existsSync(join(outside, "pwned.md"))).toBe(false);
@@ -68,8 +70,11 @@ test("ke_list passes a plain topic and refuses globs, dot dirs and flags", async
   await run("ke_list", { topic: "notes" });
   expect(lastArgs().slice(-2)).toEqual(["list", "notes"]);
   for (const bad of ["{..,notes}", "**", "../x", ".git", "--help", "notes/*"]) {
-    expect(await run("ke_list", { topic: bad })).toContain("Error");
+    expect(await run("ke_list", { topic: bad })).toContain("topic must be plain");
   }
+  // passes the shape rule, so only the containment check stops it
+  expect(await run("ke_list", { topic: "escape" })).toContain("outside the KE vault");
+  expect(await run("ke_list", { topic: "escape/sub" })).toContain("outside the KE vault");
 });
 
 test("ke_search passes the query as one argument and validates it", async () => {
@@ -110,4 +115,21 @@ test("a failing ke is surfaced, not swallowed", async () => {
   } finally {
     rmSync(failFlag);
   }
+});
+
+test("ke_update never writes through a link at the entry name, even one inside the vault", async () => {
+  writeFileSync(join(root, "notes", "target.md"), "---\ntitle: \"Target\"\n---\nkeep\n");
+  symlinkSync(join(root, "notes", "target.md"), join(root, "notes", "alias.md"));
+  expect(await run("ke_update", { id: "notes/alias", content: "overwrite" })).toContain("symlink");
+  expect(readFileSync(join(root, "notes", "target.md"), "utf-8")).toContain("keep");
+  expect(await run("ke_get", { id: "notes/alias" })).toContain("keep"); // reads may follow an in-vault link
+});
+
+test("parseFrontmatter reads what other tools write: single quotes, bad JSON strings, loose arrays", () => {
+  const fm = mod.parseFrontmatter("---\na: 'it''s'\nb: \"bad \\q\"\nc: [x, 'y', \"z\"]\nd: [\"j\", \"k\"]\ne: plain\n---\nbody").data;
+  expect(fm.a).toBe("it's");
+  expect(fm.b).toBe("bad \\q");
+  expect(fm.c).toEqual(["x", "y", "z"]);
+  expect(fm.d).toEqual(["j", "k"]);
+  expect(fm.e).toBe("plain");
 });

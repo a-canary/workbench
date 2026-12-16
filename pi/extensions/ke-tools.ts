@@ -11,7 +11,7 @@ import { execFileSync } from "child_process";
 import { existsSync, readFileSync, mkdirSync, statSync } from "fs";
 import { join, basename, dirname } from "path";
 import os from "os";
-import { resolveEntryPath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke/ke-path.ts";
+import { resolveEntryPath, resolveUpdatePath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke/ke-path.ts";
 
 const KE_ROOT = process.env.KE_ROOT || join(os.homedir(), "vault", "ke");
 const KE_BIN = process.env.KE_BIN || join(os.homedir(), ".bun", "bin", "ke");
@@ -156,6 +156,8 @@ const keAddTool = defineTool({
     const slug = slugify(params.title);
     if (!slug) return { content: [{ type: "text", text: "Error: title needs at least one letter or digit" }] };
     const topicDir = params.topic.trim();
+    // Same topic rule as ke_list, so every topic ke_add makes can be listed.
+    if (!TOPIC_RE.test(topicDir)) return { content: [{ type: "text", text: "Error: topic must be plain path segments (letters, digits, _ . -), not starting with . or -" }] };
     let targetPath: string;
     try {
       // Contain the whole entry path, not just its topic dir: a symlink at the
@@ -226,7 +228,7 @@ const keUpdateTool = defineTool({
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
     let absPath: string;
     try {
-      absPath = resolveEntryPath(params.id, KE_ROOT);
+      absPath = resolveUpdatePath(params.id, KE_ROOT);
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error: ${e.message}` }] };
     }

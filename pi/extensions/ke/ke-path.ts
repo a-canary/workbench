@@ -7,17 +7,33 @@ import { join, resolve, isAbsolute, sep, relative } from "path";
  * Throws if the resolved path would escape the vault root.
  */
 export function resolveEntryPath(id: string, root: string): string {
-  return entryOnly(resolveAnyPath(id.trim(), root), root);
+  return entryOnly(contain(candidatePath(id.trim(), root), root), root);
 }
 
-function resolveAnyPath(p: string, root: string): string {
-  if (isAbsolute(p)) return contain(p, root);
+/**
+ * resolveEntryPath for a write to an existing entry (ke_update). Same rule as resolveWriteTarget:
+ * never write through a link at the entry name, even one that resolves back inside the vault,
+ * since that silently rewrites a different entry.
+ */
+export function resolveUpdatePath(id: string, root: string): string {
+  const cand = candidatePath(id.trim(), root);
+  if (lstatOrNull(cand)?.isSymbolicLink()) throw new Error(`ke: ${cand} is a symlink; refusing to write through it`);
+  return entryOnly(contain(cand, root), root);
+}
+
+function lstatOrNull(p: string) {
+  try { return lstatSync(p); } catch { return null; }
+}
+
+// The path an id names, before containment.
+function candidatePath(p: string, root: string): string {
+  if (isAbsolute(p)) return p;
   // Already has .md extension? Use as-is relative to root
-  if (p.endsWith(".md")) return contain(join(root, p), root);
+  if (p.endsWith(".md")) return join(root, p);
   // Has a slash → topic/slug, add .md
-  if (p.includes("/")) return contain(join(root, `${p}.md`), root);
+  if (p.includes("/")) return join(root, `${p}.md`);
   // Bare slug: try to find it anywhere in the vault; default: put in "notes/" topic
-  return contain(findEntryBySlug(p, root) ?? join(root, `notes/${p}.md`), root);
+  return findEntryBySlug(p, root) ?? join(root, `notes/${p}.md`);
 }
 
 /**

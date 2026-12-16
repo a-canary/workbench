@@ -62,11 +62,11 @@ echo "  → ~/.pi/ (changed files kept as *.bak-$STAMP)"
 # --- Pi extensions ---
 echo "extensions:"
 # pi loads every top-level .ts here as an extension: tests must not land there, helpers go in subfolders.
+run mkdir -p ~/.pi/agent/extensions/ke
+for f in "$WORKBENCH_DIR"/pi/extensions/ke/*.ts; do install_file "$f" ~/.pi/agent/extensions/ke/"${f##*/}"; done
 for f in "$WORKBENCH_DIR"/pi/extensions/*.ts "$WORKBENCH_DIR"/pi/extensions/*.json; do
     if [[ -e "$f" && $f != *.test.ts ]]; then install_file "$f" ~/.pi/agent/extensions/"${f##*/}"; fi
 done
-run mkdir -p ~/.pi/agent/extensions/ke
-for f in "$WORKBENCH_DIR"/pi/extensions/ke/*.ts; do install_file "$f" ~/.pi/agent/extensions/ke/"${f##*/}"; done
 echo "  → ~/.pi/agent/extensions/"
 
 # --- QA role dependencies (optional: a failure warns, it does not abort) ---

@@ -82,8 +82,8 @@ apply_manifest() {
         run mkdir -p "$ext_dest"
         # pi loads every top-level .ts here as an extension: tests must not land there, helpers go in subfolders.
         local f
-        for f in "$ext_src"/*.ts; do [[ $f == *.test.ts ]] || run cp -f "$f" "$ext_dest/"; done
         run cp -rf "$ext_src"/ke "$ext_dest/"
+        for f in "$ext_src"/*.ts; do [[ $f == *.test.ts ]] || run cp -f "$f" "$ext_dest/"; done
         run cp -f "$ext_src"/*.json "$ext_dest/" 2>/dev/null || true
         log "deployed pi-extensions to $ext_dest"
     fi
