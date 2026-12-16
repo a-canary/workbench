@@ -12,8 +12,11 @@
 //        busy    running and gpu_util >= IDLE_GPU_PCT, or gpu_util unknown
 //                (null/unparseable = unknown = NOT idle); any other status
 //                (loading/created/null: a slow image pull) is unknown = busy too
-//   3. Track first-seen-idle/stuck per id in reap-state.json; busy/keep resets,
-//      ids no longer listed are pruned.
+//   3. Track first-seen-idle/stuck per id and kind in reap-state.json; busy/keep
+//      resets, ids no longer listed are pruned. A clock only counts if the box
+//      was watched without a gap: the state records the last good listing
+//      ("seen"); if it is missing, in the future, or older than 2 ticks
+//      (REAP_TICK_MIN), or the last listing failed, every clock restarts.
 //   4. idle for >= REAP_IDLE_MIN minutes → DRY-RUN logs "WOULD DESTROY"; with
 //      --apply runs `vastai destroy instance <id>`. stuck past the window is
 //      only reported ("STOPPED ... needs a human"), never destroyed: a box may
@@ -28,6 +31,7 @@
 //   VASTAI_BIN     vastai binary (default ~/.local/bin/vastai, else `vastai`)
 //   VAULT_DIR      vault root (default ~/vault); state+log under <vault>/vast/
 //   REAP_IDLE_MIN  idle/stuck window in minutes (default 30)
+//   REAP_TICK_MIN  cron interval in minutes (default 10, crontab */10)
 //
 // Usage: vast-reap.ts [--apply]
 
@@ -38,11 +42,12 @@ import { join } from "node:path";
 const IDLE_GPU_PCT = 5;
 const APPLY = process.argv.includes("--apply");
 const WINDOW_MIN = Number(process.env.REAP_IDLE_MIN ?? 30);
+const TICK_MIN = Number(process.env.REAP_TICK_MIN ?? 10);
 const ROOT = join(process.env.VAULT_DIR || join(homedir(), "vault"), "vast");
 const STATE = join(ROOT, "reap-state.json");
 const LOG = join(ROOT, "reap.log");
 
-type State = Record<string, number>; // instance id → first idle/stuck epoch ms
+type State = Record<string, number>; // "<id>:<kind>" → first idle/stuck epoch ms; "seen" → last good listing
 
 interface Instance {
   id: number | string;
@@ -73,6 +78,8 @@ function log(line: string): void {
 
 function fail(msg: string): never {
   log(`ERROR ${msg}`);
+  // a failed tick is a gap in observation: clear the clocks so none is carried across it
+  try { writeState({}); } catch { /* the exit 1 below is the signal */ }
   console.error(`vast-reap: ${msg}`);
   process.exit(1);
 }
@@ -120,7 +127,11 @@ function readState(): State {
   if (!existsSync(STATE)) return {};
   try {
     const s = JSON.parse(readFileSync(STATE, "utf8"));
-    return s && typeof s === "object" && !Array.isArray(s) ? (s as State) : {}; // wrong shape: restart clocks
+    if (!s || typeof s !== "object" || Array.isArray(s)) return {}; // wrong shape: restart clocks
+    // a gap (missed ticks, a failed listing, no record) restarts every clock: idle must be seen continuously
+    const seen = (s as State).seen, now = Date.now();
+    if (typeof seen !== "number" || !(seen <= now) || now - seen > 2 * TICK_MIN * 60_000) return {};
+    return s as State;
   } catch {
     return {}; // corrupt state only restarts idle clocks — conservative
   }
@@ -135,11 +146,12 @@ function writeState(s: State): void {
 
 function main(): void {
   if (!Number.isFinite(WINDOW_MIN) || WINDOW_MIN <= 0) fail(`bad REAP_IDLE_MIN=${process.env.REAP_IDLE_MIN}`);
+  if (!Number.isFinite(TICK_MIN) || TICK_MIN <= 0) fail(`bad REAP_TICK_MIN=${process.env.REAP_TICK_MIN}`);
   const bin = resolveBin();
   const instances = listInstances(bin);
   const prev = readState();
-  const next: State = {};
   const now = Date.now();
+  const next: State = { seen: now };
   const counts: Record<Kind, number> = { keep: 0, stuck: 0, idle: 0, busy: 0 };
   const actions: string[] = [];
   let destroyFailed = false;

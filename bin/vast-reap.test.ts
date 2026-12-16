@@ -30,15 +30,21 @@ function run(instances: unknown, opts: { exit?: number; raw?: string; args?: str
       STUB_EXIT: String(opts.exit ?? 0),
       STUB_CALLS: join(dir, "calls.log"),
       STUB_DESTROY_EXIT: String(opts.destroyExit ?? 0),
+      REAP_IDLE_MIN: "30",
+      REAP_TICK_MIN: "10",
     },
   });
 }
 
-const readState = () => JSON.parse(readFileSync(state, "utf8")) as Record<string, number>;
+const readState = () => {
+  const { seen: _seen, ...clocks } = JSON.parse(readFileSync(state, "utf8")) as Record<string, number>;
+  return clocks;
+};
 const seedIdle = (ids: string[], minsAgo: number) => {
   mkdirSync(join(dir, "vast"), { recursive: true });
   const t = Date.now() - minsAgo * 60_000;
-  writeFileSync(state, JSON.stringify(Object.fromEntries(ids.map((i) => [i.includes(":") ? i : `${i}:idle`, t]))));
+  const clocks = Object.fromEntries(ids.map((i) => [i.includes(":") ? i : `${i}:idle`, t]));
+  writeFileSync(state, JSON.stringify({ ...clocks, seen: Date.now() - 60_000 })); // watched without a gap
 };
 
 beforeEach(() => {
@@ -116,12 +122,33 @@ describe("vast-reap", () => {
     // the stuck clock as the old per-id state held it ("9") and as the per-kind state holds it ("9:stuck")
     mkdirSync(join(dir, "vast"), { recursive: true });
     const t0 = Date.now() - 300 * 60_000;
-    writeFileSync(state, JSON.stringify({ "9": t0, "9:stuck": t0 }));
+    writeFileSync(state, JSON.stringify({ "9": t0, "9:stuck": t0, seen: Date.now() - 60_000 }));
     const r = run([{ id: 9, actual_status: "running", gpu_util: 0, dph_total: 0.3 }], { args: ["--apply"] });
     expect(r.status).toBe(0);
     expect(r.stdout).not.toContain("DESTROY");
     expect(existsSync(join(dir, "calls.log"))).toBe(false);
     expect(Object.keys(readState())).toEqual(["9:idle"]);
+  });
+
+  it("a gap in observation restarts the idle clock: missed ticks, or a failed listing", () => {
+    const inst = [{ id: 5, actual_status: "running", gpu_util: 0, dph_total: 0.3 }];
+    // missed ticks: the last good listing is 25m old (> 2 ticks of 10m), so the 45m clock is not trusted
+    mkdirSync(join(dir, "vast"), { recursive: true });
+    writeFileSync(state, JSON.stringify({ "5:idle": Date.now() - 45 * 60_000, seen: Date.now() - 25 * 60_000 }));
+    const a = run(inst, { args: ["--apply"] });
+    expect(a.status).toBe(0);
+    expect(a.stdout).not.toContain("DESTROY");
+    expect(Date.now() - readState()["5:idle"]).toBeLessThan(60_000);
+    // a failed listing between two good ticks: the next good tick starts over
+    seedIdle(["5"], 45);
+    expect(run([], { exit: 3 }).status).toBe(1);
+    const b = run(inst, { args: ["--apply"] });
+    expect(b.status).toBe(0);
+    expect(b.stdout).not.toContain("DESTROY");
+    expect(existsSync(join(dir, "calls.log"))).toBe(false);
+    // watched without a gap: the same clock is trusted
+    seedIdle(["5"], 45);
+    expect(run(inst, { args: ["--apply"] }).stdout).toContain("DESTROYED 5 idle(running)");
   });
 
   it("wrong-shape or future state restarts clocks, never destroys", () => {
