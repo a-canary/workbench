@@ -296,6 +296,12 @@ drop
 ahead_of slow >/dev/null
 check "head test timeout: human, not lane-infra"   "$(SBX_TIMEOUT=1 go; grep -c 'label add X-1 human' "$calls"; grep -c 'label add X-1 lane-infra' "$calls")" $'rc=0 down=0\n1\n0'
 drop
+# repos-k30se: the ahead head is untrusted; checking it out must not run the repo's own git hooks on the host
+mkdir -p "$tmp/hooks"; printf '#!/bin/sh\ntouch "%s"\n' "$tmp/pwned" >"$tmp/hooks/post-checkout"; chmod +x "$tmp/hooks/post-checkout"
+ahead_of hook >/dev/null; G config core.hooksPath "$tmp/hooks"
+check "ahead head checkout runs no repo hooks"     "$(go >/dev/null; [ -e "$tmp/pwned" ] && echo ran || echo none)" none
+G config --unset core.hooksPath; rm -f "$tmp/pwned"
+drop
 # a diverged local branch (origin moved on) is not recovered: the old "local branch exists" path
 G checkout -q -b lane/x-1 origin/main && G commit -q --allow-empty -m diverged && G checkout -q --detach origin/main
 check "diverged branch: old path, nothing pushed"  "$(go; grep -c 'label add X-1 lane-infra' "$calls"; grep -c 'gh ' "$GH_CALLS")" $'rc=0 down=0\n1\n0'

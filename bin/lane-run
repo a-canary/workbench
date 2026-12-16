@@ -279,7 +279,8 @@ recover_ahead() {
   mkdir -p "$(logdir)"; lf=$(logdir)/$id-$(date -u +%Y%m%dT%H%M%SZ).log
   log "$id: local $branch is ahead of origin; testing its head $sha"
   tw=$(mktemp -d)
-  if ! git -C "$repo" worktree add -q --detach "$tw" "$sha" >"$lf" 2>&1; then
+  # untrusted head: no host git hooks on its checkout (repos-k30se)
+  if ! git -C "$repo" -c core.hooksPath=/dev/null worktree add -q --detach "$tw" "$sha" >"$lf" 2>&1; then
     rm -rf "$tw"; fail "$id" "could not check out $branch head $sha to test it (log: $lf)" lane-infra
     sprint end "$id" blocked "worktree add failed"; return
   fi
