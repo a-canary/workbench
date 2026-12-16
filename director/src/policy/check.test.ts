@@ -575,3 +575,40 @@ test("an approval of /, a top-level dir, ~ or a parent of ~ unlocks nothing; a n
   }
   expect(checkWritePath("/opt/narrow-ok/f", { home, db }).ok).toBe(true);
 });
+
+// repos-sjtnv (counsel 2026-12-16): the gate's own settings and hooks, and ssh keys, are never unlocked by an approval.
+test("an approval never unlocks ~/.claude/settings*.json, ~/.claude/hooks/ or ~/.ssh; ~/.claude/projects stays unlockable", () => {
+  const db = ledgerWith([
+    "lane-approve ~/.claude (owner ok: x)", "lane-approve ~/.claude/hooks (owner ok: x)",
+    "lane-approve ~/.ssh (owner ok: x)", "lane-approve ~/.claude/projects (owner ok: x)",
+  ]);
+  for (const target of [
+    "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/hooks/pre-write-lane.sh",
+    "~/.claude/hooks", "~/.ssh/authorized_keys", "~/.ssh", "~/.claude", "~/.claude/projects/../settings.json",
+  ]) {
+    const v = checkWritePath(target, { home, db });
+    expect([target, v.ok]).toEqual([target, false]);
+    if (!v.ok) expect(v.reason).toContain("never unlocks");
+  }
+  expect(checkWritePath("~/.claude/projects/p/memory/m.md", { home, db }).ok).toBe(true);
+  expect(checkWritePath("~/.claude/CLAUDE.md", { home, db }).ok).toBe(true);
+  expect(checkWritePath("~/.claude/settings-notes.md", { home, db }).ok).toBe(true);
+});
+
+test("the hard deny judges the resolved path: a link into ~/.claude/hooks, or ~/.claude itself a link, unlocks nothing", () => {
+  const link = join(sandbox, "cl");
+  symlinkSync(join(home, ".claude"), link); // in-lane /tmp link whose target is ~/.claude
+  const db = ledgerWith([`lane-approve ${home}/.claude (owner ok: x)`]);
+  expect(checkWritePath(join(link, "hooks", "x.sh"), { home, db }).ok).toBe(false);
+  expect(checkWritePath(join(link, "settings.json"), { home, db }).ok).toBe(false);
+  expect(checkWritePath(join(link, "projects", "m.md"), { home, db }).ok).toBe(true);
+  // ~/.claude a link out of /tmp: approving its real dir does not unlock its hooks or settings
+  const h = join(sandbox, "h");
+  mkdirSync(h);
+  symlinkSync("/usr/share/lane-check-claude", join(h, ".claude"));
+  rmSync(join(sandbox, "test-ledger.db"));
+  const real = ledgerWith(["lane-approve /usr/share/lane-check-claude (owner ok: x)"]);
+  expect(checkWritePath("~/.claude/hooks/x.sh", { home: h, db: real }).ok).toBe(false);
+  expect(checkWritePath("/usr/share/lane-check-claude/settings.json", { home: h, db: real }).ok).toBe(false);
+  expect(checkWritePath("/usr/share/lane-check-claude/projects/m.md", { home: h, db: real }).ok).toBe(true);
+});

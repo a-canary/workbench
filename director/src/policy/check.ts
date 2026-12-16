@@ -8,7 +8,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export interface LaneOpts {
   /** ledger db to consult for human-gate approvals; missing file = no approvals */
@@ -211,6 +211,21 @@ function tooBroad(prefix: string, home: string): boolean {
   return [resolve(home), safeCanon(resolve(home))].some((h) => h !== null && (prefix === h || h.startsWith(prefix + "/")));
 }
 
+// Hard deny for approvals (repos-sjtnv, counsel 2026-12-16): the gate's own enforcement surface (~/.claude/settings*.json,
+// ~/.claude/hooks/) and ~/.ssh are never unlocked by a lane-approve, with no "operator-written" exception, because the
+// event author is agent-writable text. The operator edits them by hand. Judged on the textual and the resolved path, and
+// a write to a dir that holds one of them (mv/rm/cp onto ~/.claude) is denied too. ~/.claude/projects stays unlockable.
+function approvalDenied(paths: string[], home: string): boolean {
+  const at = (sub: string) =>
+    [resolve(home), safeCanon(resolve(home))]
+      .flatMap((h) => (h === null ? [] : [join(h, sub), safeCanon(join(h, sub))]))
+      .filter((r): r is string => r !== null);
+  const holds = (p: string, r: string) => r === p || r.startsWith(p + "/");
+  return paths.some((p) =>
+    [...at(".claude/hooks"), ...at(".ssh")].some((r) => holds(p, r) || underPrefix(p, r)) ||
+    at(".claude").some((c) => holds(p, c) || (dirname(p) === c && /^settings.*\.json$/.test(basename(p)))));
+}
+
 function oneLine(e: unknown): string {
   return String(e instanceof Error ? e.message : e).replace(/\s+/g, " ").trim();
 }
@@ -283,6 +298,14 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
     return {
       ok: false,
       reason: `write-lane violation: ${abs} is the ledger — writes are bookie-only (invariant 2). ` + allowlistHint(),
+    };
+  }
+
+  // rawAbs is non-null whenever abs is; resolve() is its textual form, `..` collapsed
+  if (opts.db && approvalDenied([resolve(rawAbs as string), abs], home) && !inLane(abs, home, { ...opts, db: undefined })) {
+    return {
+      ok: false,
+      reason: `write-lane violation: ${abs} is ~/.claude settings or hooks, or ~/.ssh, which a lane-approve never unlocks (repos-sjtnv). The operator edits it by hand.`,
     };
   }
 
