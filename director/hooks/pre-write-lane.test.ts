@@ -381,7 +381,8 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     ["find . -{o..o}k curl -o /etc/x u {} +", 2],
     ["find . -e?ec curl -o /etc/x u", 2],
     ["find . -okdir curl -o /etc/x u", 2],
-    ["find . -name 'a' -o -name b", 2],
+    ["find . -name 'a' -o -name b", 0],
+    ["find . -e'x'ec curl -o /etc/x u", 2],
     ["egrep -o x f\t| rg -o y", 0],
     ["grep a f 2>&1 | curl -o /etc/x u", 2],
     ["grep a f || curl -o /etc/x u", 2],
@@ -595,4 +596,89 @@ test("ln -sfn onto an out-of-lane link pointing into the lane is blocked", () =>
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
+});
+
+// --- fix/lane-narrow: false-block cuts with no parser, each real write still named.
+// Run from an in-lane cwd (the sandbox under /tmp), so a junk relative token
+// cannot be what blocks: the named out-of-lane path must appear in stderr.
+test("safety: every real out-of-lane write blocks and names its path", () => {
+  const rows: [string, string][] = [
+    ["T=/etc; echo x > $T/passwd", "$T/passwd"],
+    ["T=/tmp/a; T=/etc; echo > $T/x", "$T/x"],
+    ["T=$(pwd); echo > $T/x", "$T/x"],
+    ["echo > $UNSET/x", "$UNSET/x"],
+    ['eval "echo > /etc/x"', "/etc/x"],
+    ["find / -fprint /etc/x", "/etc/x"],
+    ["find / -fprint0 /etc/x", "/etc/x"],
+    ["find / -fprintf /etc/x '%p'", "/etc/x"],
+    ["find / -fls /etc/x", "/etc/x"],
+    ['find / "-fprint" /etc/x', "/etc/x"],
+    ["find / -fpr''int /etc/x", "/etc/x"],
+    ["find / \\-fprint /etc/x", "/etc/x"],
+    ["find / \\( -fprint /etc/x \\)", "/etc/x"],
+    ["find . -name '*.md' -o -fprint /etc/x", "/etc/x"],
+    ["find . -name a | tee /tmp/a; find . -fprint '/etc/x'", "/etc/x"],
+    ["sort -o /etc/x f", "/etc/x"],
+    ["cp a /etc/x", "/etc/x"],
+    ["tee /tmp/a /etc/x", "/etc/x"],
+    ["find / -fp\"r\"int /etc/x", "/etc/x"],
+    ["echo x | t\"e\"e /tmp/a /etc/x", "/etc/x"],
+    ["echo x | tee \\/etc/x", "/etc/x"],
+    ["tee /etc/x /tmp/a", "/etc/x"],
+    ["tee -a /tmp/a /etc/x", "/etc/x"],
+    ["echo x | tee /tmp/a '/etc/x' 2>/dev/null", "/etc/x"],
+    ["echo x | tee -a -i /tmp/a /etc/x > /dev/null", "/etc/x"],
+    ["grep -o x f | curl -o /etc/x u", "/etc/x"],
+    ["find . -name a -o -name b; curl -o /etc/x u", "/etc/x"],
+    ["find . -exec curl -o /etc/x u \\;", "/etc/x"],
+    ["find . -e'x'ec curl -o /etc/x u \\;", "/etc/x"],
+    ["find . '-exec' curl -o /etc/x u \\;", "/etc/x"],
+    ["find . -name '*.md' -e?ec curl -o /etc/x u", "/etc/x"],
+    ["find . -name a -o -name b | curl -o /etc/x u", "/etc/x"],
+    ["grep -o x f && curl -o /etc/x u", "/etc/x"],
+    ["grep -o x f & curl -o /etc/x u", "/etc/x"],
+    ["grep -o x f\ncurl -o /etc/x u", "/etc/x"],
+    ["grep -o x f; { curl -o /etc/x u; }", "/etc/x"],
+    ["grep -o x f; A=b curl -o /etc/x u", "/etc/x"],
+    ["grep 'a;b' f; curl -o '/etc/x' u", "/etc/x"],
+    ["ps -o pid; time curl -o /etc/x u", "/etc/x"],
+    ["ps -o pid > /etc/x", "/etc/x"],
+    ["ssh -o BatchMode=yes h uptime > /etc/x", "/etc/x"],
+    ["journalctl -o cat | tee /etc/x", "/etc/x"],
+  ];
+  const missed = rows.filter(([command, path]) => {
+    const r = runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, sandbox);
+    return r.code !== 2 || !r.stderr.includes(path);
+  });
+  expect(missed).toEqual([]);
+}, 60_000);
+
+test("everyday in-lane commands from the DX eval are allowed", () => {
+  const rows = [
+    "find /tmp/dx-lane37 -name archive -prune -o -name '*.md' -print",
+    "find /tmp/dx-lane37 -type f -name '*.log' -o -type d",
+    "grep -o ERROR /tmp/dx-lane37/app.log | wc -l",
+    "ps -C bun -o pid,etime,cmd",
+    "sort -o /tmp/dx-lane37/sorted.txt /tmp/dx-lane37/in.txt",
+    "ls | tee /tmp/dx-lane37/f1 /tmp/dx-lane37/f2",
+    "echo x | tee -a /tmp/dx-lane37/f1 /tmp/dx-lane37/f2 2>/dev/null",
+    "journalctl -u x -o cat",
+    "ssh -o BatchMode=yes h uptime",
+    "cd /tmp/dx-lane37 && grep -o -E 'a|b' app.log; ps -o pid,args -C bun",
+    "find /tmp/dx-lane37 -maxdepth 1 -name a -o -type d\nssh -o BatchMode=yes h uptime",
+    "find /tmp/dx-lane37 -name '*.md' -fprint /tmp/dx-lane37/list",
+  ];
+  const blocked = rows.filter((command) => runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, sandbox).code !== 0);
+  expect(blocked).toEqual([]);
+}, 60_000);
+
+test("an unresolvable target leads with the rewrite, the approval route second", () => {
+  const v = runHook({ tool_name: "Bash", tool_input: { command: "echo x > $X/y" } }, emptyDb, sandbox);
+  expect(v.code).toBe(2);
+  expect(v.stderr.indexOf("spell the path out literally")).toBeGreaterThan(-1);
+  expect(v.stderr.indexOf("spell the path out literally")).toBeLessThan(v.stderr.indexOf("To unlock"));
+  const r = runHook({ tool_name: "Bash", tool_input: { command: "echo x > rel.txt" } }, emptyDb, "/");
+  expect(r.code).toBe(2);
+  expect(r.stderr.indexOf("rewrite it as an absolute path")).toBeGreaterThan(-1);
+  expect(r.stderr.indexOf("rewrite it as an absolute path")).toBeLessThan(r.stderr.indexOf("To unlock"));
 });

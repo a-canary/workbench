@@ -53,11 +53,27 @@ case "$tool" in
         | sed -E ':a; s/(^|[^A-Za-z0-9_./~"'"'"'$-])[0-9]?>&[[:space:]]*([0-9]+|-)([^A-Za-z0-9_./~-]|$)/\1 \3/; ta' \
         | grep -oE '(^|[[:space:];|&(])[0-9]?>>?[|&]?[[:space:]]*"?'"'"'?[~$`(){}A-Za-z0-9_./-]+' \
         | sed -E 's/^[[:space:];|&()]*[0-9]?>>?[|&]?[[:space:]]*["'"'"']?//')"
-      # tee [ -a ] path... — an opening quote is stepped over, same as redirects:
-      # the old char class excluded `"`, so a quoted destination extracted nothing.
-      teed="$(printf '%s' "$cmd" \
-        | grep -oE '\btee[[:space:]]+(-a[[:space:]]+)?"?'"'"'?[^[:space:];|&<>"'"'"']+' \
-        | sed -E 's/^tee[[:space:]]+//; s/^-a[[:space:]]+//; s/^["'"'"']//')"
+      # tee and find -fprint* / -fls read a view of the command with every
+      # quote and backslash deleted, so `t"e"e`, `-fp"r"int`, `\-fprint` and
+      # `tee \/etc/x` read as the shell reads them. A quoted space now splits a
+      # word, which only adds words to check (stricter, never looser).
+      nq=${cmd//[\'\"\\]/}
+      teed="" fprints=""
+      # tee [opts] path... — EVERY file is a target (`tee /tmp/a /etc/x` used to
+      # check only /tmp/a). Redirect tokens are cut first so `tee f 2>/e` ends
+      # at f. No awk: a broken awk must not hide a tee file.
+      case "$nq" in *tee*)
+      teed="$(printf '%s' "$nq" \
+        | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
+        | grep -oE '\btee([[:space:]]+[^[:space:];|&<>]+)+' \
+        | tr -s ' \t' '\n' \
+        | sed -E '/^(tee|-[aip]+|--(append|ignore-interrupts|output-error.*))$/d')" ;; esac
+      # find -fprint/-fprint0/-fprintf/-fls FILE write FILE (they used to pass).
+      # The awk -o filter below keeps any find naming fprint or fls.
+      case "$nq" in *-fprint*|*-fls*)
+      fprints="$(printf '%s' "$nq" \
+        | grep -oE '(^|[^A-Za-z0-9_])-(fprint0?|fprintf|fls)[[:space:]]+[^[:space:];|&<>]+' \
+        | sed -E 's/^.*-(fprint0?|fprintf|fls)[[:space:]]+//')" ;; esac
       # write-verb destinations (last arg of cp/mv/ln/rsync, plus -t/--target-directory;
       # dd of=; curl/wget -o). Every quote char is stripped (`"$D"/x`, an
       # unterminated `"$D/x` would otherwise resolve against cwd); an empty
@@ -83,23 +99,31 @@ case "$tool" in
       ofargs="$(printf '%s' "$cmd" \
         | grep -oE '\bof="?'"'"'?[^[:space:];|&<>"'"'"']+' \
         | sed -E 's/^of=["'"'"']?//')"
-      # -o is not an output file under grep/egrep/fgrep/rg/ps/pgrep, or a find
-      # of plain chars (no quote, brace or glob) with no exec/ok in it
-      # (repos-w2vvr.11). Positive rule: only a
-      # plain pipeline is split — after dropping ` 2>&1` and ` 2>/dev/null`,
-      # every unquoted char must be in the allowlist below (no ; & < > $ `
-      # ( ) # \ or newline) and a "..." holds no $ ` \, so the only
-      # operator is | and quotes are literal. Its quote-aware | segments
-      # whose first word is one of those tools are dropped. Anything else,
+      # -o is not an output file under the tools listed in emit() below, or
+      # in a find of plain chars outside its quotes (a
+      # quoted '*.md' is fine) with no exec/ok/fprint/fls once quotes are
+      # deleted, where -o is OR (repos-w2vvr.11). Positive rule: only a
+      # plain command list is split — after dropping ` 2>&1` and ` 2>/dev/null`,
+      # every unquoted char must be in the allowlist below (no < > $ ` ( ) #
+      # or \) and a "..." holds no $ ` \, so the only operators are | ; & and
+      # newline, and quotes are literal. Its quote-aware segments (split at
+      # | ; & newline) whose first word is one of those tools are dropped. Anything else,
       # an unmatched quote, a 0x01 byte or an awk error keeps the whole
       # command (fail closed: the old behaviour).
       # ponytail: shape filter, not a parser; repos-0qthg.4 replaces it.
       case "$cmd" in *$'\001'*) segs="$cmd" ;; *)
       segs="$(printf '%s' "$cmd" \
         | awk 'BEGIN { RS = "\001" }
-          function emit(g,  w) {
+          function emit(g,  w, u, d) {
             w = g; sub(/^[ \t]+/, "", w); sub(/[ \t].*/, "", w)
-            if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep)$/ || (w == "find" && g ~ /^[A-Za-z0-9 \t._\/-]*$/ && g !~ /exec|ok/)) return
+            # find: outside quotes only plain chars (no brace or glob can spell
+            # -exec); with quotes deleted (-e'"'"''"'"'xec is -exec) no exec/ok/fprint/fls.
+            if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep|pkill|journalctl|ssh)$/) return
+            if (w == "find") {
+              u = g; gsub(/"[^"]*"|'"'"'[^'"'"']*'"'"'/, "", u)
+              d = g; gsub(/["'"'"']/, "", d)
+              if (u ~ /^[A-Za-z0-9 \t._\/-]*$/ && d !~ /exec|ok|fprint|fls/) return
+            }
             print g
           }
           { s = $0; gsub(/(^|[ \t])2>(&1|\/dev\/null)([ \t]|$)/, " ", s)
@@ -108,9 +132,9 @@ case "$tool" in
               c = substr(s, i, 1)
               if (q == "\"" && c ~ /[$`\\]/) { print $0; exit }
               if (q != "") { if (c == q) q = ""; seg = seg c; continue }
-              if (c !~ /[][A-Za-z0-9 \t_.\/,:=@%+^*?!~{}"'"'"'|-]/) { print $0; exit }
+              if (c !~ /[][A-Za-z0-9 \t\n_.\/,:=@%+^*?!~{}"'"'"'|;&-]/) { print $0; exit }
               if (c == "\"" || c == "'"'"'") q = c
-              if (c == "|") { emit(seg); seg = ""; continue }
+              if (c ~ /[|;&\n]/) { emit(seg); seg = ""; continue }
               seg = seg c
             }
             if (q != "") print $0; else emit(seg) }')" || segs="$cmd" ;; esac
@@ -177,7 +201,7 @@ case "$tool" in
           fi
         fi
       fi
-      paths="$(printf '%s\n%s\n%s\n%s' "$redir" "$teed" "$ofargs" "$outargs")"
+      paths="$(printf '%s\n%s\n%s\n%s\n%s' "$redir" "$teed" "$ofargs" "$outargs" "$fprints")"
       # cp/mv/ln destinations may act on a final symlink itself (ln -sfn, mv -T)
       # or on what it points to: check.ts --nofollow gates both forms.
       nf_paths="$verbs"

@@ -253,9 +253,15 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
       : rawAbs !== null
       ? "it cannot be resolved (symlink chain too deep or unreadable)"
       : `it is relative and the directory it would resolve against (${base}) is itself outside the lane`;
+    // Usually an in-lane write the gate cannot read: the rewrite comes before the approval route.
+    const rewrite = hasUnexpandedVar(target)
+      ? "If it is in the lane, spell the path out literally (the gate does not expand $VAR or $(...)). "
+      : !hasForeignTilde(target) && rawAbs === null
+      ? "If it is in the lane, rewrite it as an absolute path. "
+      : "";
     return {
       ok: false,
-      reason: `write-lane violation: ${target} cannot be resolved to an in-lane path — ${why}. ` + allowlistHint(),
+      reason: `write-lane violation: ${target} cannot be resolved to an in-lane path — ${why}. ${rewrite}` + allowlistHint(),
     };
   }
 
