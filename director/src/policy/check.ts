@@ -246,16 +246,19 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
   const rawAbs = toAbs(target, home, baseInLane ? baseAbs : undefined);
   const abs = noFollow ? canonNoFollow(rawAbs) : safeCanon(rawAbs);
   if (abs === null) {
-    const why = hasUnexpandedVar(target)
-      ? "it still carries unexpanded shell syntax ($ or backtick), which the gate cannot resolve"
+    // An unresolvable target is usually an in-lane write the gate cannot read: lead with the rewrite.
+    const [why, fix] = hasUnexpandedVar(target)
+      ? ["it still carries unexpanded shell syntax ($ or backtick), which the gate cannot resolve",
+        "If it is in the lane, rewrite it: spell the path out literally, or assign it once as VAR=/abs/path earlier in this command (not from $(...), a loop or a second assignment). Only for a path outside the lane: "]
       : hasForeignTilde(target)
-      ? "it is a ~user path, whose home the gate cannot resolve"
+      ? ["it is a ~user path, whose home the gate cannot resolve", ""]
       : rawAbs !== null
-      ? "it cannot be resolved (symlink chain too deep or unreadable)"
-      : `it is relative and the directory it would resolve against (${base}) is itself outside the lane`;
+      ? ["it cannot be resolved (symlink chain too deep or unreadable)", ""]
+      : [`it is relative and the directory it would resolve against (${base}) is itself outside the lane`,
+        "If it is in the lane, rewrite it as an absolute path. Only for a path outside the lane: "];
     return {
       ok: false,
-      reason: `write-lane violation: ${target} cannot be resolved to an in-lane path — ${why}. ` + allowlistHint(),
+      reason: `write-lane violation: ${target} cannot be resolved to an in-lane path — ${why}. ${fix}` + allowlistHint(),
     };
   }
 

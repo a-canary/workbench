@@ -5,8 +5,12 @@
 # feeds the allowlist error back to the model.
 #
 # Coverage: file tools (Write/Edit/MultiEdit/NotebookEdit) are fully gated;
-# Bash is gated for redirections (> / >>), tee, and write-verb destinations
-# (cp/mv/ln/rsync last arg and -t target, dd of=, curl/wget -o). Interpreter-based writes
+# Bash is gated for redirections (> / >>), every tee file, write-verb destinations
+# (cp/mv/ln/rsync last arg and -t target, dd of=, curl/wget -o) and find
+# -fprint/-fprint0/-fprintf/-fls. The extractors read the command after
+# src/policy/bash-neutralize.ts (inert prose, find predicates and grep/ps/git
+# option words dropped; $VAR set once to a literal path expanded); the cd/source
+# base detection reads it raw. Interpreter-based writes
 # (python open(...), sed -i scripts, node -e) are NOT detectable at the regex
 # layer. That residual risk is closed at the merge-gate path, which runs the same
 # check over the PR diff file list (what actually landed).
@@ -22,6 +26,12 @@ tool="$(printf '%s' "$input" | jq -r '.tool_name // empty')"
 # (repos-w2vvr.1); check.ts honours a base only when it is itself in-lane.
 hook_cwd="$(printf '%s' "$input" | jq -r '.cwd // empty')"
 
+# bun is not on cron/hook PATH (login shells get it via ~/.bashrc). Resolve it
+# explicitly; a missing runtime must fail CLOSED — this is a write-lane gate, so
+# "cannot check" is never "allow" (the exit is below, once the tool is known).
+BUN="$(command -v bun || true)"
+[ -z "$BUN" ] && [ -x "$HOME/.bun/bin/bun" ] && BUN="$HOME/.bun/bin/bun"
+
 paths=""
 nf_paths=""
 case "$tool" in
@@ -34,6 +44,16 @@ case "$tool" in
   Bash)
     cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
     if [ -n "$cmd" ]; then
+      # The extractors below read xcmd: cmd with text that cannot write dropped
+      # (quoted prose of echo/bd/git/gh/grep, find predicates, grep/ps/git
+      # option words, cat/tee quoted-heredoc bodies) and `$VAR` expanded where
+      # this command assigns VAR once, earlier, at top level, to a literal
+      # absolute path (src/policy/bash-neutralize.ts). Unsure -> xcmd=cmd.
+      # The cd/source base check further down still reads the raw cmd.
+      xcmd="$cmd"
+      if [ -n "$BUN" ]; then
+        xcmd="$(printf '%s' "$cmd" | "$BUN" "$REPO/src/policy/bash-neutralize.ts")" || xcmd="$cmd"
+      fi
       # output redirections: > path, >> path, >| path, >& path, &> path and
       # explicit-fd forms (1> path). A bare digit after a plain `>`
       # (`echo x > 5`) is a file and stays.
@@ -49,15 +69,22 @@ case "$tool" in
       # `bash -c "ls 2>&1"` is cut, not read as a file `1`; the price is that a
       # crafted `>&2$X` (a file to bash) is cut too, as on main.
       # ponytail: regex, not a shell parser; repos-0qthg.4 replaces it.
-      redir="$(printf '%s' "$cmd" \
+      redir="$(printf '%s' "$xcmd" \
         | sed -E ':a; s/(^|[^A-Za-z0-9_./~"'"'"'$-])[0-9]?>&[[:space:]]*([0-9]+|-)([^A-Za-z0-9_./~-]|$)/\1 \3/; ta' \
         | grep -oE '(^|[[:space:];|&(])[0-9]?>>?[|&]?[[:space:]]*"?'"'"'?[~$`(){}A-Za-z0-9_./-]+' \
         | sed -E 's/^[[:space:];|&()]*[0-9]?>>?[|&]?[[:space:]]*["'"'"']?//')"
-      # tee [ -a ] path... — an opening quote is stepped over, same as redirects:
-      # the old char class excluded `"`, so a quoted destination extracted nothing.
-      teed="$(printf '%s' "$cmd" \
-        | grep -oE '\btee[[:space:]]+(-a[[:space:]]+)?"?'"'"'?[^[:space:];|&<>"'"'"']+' \
-        | sed -E 's/^tee[[:space:]]+//; s/^-a[[:space:]]+//; s/^["'"'"']//')"
+      # tee [-a -i -p] FILE... — every FILE, not only the first. Redirect tokens
+      # are dropped first (as for the write verbs) so `tee f 2>/e` is not read
+      # as a file `2`; every quote char is stripped.
+      teed="$(printf '%s' "$xcmd" \
+        | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
+        | grep -oE '\btee([[:space:]]+[^[:space:];|&<>]+)+' \
+        | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^(-[aip]+|--(append|ignore-interrupts|output-error.*))$/) print $i }' \
+        | sed -E "s/[\"']//g")"
+      # find's own write forms: -fprint FILE, -fprint0 FILE, -fprintf FILE FMT, -fls FILE.
+      fprints="$(printf '%s' "$xcmd" \
+        | grep -oE '(^|[[:space:]])-(fprint0?|fprintf|fls)[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
+        | sed -E 's/^[[:space:]]*-(fprint0?|fprintf|fls)[[:space:]]+["'"'"']?//')"
       # write-verb destinations (last arg of cp/mv/ln/rsync, plus -t/--target-directory;
       # dd of=; curl/wget -o). Every quote char is stripped (`"$D"/x`, an
       # unterminated `"$D/x` would otherwise resolve against cwd); an empty
@@ -65,10 +92,14 @@ case "$tool" in
       # Redirect tokens (`2>/e`, `>>x`, `2>&1`) are dropped first so `mv a b 2>/e`
       # still ends in `b`; `redir=` above gates the redirect targets themselves.
       # Regex layer: quoted decoys (echo "cp a ~/bin/x") fail closed — acceptable.
-      verbs="$(printf '%s' "$cmd" \
+      # The verb is a whole word followed by a blank: `cp.txt`, `cp-test`,
+      # `ls -ln` and `x.mv` are not verbs, and a verb with no argument names no
+      # destination.
+      verbs="$(printf '%s' "$xcmd" \
         | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
-        | grep -oE '\b(cp|mv|ln|rsync)\b[^;|&<>]*' \
-        | awk '{ n = split($0, a, /[[:space:]]+/); if (a[n] == "") n--
+        | grep -oE '(^|[^A-Za-z0-9_.-])(cp|mv|ln|rsync)([[:space:]][^;|&<>]*|$)' \
+        | awk '{ sub(/^[^A-Za-z]+/, ""); n = split($0, a, /[[:space:]]+/); if (a[n] == "") n--
+                 if (n < 2) next
                  # -t is a target dir for cp/mv/ln only (rsync -t = preserve times):
                  # -t D, -rt D, -tD, -rtD, --target-directory D, --t=D (any long prefix)
                  if (a[1] != "rsync") for (i = 2; i <= n; i++) {
@@ -80,7 +111,7 @@ case "$tool" in
         | sed -E "s/[\"']//g; s/^\$/./")"
       # of= and -o destinations: an opening quote is stepped over here too —
       # the old classes excluded it, so a quoted destination extracted nothing.
-      ofargs="$(printf '%s' "$cmd" \
+      ofargs="$(printf '%s' "$xcmd" \
         | grep -oE '\bof="?'"'"'?[^[:space:];|&<>"'"'"']+' \
         | sed -E 's/^of=["'"'"']?//')"
       # -o is not an output file under grep/egrep/fgrep/rg/ps/pgrep, or a find
@@ -94,8 +125,8 @@ case "$tool" in
       # an unmatched quote, a 0x01 byte or an awk error keeps the whole
       # command (fail closed: the old behaviour).
       # ponytail: shape filter, not a parser; repos-0qthg.4 replaces it.
-      case "$cmd" in *$'\001'*) segs="$cmd" ;; *)
-      segs="$(printf '%s' "$cmd" \
+      case "$xcmd" in *$'\001'*) segs="$xcmd" ;; *)
+      segs="$(printf '%s' "$xcmd" \
         | awk 'BEGIN { RS = "\001" }
           function emit(g,  w) {
             w = g; sub(/^[ \t]+/, "", w); sub(/[ \t].*/, "", w)
@@ -113,10 +144,11 @@ case "$tool" in
               if (c == "|") { emit(seg); seg = ""; continue }
               seg = seg c
             }
-            if (q != "") print $0; else emit(seg) }')" || segs="$cmd" ;; esac
+            if (q != "") print $0; else emit(seg) }')" || segs="$xcmd" ;; esac
+      # -o starts a word: the -o inside `wb-dash-o log` or `fix/x-o HEAD` is not a flag.
       outargs="$(printf '%s' "$segs" \
-        | grep -oE '\-o[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
-        | sed -E 's/^-o[[:space:]]+["'"'"']?//')"
+        | grep -oE '(^|[^A-Za-z0-9_./~-])-o[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
+        | sed -E 's/^[^-]*-o[[:space:]]+["'"'"']?//')"
       # The base relative targets resolve against: the session cwd unless the
       # command can move this shell's cwd. The gate catches honest mistakes,
       # not a crafted command (an expansion such as `${X:-cd}` or `eval "$c"`
@@ -177,7 +209,7 @@ case "$tool" in
           fi
         fi
       fi
-      paths="$(printf '%s\n%s\n%s\n%s' "$redir" "$teed" "$ofargs" "$outargs")"
+      paths="$(printf '%s\n%s\n%s\n%s\n%s' "$redir" "$teed" "$ofargs" "$outargs" "$fprints")"
       # cp/mv/ln destinations may act on a final symlink itself (ln -sfn, mv -T)
       # or on what it points to: check.ts --nofollow gates both forms.
       nf_paths="$verbs"
@@ -188,11 +220,6 @@ case "$tool" in
     ;;
 esac
 
-# bun is not on cron/hook PATH (login shells get it via ~/.bashrc). Resolve it
-# explicitly; a missing runtime must fail CLOSED — this is a write-lane gate, so
-# "cannot check" is never "allow".
-BUN="$(command -v bun || true)"
-[ -z "$BUN" ] && [ -x "$HOME/.bun/bin/bun" ] && BUN="$HOME/.bun/bin/bun"
 if [ -z "$BUN" ]; then
   printf 'pre-write-lane: bun not found (looked on PATH and %s/.bun/bin/bun); refusing the write\n' "$HOME" >&2
   exit 2
