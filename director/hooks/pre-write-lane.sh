@@ -60,7 +60,7 @@ case "$tool" in
       # backslash-newline is joined first, as bash joins it.
       nq=${cmd//$'\\\n'/}
       nq=${nq//[\'\"\\]/}
-      teed="" fprints="" find_unread=""
+      teed="" fprints="" unread=""
       # Cuts every redirect (> >> &> < <<< <<, spaced or glued to a word) and its word.
       cut_redirs='s/(^|[[:space:]])[0-9]*(&?>>?[&|]?|<<<|<<-?|<>|<&?)[[:space:]]*[^[:space:];|&<>]*/ /g; s/(&?>>?[&|]?|<<<|<<-?|<>|<&?)[[:space:]]*[^[:space:];|&<>]*/ /g'
       # tee [opts] path... — EVERY file is a target (`tee /tmp/a /etc/x` used to
@@ -72,15 +72,22 @@ case "$tool" in
         | sed -E "$cut_redirs" \
         | grep -oE '\btee([[:space:]]+[^[:space:];|&<>]+)+' \
         | tr -s ' \t' '\n' \
-        | sed -E '/^(tee|-[aip]+|--(append|ignore-interrupts|output-error.*))$/d')" ;; esac
+        | sed -E '/^(tee|-[aip]+|--(append|ignore-interrupts|output-error.*))$/d')"
+      # Fail closed: a quoted or escaped ; | & < > after tee (`tee ';' /etc/x`) is
+      # live in the quote-free view and would cut the file list short. It scans the
+      # whole rest of the command, so `tee /tmp/log | grep -E 'a|b'` blocks too.
+      case "${cmd#*tee}" in *\\[\;\|\&\<\>]*|*[\'\"]*[\;\|\&\<\>]*[\'\"]*)
+        unread='a tee file list holds a quoted or escaped ; | & < >; write the tee files as plain absolute paths' ;; esac ;; esac
       # find -fprint/-fprint0/-fprintf/-fls FILE write FILE (they used to pass).
       # The awk -o filter below keeps any find naming fprint or fls.
       case "$nq" in *-fprint*|*-fls*)
       fp='-(fprint0?|fprintf|fls)'
       hits="$(printf '%s' "$nq" | grep -oE "(^|[^A-Za-z0-9_])$fp([[:space:]]+[^[:space:];|&<>]+|[^A-Za-z0-9_]|\$)")"
       fprints="$(printf '%s\n' "$hits" | sed -nE "s/^.*$fp[[:space:]]+([^[:space:]]+)\$/\\2/p")"
-      # Fail closed: a -fprint*/-fls with no FILE word after it.
-      [ -n "$hits" ] && printf '%s\n' "$hits" | grep -qvE -e "$fp[[:space:]]+[^[:space:]]+\$" && find_unread=1 ;; esac
+      # Fail closed: a -fprint*/-fls with no FILE word after it, or whose FILE is
+      # itself an option (`-name -fprint -fprint /etc/x` hides the real one).
+      [ -n "$hits" ] && printf '%s\n' "$hits" | grep -qvE -e "$fp[[:space:]]+[^-[:space:]][^[:space:]]*\$" \
+        && unread='a find -fprint/-fprint0/-fprintf/-fls file could not be read from the command; write it as -fprint /abs/path' ;; esac
       # write-verb destinations (last arg of cp/mv/ln/rsync, plus -t/--target-directory;
       # dd of=; curl/wget -o). Every quote char is stripped (`"$D"/x`, an
       # unterminated `"$D/x` would otherwise resolve against cwd); an empty
@@ -117,12 +124,24 @@ case "$tool" in
       # | ; & newline) whose first word is one of those tools are dropped. Anything else,
       # an unmatched quote, a 0x01 byte or an awk error keeps the whole
       # command (fail closed: the old behaviour).
+      # Once a segment starts with a bash builtin/keyword (hash -p, alias, printf -v,
+      # source, then ...) or an assignment (PATH=...), a later first word may not be
+      # the real tool, so no later segment is dropped. External commands cannot
+      # rebind names; cd is safe unless PATH has a relative entry. The builtin
+      # list comes from bash (compgen), minus the few that cannot rebind a name.
       # ponytail: shape filter, not a parser; repos-0qthg.4 replaces it.
+      case ":$PATH:" in *:[!/]*) relpath=1 ;; *) relpath=0 ;; esac
+      builtins="$(compgen -b -k)"; builtins=${builtins//$'\n'/ }
       case "$cmd" in *$'\001'*) segs="$cmd" ;; *)
       segs="$(printf '%s' "$cmd" \
-        | awk 'BEGIN { RS = "\001" }
-          function emit(g,  w, u, d) {
+        | awk -v relpath="$relpath" -v builtins="$builtins" 'BEGIN { RS = "\001"
+            n = split(builtins, a, /[ \t\n]+/); for (i = 1; i <= n; i++) bi[a[i]] = 1
+            split(": [ cd echo false pwd test true type wait", a, " "); for (i in a) delete bi[a[i]]
+            if (relpath) bi["cd"] = 1 }
+          function emit(g,  w, u, d, b) {
             w = g; sub(/^[ \t]+/, "", w); sub(/[ \t].*/, "", w)
+            if (!tainted) { b = w; gsub(/["'"'"']/, "", b); if (b ~ /=/ || b in bi) tainted = 1 }
+            if (tainted) { print g; return }
             # find: outside quotes only plain chars (no brace or glob can spell
             # -exec); with quotes deleted (-e'"'"''"'"'xec is -exec) no exec/ok/fprint/fls.
             if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep|pkill|journalctl)$/) return
@@ -256,8 +275,8 @@ check_paths() { # $1 = newline list, rest = extra check.ts flags
 }
 check_paths "$paths"
 check_paths "$nf_paths" --nofollow
-if [ -n "${find_unread:-}" ]; then
-  printf 'pre-write-lane: a find -fprint/-fprint0/-fprintf/-fls file could not be read from the command; write it as -fprint /abs/path\n' >&2
+if [ -n "${unread:-}" ]; then
+  printf 'pre-write-lane: %s\n' "$unread" >&2
   status=2
 fi
 [ -z "${rel_blocked:-}" ] || [ -z "${base_why:-}" ] ||
