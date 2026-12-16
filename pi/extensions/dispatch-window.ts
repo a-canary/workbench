@@ -1,7 +1,7 @@
 // repos-452wl: block bg_pi_task / bg_run / bg_delegate during the trading-cycle
 // lane window. The actual window logic is in ~/vault/director/scripts/dispatch-window.sh.
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { windowBlock } from "./dispatch-window-check.ts";
+import { windowBlock } from "./lib/dispatch-window-check.ts";
 
 export default function (pi: ExtensionAPI) {
   // read per call: the test points DISPATCH_WINDOW_SCRIPT at a fixture
