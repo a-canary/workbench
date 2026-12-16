@@ -56,33 +56,40 @@ case "$tool" in
       # tee and find -fprint* / -fls read a view of the command with every
       # quote and backslash deleted, so `t"e"e`, `-fp"r"int`, `\-fprint` and
       # `tee \/etc/x` read as the shell reads them. A quoted space now splits a
-      # word, which only adds words to check (stricter, never looser).
-      nq=${cmd//[\'\"\\]/}
-      teed="" fprints=""
+      # word, which only adds words to check (stricter, never looser). A
+      # backslash-newline is joined first, as bash joins it.
+      nq=${cmd//$'\\\n'/}
+      nq=${nq//[\'\"\\]/}
+      teed="" fprints="" find_unread=""
+      # Cuts every redirect (> >> &> < <<< <<, spaced or glued to a word) and its word.
+      cut_redirs='s/(^|[[:space:]])[0-9]*(&?>>?[&|]?|<<<|<<-?|<>|<&?)[[:space:]]*[^[:space:];|&<>]*/ /g; s/(&?>>?[&|]?|<<<|<<-?|<>|<&?)[[:space:]]*[^[:space:];|&<>]*/ /g'
       # tee [opts] path... — EVERY file is a target (`tee /tmp/a /etc/x` used to
-      # check only /tmp/a). Redirect tokens are cut first so `tee f 2>/e` ends
-      # at f. No awk: a broken awk must not hide a tee file.
+      # check only /tmp/a). Every redirect (> >> &> < <<< <<, spaced or glued to
+      # a word) is cut first, so `tee a </dev/null b 2>/e` reads files a and b.
+      # No awk: a broken awk must not hide a tee file.
       case "$nq" in *tee*)
       teed="$(printf '%s' "$nq" \
-        | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
+        | sed -E "$cut_redirs" \
         | grep -oE '\btee([[:space:]]+[^[:space:];|&<>]+)+' \
         | tr -s ' \t' '\n' \
         | sed -E '/^(tee|-[aip]+|--(append|ignore-interrupts|output-error.*))$/d')" ;; esac
       # find -fprint/-fprint0/-fprintf/-fls FILE write FILE (they used to pass).
       # The awk -o filter below keeps any find naming fprint or fls.
       case "$nq" in *-fprint*|*-fls*)
-      fprints="$(printf '%s' "$nq" \
-        | grep -oE '(^|[^A-Za-z0-9_])-(fprint0?|fprintf|fls)[[:space:]]+[^[:space:];|&<>]+' \
-        | sed -E 's/^.*-(fprint0?|fprintf|fls)[[:space:]]+//')" ;; esac
+      fp='-(fprint0?|fprintf|fls)'
+      hits="$(printf '%s' "$nq" | grep -oE "(^|[^A-Za-z0-9_])$fp([[:space:]]+[^[:space:];|&<>]+|[^A-Za-z0-9_]|\$)")"
+      fprints="$(printf '%s\n' "$hits" | sed -nE "s/^.*$fp[[:space:]]+([^[:space:]]+)\$/\\2/p")"
+      # Fail closed: a -fprint*/-fls with no FILE word after it.
+      [ -n "$hits" ] && printf '%s\n' "$hits" | grep -qvE -e "$fp[[:space:]]+[^[:space:]]+\$" && find_unread=1 ;; esac
       # write-verb destinations (last arg of cp/mv/ln/rsync, plus -t/--target-directory;
       # dd of=; curl/wget -o). Every quote char is stripped (`"$D"/x`, an
       # unterminated `"$D/x` would otherwise resolve against cwd); an empty
       # result (`cp a ""`) becomes `.` so it is checked against cwd, not skipped.
-      # Redirect tokens (`2>/e`, `>>x`, `2>&1`) are dropped first so `mv a b 2>/e`
+      # Redirect tokens (`2>/e`, `>>x`, `2>&1`, `</dev/null`) are dropped first so `mv a b 2>/e`
       # still ends in `b`; `redir=` above gates the redirect targets themselves.
       # Regex layer: quoted decoys (echo "cp a ~/bin/x") fail closed — acceptable.
       verbs="$(printf '%s' "$cmd" \
-        | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
+        | sed -E "$cut_redirs" \
         | grep -oE '\b(cp|mv|ln|rsync)\b[^;|&<>]*' \
         | awk '{ n = split($0, a, /[[:space:]]+/); if (a[n] == "") n--
                  # -t is a target dir for cp/mv/ln only (rsync -t = preserve times):
@@ -118,7 +125,7 @@ case "$tool" in
             w = g; sub(/^[ \t]+/, "", w); sub(/[ \t].*/, "", w)
             # find: outside quotes only plain chars (no brace or glob can spell
             # -exec); with quotes deleted (-e'"'"''"'"'xec is -exec) no exec/ok/fprint/fls.
-            if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep|pkill|journalctl|ssh)$/) return
+            if (w ~ /^(grep|egrep|fgrep|rg|ps|pgrep|pkill|journalctl)$/) return
             if (w == "find") {
               u = g; gsub(/"[^"]*"|'"'"'[^'"'"']*'"'"'/, "", u)
               d = g; gsub(/["'"'"']/, "", d)
@@ -249,6 +256,10 @@ check_paths() { # $1 = newline list, rest = extra check.ts flags
 }
 check_paths "$paths"
 check_paths "$nf_paths" --nofollow
+if [ -n "${find_unread:-}" ]; then
+  printf 'pre-write-lane: a find -fprint/-fprint0/-fprintf/-fls file could not be read from the command; write it as -fprint /abs/path\n' >&2
+  status=2
+fi
 [ -z "${rel_blocked:-}" ] || [ -z "${base_why:-}" ] ||
   printf 'pre-write-lane: relative targets were checked against / because %s; give the target as an absolute path\n' "$base_why" >&2
 
