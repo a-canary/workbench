@@ -151,6 +151,17 @@ describe("vast-reap", () => {
     expect(run(inst, { args: ["--apply"] }).stdout).toContain("DESTROYED 5 idle(running)");
   });
 
+  it("a non-integer id never reaches destroy; a non-string label does not throw", () => {
+    seedIdle(["5 --all"], 45);
+    const r = run([
+      { id: "5 --all", actual_status: "running", gpu_util: 0, dph_total: 0.3 },
+      { id: 7, label: 42, actual_status: "running", gpu_util: 90, dph_total: 0.3 },
+    ], { args: ["--apply"] });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("SKIP bad id");
+    expect(existsSync(join(dir, "calls.log")) ? readFileSync(join(dir, "calls.log"), "utf8") : "").not.toContain("destroy");
+  });
+
   it("wrong-shape or future state restarts clocks, never destroys", () => {
     const inst = [{ id: 5, actual_status: "running", gpu_util: 0, dph_total: 0.3 }];
     for (const bad of ["[1,2]", '{"5:idle":"x"}', `{"5:idle":${Date.now() + 3_600_000}}`, "null"]) {

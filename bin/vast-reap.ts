@@ -89,7 +89,7 @@ function listInstances(bin: string): Instance[] {
   let out: string;
   let err: string;
   try {
-    const r = Bun.spawnSync([bin, "show", "instances", "--raw"], { env: vastEnv() });
+    const r = Bun.spawnSync([bin, "show", "instances", "--raw"], { env: vastEnv(), timeout: 120_000 }); // a hung CLI is killed → non-zero → fail
     exitCode = r.exitCode;
     out = r.stdout.toString();
     err = r.stderr.toString();
@@ -115,7 +115,7 @@ function gpuUtil(v: Instance["gpu_util"]): number | null {
 
 type Kind = "keep" | "stuck" | "idle" | "busy";
 function classify(inst: Instance): Kind {
-  if ((inst.label ?? "").toLowerCase().includes("keep")) return "keep";
+  if (String(inst.label ?? "").toLowerCase().includes("keep")) return "keep"; // non-string label: never throws
   const s = inst.actual_status ?? "";
   if (s === "exited" || s === "stopped" || s === "offline") return "stuck";
   if (s !== "running") return "busy"; // loading/created/unknown: not known idle
@@ -158,6 +158,10 @@ function main(): void {
 
   for (const inst of instances) {
     const id = String(inst.id);
+    if (!/^\d+$/.test(id)) { // vast ids are integers; anything else never reaches a destroy argv
+      actions.push(`SKIP bad id ${JSON.stringify(inst.id)?.slice(0, 40)}`);
+      continue;
+    }
     const kind = classify(inst);
     counts[kind]++;
     if (kind === "keep" || kind === "busy") continue; // reset: not carried into next
@@ -179,7 +183,12 @@ function main(): void {
       actions.push(`WOULD DESTROY ${id} ${why}`);
       continue;
     }
-    const d = Bun.spawnSync([bin, "destroy", "instance", id], { env: vastEnv() });
+    let d: { exitCode: number | null; stderr: { toString(): string } };
+    try {
+      d = Bun.spawnSync([bin, "destroy", "instance", id], { env: vastEnv(), timeout: 120_000 });
+    } catch (e) {
+      d = { exitCode: null, stderr: { toString: () => `spawn failed: ${(e as Error).message}` } };
+    }
     if (d.exitCode === 0) {
       actions.push(`DESTROYED ${id} ${why}`);
       delete next[key];
