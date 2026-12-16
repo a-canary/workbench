@@ -350,7 +350,9 @@ function commands(toks: Tok[]): Cmd[] {
 // The hook's segs awk keeps the narrower original list as the fallback when this pass is unsure.
 const NO_OUTPUT_OPTS = new Set(["grep", "egrep", "fgrep", "rg", "ps", "pgrep", "pkill", "set", "shopt", "journalctl", "ssh", "scp"]);
 // git subcommands with no option that names an output file (format-patch -o and archive -o do).
-const GIT_NO_OUTPUT_OPT = new Set(["log", "show", "diff", "status", "ls-files", "ls-tree", "grep", "branch", "rev-list", "rev-parse", "shortlog", "describe", "blame", "for-each-ref", "reflog", "cat-file", "merge-base", "commit", "tag", "notes", "add", "fetch", "push", "pull", "checkout", "switch", "worktree", "stash", "remote", "config"]);
+const GIT_NO_OUTPUT_OPT = new Set(["log", "show", "diff", "status", "ls-files", "ls-tree", "grep", "branch", "rev-list", "rev-parse", "shortlog", "describe", "blame", "for-each-ref", "reflog", "cat-file", "merge-base", "commit", "tag", "notes", "add", "checkout", "switch", "worktree", "stash"]);
+// Not here: config/remote (store programs a later git runs), fetch/push/pull
+// (--upload-pack/--receive-pack run a command).
 // Commands whose quoted arguments are text, never run as shell here. Their
 // fully quoted args are dropped unless they follow an output option.
 const PROSE = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "rg", "git", "jq"]);
@@ -361,8 +363,28 @@ const SAFE_CONSUMERS = new Set(["head", "tail", "grep", "egrep", "fgrep", "rg", 
 const DATA_SINK = new Set(["cat", "tee"]);
 // Commands that never run text or a file (the command's own or another's). Any
 // other command anywhere in the command keeps all prose and heredoc bodies.
-// git runs repo hooks: a command that mentions hooks keeps its text.
-const INERT = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "jq", "git", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "tee", "column", "nl", "fold", "fmt", "od", "xxd", "base64", "sha256sum", "md5sum", "diff", "comm", "paste", "rev", "tac", "cd", "pwd", "ls", "mkdir", "rmdir", "cp", "mv", "ln", "rm", "touch", "chmod", "date", "sleep", "true", "false", "test", "[", ":", "basename", "dirname", "realpath", "readlink", "stat", "du", "df", "mktemp", "for", "select", "set", "export", "unset", "exit", "wait", "timeout"]);
+const INERT = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "jq", "git", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "tee", "column", "nl", "fold", "fmt", "od", "xxd", "base64", "sha256sum", "md5sum", "diff", "comm", "paste", "rev", "tac", "cd", "pwd", "ls", "mkdir", "rmdir", "cp", "mv", "ln", "rm", "touch", "chmod", "date", "sleep", "true", "false", "test", "[", ":", "basename", "dirname", "realpath", "readlink", "stat", "du", "df", "mktemp", "for", "select", "set", "export", "unset", "exit"]);
+// Builtins that can assign a variable by a computed name, or run text later.
+const VAR_WRITERS = new Set(["declare", "typeset", "local", "readonly", "read", "mapfile", "readarray", "let", "getopts", "unset", "trap", "alias", "coproc", "compgen", "builtin", "command", "enable"]);
+const VAR_WRITER_WORD = new RegExp(`(^|[^A-Za-z0-9_-])(${[...VAR_WRITERS].join("|")})([^A-Za-z0-9_-]|$)`);
+const GH_CODE_SUBS = new Set(["alias", "extension", "ext"]);
+// Variables that make a plain command run other code (a pager, a hook, a lookup path).
+const CODE_VARS = /^(GIT_|PAGER$|MANPAGER$|LESS|BASH_ENV$|ENV$|PROMPT_COMMAND$|EDITOR$|VISUAL$|SHELL$|PS[0-4]$|LD_|PERL|NODE_|PYTHON|RUBY|IFS$|PATH$|CDPATH$|SHELLOPTS$|BASHOPTS$|GH_|BD_|BEADS_)/;
+
+/** Can this plain-named command run text or a file? */
+function runsText(c: Cmd, writes: boolean): boolean {
+  if (!c.word || c.name === null || !INERT.has(c.name) || c.word.raw.includes("/")) return true;
+  const sets = [...c.assigns, ...(c.name === "export" ? c.args : [])];
+  if (sets.some((w) => CODE_VARS.test(w.raw.replace(/[+]?=.*$/s, "")))) return true;
+  // git, bd and gh run hooks and configured programs (core.pager, core.fsmonitor,
+  // gh's pager ...) from files this same command may write with prose-dropped text.
+  if ((c.name === "git" || c.name === "bd" || c.name === "gh") && writes) return true;
+  if (c.name === "git") return !GIT_NO_OUTPUT_OPT.has(gitSub(c.eargs) ?? "");
+  if (c.name === "gh") return c.eargs.some((w) => GH_CODE_SUBS.has(w.value));
+  // --compress-program, or any unambiguous prefix of it (--co...); a computed arg could be one.
+  if (c.name === "sort") return c.eargs.some((w) => w.subst || /^--co|\$/.test(w.raw));
+  return false;
+}
 // Commands that run text as code: a shell, a wrapper that runs one, a remote shell.
 const SHELLISH = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "busybox", "eval", "source", ".", "exec", "xargs", "parallel", "ssh", "su", "sudo", "doas", "runuser", "env", "flock", "watch", "script", "tmux", "screen", "at", "batch", "crontab", "command", "builtin", "make", "just", "trap"]);
 const OUTPUT_OPT = /^(-o|-O|-D|--output[a-z-]*|--out[a-z-]*|--dir|--log-file|--file)$/;
@@ -451,15 +473,16 @@ const inRanges = (p: number, rs: Range[]) => rs.some(([a, b]) => p >= a && p < b
  * eval, source or `.` anywhere: no expansion. `$HOME` is the real home unless
  * the command mentions HOME otherwise.
  */
-function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: string, inert: Range[], unknownCmd: boolean): Edit[] {
+function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: string, inert: Range[], noVars: boolean): Edit[] {
   const edits: Edit[] = [];
   // Mention counting proves "assigned once" only while every assignment names its
   // variable: eval/source, the builtins that take a computed name (declare
   // "${n}=x", printf -v "$n", read "$n"), or a command word the lexer cannot
   // name (which could be any of them) end all expansion.
-  if (unknownCmd) return edits;
-  if (/(^|[^A-Za-z0-9_-])(declare|typeset|local|readonly|read|mapfile|readarray|let|getopts)([^A-Za-z0-9_-]|$)/.test(masked)) return edits;
-  if (/(^|[^A-Za-z0-9_-])printf[^;&|\n]*\s-v/.test(masked)) return edits;
+  if (noVars) return edits;
+  if (VAR_WRITER_WORD.test(masked)) return edits;
+  if (/(^|[^A-Za-z0-9_-])(printf[^;&|\n]*\s-v|wait[^;&|\n]*\s-p)/.test(masked)) return edits;
+  if (/\$\(\(|\$\{!/.test(masked)) return edits; // $(( n = 1 )) and ${!n} name variables by value
   if (cmds.some((c) => c.name === "export" && c.args.some((w) => !/^[A-Za-z_][A-Za-z0-9_]*(=|$)/.test(w.raw)))) return edits;
   const evalish = /(^|[^A-Za-z0-9_-])(eval|source)([^A-Za-z0-9_-]|$)/.test(masked) || cmds.some((c) => {
     if (c.name === "eval" || c.name === "source" || c.name === ".") return true;
@@ -547,9 +570,11 @@ export function neutralize(s: string, home: string): string {
   // Text can become code later in the same command (`echo "x > /etc/y" > s; bash s`,
   // `cat <<'EOF' | sh`): when anything here runs a shell or a script file, quoted
   // prose and heredoc bodies keep their text.
-  const runsCode = /hooks|--compress-program/.test(s) ||
-    lv.some((l) => l.cmds.some((c) => c.word && (c.name === null || !INERT.has(c.name) || c.word.raw.includes("/"))));
-  const unknownCmd = lv.some((l) => l.cmds.some((c) => c.word && c.name === null));
+  // A backtick or $(( )) can hide commands the levels below do not lex.
+  const writes = lv.some((l) => l.lx.toks.some((t) => t.kind === "redir" && t.op.includes(">")) || l.cmds.some((c) => c.name === "tee"));
+  const named = lv.flatMap((l) => l.cmds).filter((c) => c.word);
+  const runsCode = /`|\$\(\(/.test(s) || named.some((c) => runsText(c, writes));
+  const noVars = named.some((c) => c.name === null || VAR_WRITERS.has(c.name));
 
   const edits: Edit[] = [];
   for (const { offset, cmds } of lv) {
@@ -586,7 +611,7 @@ export function neutralize(s: string, home: string): string {
   }
 
   // $VAR expansion inside a dropped word is moot: word edits win
-  for (const v of varEdits(s, masked, top.lx, top.cmds, home, inert, unknownCmd)) {
+  for (const v of varEdits(s, masked, top.lx, top.cmds, home, inert, noVars)) {
     if (!edits.some((e) => v.start < e.end && v.end > e.start)) edits.push(v);
   }
   edits.sort((a, b) => b.start - a.start);
