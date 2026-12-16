@@ -27,6 +27,7 @@ run lead-check-test    bin/lead-check-test
 run worker-review-test bin/worker-review-test
 run director-tests     bun test director/
 run webui-tests        bun test webui/
+run vast-reap-test     bun test bin/vast-reap.test.ts
 run health-check-test  bin/agent-stack-health-check-test
 run oss-scrub-check-test bin/oss-scrub-check-test
 run oss-scrub-check    bin/oss-scrub-check
