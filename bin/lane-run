@@ -206,7 +206,8 @@ run_one() { # 0 = worked a bead; 1 = nothing done in this repo (sets $down on an
         mkdir -p "$(logdir)"; lf=$(logdir)/$id-$(date -u +%Y%m%dT%H%M%SZ).log  # lf is otherwise set only further down
         tw=$(mktemp -d)
         if git -C "$repo" worktree add -q --detach "$tw" "$head_sha" >"$lf" 2>&1; then
-          bash -c "cd '$tw' && $test" >>"$lf" 2>&1 && ok=1
+          # the head is model-written code and Test: is bead text: run it jailed, as worker-task does (never on the host)
+          "${WORKER_SANDBOX:-$here/worker-sandbox}" --worktree "$tw" --lane private --timeout 300 --exec sh -c "$test" >>"$lf" 2>&1 && ok=1
           git -C "$repo" worktree remove --force "$tw" >/dev/null 2>&1
         fi
         rm -rf "$tw"

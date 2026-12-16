@@ -50,6 +50,14 @@ echo "RED: t" >>"$WORKER_TASK_LOG"; echo "test still fails after worker" >>"$WOR
 exit "${STUB_RC:-0}"
 EOF
 chmod +x "$tmp/wt-stub"; export WORKER_TASK=$tmp/wt-stub
+# worker-sandbox stub: records how it was called, then runs the --exec command in --worktree (no jail in the test)
+cat >"$tmp/sbx-stub" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$SBX_CALLS"
+while [ $# -gt 0 ]; do case $1 in --worktree) wt=$2; shift 2 ;; --exec) shift; break ;; *) shift ;; esac; done
+cd "$wt" && exec "$@"
+EOF
+chmod +x "$tmp/sbx-stub"; export WORKER_SANDBOX=$tmp/sbx-stub SBX_CALLS=$tmp/sbx-calls
 # wb-68n2: the model endpoint (worker-sandbox's private/public port) answers GET /v1/models; this stub stands in for it
 cat >"$tmp/models-stub.py" <<'EOF'
 import http.server
@@ -236,6 +244,7 @@ bead $'Branch: lane/x-1\nTest: test -f marker\n---\nx'
 check "ahead branch: tested at its head, pushed, closed" "$(go; grep -c "close X-1 --reason GREEN $ahead" "$calls")" $'rc=0 down=0\n1'
 check "ahead branch: origin now holds the head"   "$(git -C "$tmp/o.git" rev-parse lane/x-1)" "$ahead"
 check "ahead branch: no temp worktree left behind" "$(G worktree list | wc -l | tr -d ' ')" 1
+check "ahead branch: test ran in the sandbox"    "$(grep -c -- '--lane private --timeout 300 --exec sh -c test -f marker' "$SBX_CALLS")" 1
 G branch -q -D lane/x-1
 check "lint: unsafe branch"            "$(lint_desc "$tmp/r" $'Branch: main\nTest: true\n---\nx')" "Branch: must be lane/* or v100/* (got 'main')"
 check "lint: branch not pushed"        "$(lint_desc "$tmp/r" $'Branch: lane/nope\nTest: true\n---\nx')" "branch lane/nope is not on origin"
