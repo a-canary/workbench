@@ -9,7 +9,7 @@ ext=$here/../pi/extensions/ke-tools.ts
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ke-tools-test.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 
 {
-  sed -n '/^function parseFrontmatter/,/^function today/p' "$ext" | sed '$d'
+  sed -n '/^\(export \)\?function parseFrontmatter/,/^function today/p' "$ext" | sed '$d'
   cat <<'EOF'
 const cases = ["`ssh -F x` runs it", "**bold** start", "> quote", "\"quoted phrase\" then more", "plain words",
   "a: b # c [d] {e}", "back\\slash \"q\"", "true", "123", "- dash", "@at", "%pct", "'single' x", "| pipe",
