@@ -84,12 +84,13 @@ describe("vast-reap", () => {
   });
 
   it("gpu_util that is not a finite number is not idle (repos-a5tzm: Number() reads false/[]/' ' as 0)", () => {
-    seedIdle(["11", "12", "13", "14"], 120);
+    seedIdle(["11", "12", "13", "14", "15"], 120);
     const r = run([
       { id: 11, actual_status: "running", gpu_util: false, dph_total: 0.3 },
       { id: 12, actual_status: "running", gpu_util: [], dph_total: 0.3 },
       { id: 13, actual_status: "running", gpu_util: " ", dph_total: 0.3 },
       { id: 14, actual_status: "running", gpu_util: "0x0", dph_total: 0.3 },
+      { id: 15, actual_status: "running", gpu_util: -1, dph_total: 0.3 }, // a "no data" sentinel, not a percent
     ]);
     expect(r.status).toBe(0);
     expect(r.stdout).not.toContain("WOULD DESTROY");

@@ -108,9 +108,10 @@ function listInstances(bin: string): Instance[] {
 }
 
 function gpuUtil(v: Instance["gpu_util"]): number | null {
-  // a finite number or a plain decimal string only: Number() reads false, [] and " " as 0, i.e. idle (repos-a5tzm)
+  // a percent as a number or a plain decimal string only: Number() reads false, [] and " " as 0, i.e. idle, and a
+  // -1 "no data" sentinel is below any threshold (repos-a5tzm). Anything else is unknown, which is not idle.
   const n = typeof v === "number" ? v : typeof v === "string" && /^\s*\d+(\.\d+)?\s*$/.test(v) ? Number(v) : NaN;
-  return Number.isFinite(n) ? n : null;
+  return n >= 0 && n <= 100 ? n : null;
 }
 
 type Kind = "keep" | "stuck" | "idle" | "busy";
