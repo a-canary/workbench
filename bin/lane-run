@@ -15,12 +15,14 @@
 #   ---
 #   <task prompt: one goal, exact files, nothing else>
 # Success: bd close with the GREEN commit (worker-task pushes it and opens the PR).
-# Failure: bd note + label qwen-failed; the decomposer re-splits it. Never retried blindly.
+# Failure: bd note + label qwen-failed; the decomposer re-splits it. Retried only after QWEN_FAILED_TTL (72h)
+# untouched, when the sweep lifts the label (repos-qm8jb).
 # SPRINT=<cmd> (optional) is called as `$SPRINT start <repo> <id>` / `$SPRINT end <id> <outcome> <finding> seconds=<n>`.
 set -uo pipefail
 
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 repos=() label=lane:v100 lane=private once= idle=600 lint=
+args=("$@")  # kept for the lifetime-cap re-exec
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) repos+=("$(readlink -f "$2")"); shift 2 ;;
@@ -192,6 +194,16 @@ run_one() { # 0 = worked a bead; 1 = nothing done in this repo (sets $down on an
   fi
   # a local branch of that name may hold someone's unpushed work: never reset or delete it
   if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+    local head_sha origin_sha
+    head_sha=$(git -C "$repo" rev-parse "refs/heads/$branch")
+    origin_sha=$(git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" 2>/dev/null) || origin_sha=
+    # repos-zznx/9qir5: the worker finished but its push failed, so the local branch is a strict fast-forward of
+    # origin's. Only that case is recovered; a diverged branch takes the old path below.
+    if [ -n "$origin_sha" ] && [ "$head_sha" != "$origin_sha" ] &&
+       git -C "$repo" merge-base --is-ancestor "$origin_sha" "$head_sha" 2>/dev/null; then
+      recover_ahead "$id" "$branch" "$test" "$head_sha"; trap - INT TERM HUP; return 0
+    fi
+    # branch exists but is not ahead of origin (or origin branch doesn't exist): old behavior
     fail "$id" "local branch $branch already exists in $repo; lane-run will not reset it" lane-infra
     sprint end "$id" blocked "local branch exists"; trap - INT TERM HUP; return 0
   fi
@@ -260,6 +272,87 @@ run_one() { # 0 = worked a bead; 1 = nothing done in this repo (sets $down on an
   [ -z "$down" ]
 }
 
+# recover_ahead <id> <branch> <test> <sha> — test exactly <sha> in the sandbox, push exactly <sha>, open (or find) its
+# PR, then close the bead. Any step that fails leaves the bead open and labelled: human for the work, lane-infra for us.
+recover_ahead() {
+  local id=$1 branch=$2 test=$3 sha=$4 tw rc=0 base
+  mkdir -p "$(logdir)"; lf=$(logdir)/$id-$(date -u +%Y%m%dT%H%M%SZ).log
+  log "$id: local $branch is ahead of origin; testing its head $sha"
+  tw=$(mktemp -d)
+  # untrusted head: no host git hooks on its checkout (repos-k30se)
+  if ! git -C "$repo" -c core.hooksPath=/dev/null worktree add -q --detach "$tw" "$sha" >"$lf" 2>&1; then
+    rm -rf "$tw"; fail "$id" "could not check out $branch head $sha to test it (log: $lf)" lane-infra
+    sprint end "$id" blocked "worktree add failed"; return
+  fi
+  # model-written code, and Test: is bead text: jailed the way worker-task runs it, never on the host
+  "${WORKER_SANDBOX:-$here/worker-sandbox}" --worktree "$tw" --lane private --timeout 300 --exec sh -c "$test" >>"$lf" 2>&1 || rc=$?
+  git -C "$repo" worktree remove --force "$tw" >/dev/null 2>&1; rm -rf "$tw"
+  if [ $rc -ne 0 ]; then
+    # worker-sandbox's own failure (its die: a "worker-sandbox: ..." line other than a timeout) is infra, not the head
+    if grep -v 'timeout after' "$lf" | grep -q '^worker-sandbox: '; then
+      fail "$id" "sandbox failed while testing $branch head (log: $lf)" lane-infra; sprint end "$id" blocked "sandbox failed"
+    else
+      fail "$id" "local $branch is ahead of origin but its head fails Test: (log: $lf)" human; sprint end "$id" blocked "ahead head fails test"
+    fi
+    return
+  fi
+  if ! git -C "$repo" push origin "$sha:refs/heads/$branch" >>"$lf" 2>&1; then  # the tested sha, never the moving ref
+    fail "$id" "$branch head $sha passes its test but the push failed (log: $lf)" human; sprint end "$id" blocked "push failed"; return
+  fi
+  base=$(git -C "$repo" rev-parse -q --verify refs/remotes/origin/main >/dev/null && echo main || echo master)
+  # worker-task opens the PR after its push; that push failed, so no PR exists yet. An open one is fine too.
+  # ponytail: no no-op guard (worker-task has one): an ahead head carries commits origin never had
+  if ! (cd "$repo" && { gh pr create --fill --base "$base" --head "$branch" ||
+        [ "$(gh pr view "$branch" --json state -q .state 2>/dev/null)" = OPEN ]; }) >>"$lf" 2>&1; then
+    fail "$id" "$sha pushed to origin/$branch but no PR could be opened (log: $lf)" human; sprint end "$id" blocked "no PR"; return
+  fi
+  if ! bd -C "$repo" close "$id" --reason "GREEN $sha pushed to origin/$branch, PR open (repos-zznx)" >/dev/null 2>&1; then
+    fail "$id" "$sha pushed and its PR is open, but bd close failed" lane-infra; sprint end "$id" blocked "close failed"; return
+  fi
+  log "$id: closed GREEN (repos-zznx)"; sprint end "$id" green "pushed existing local branch"
+}
+
+# hidden_count — open beads in this lane the drain never offers (qwen-failed, human, lane-infra), all repos (repos-qm8jb)
+hidden_count() {  # a repo bd/jq cannot read is named, never counted as 0: "2+ (unreadable: x)"
+  local r j n total=0 bad=()
+  for r in "${repos[@]}"; do
+    if j=$(bd -C "$r" list -l "$label" --status open --json 2>/dev/null) &&
+       n=$(jq -e '[.[] | select(any(.labels[]?; . == "qwen-failed" or . == "human" or . == "lane-infra"))] | length' <<<"$j" 2>/dev/null); then
+      total=$((total + n))
+    else
+      bad+=("${r##*/}")
+    fi
+  done
+  if [ ${#bad[@]} -eq 0 ]; then echo "$total"; else echo "${total}+ (unreadable: ${bad[*]})"; fi
+}
+
+# sweep_qwen_failed <repo> — lift qwen-failed from this lane's beads untouched for QWEN_FAILED_TTL (72h), so each is
+# retried once more after a quiet spell (repos-qm8jb). updated_at moves on any edit: "untouched", not "failing", for 72h.
+sweep_qwen_failed() {
+  local r=$1 j ids i id updated_at age now
+  local TTL=${QWEN_FAILED_TTL:-259200}  # 72h in seconds
+  now=$(date +%s)
+  j=$(bd -C "$r" list -l qwen-failed -l "$label" --status open --json 2>/dev/null) || {
+    log "qwen-failed sweep: bd list failed in ${r##*/}; nothing lifted this pass"; return 0; }
+  [ "$j" = "[]" ] && return 0
+  mapfile -t ids < <(jq -c '.[]' <<<"$j")
+  for i in "${ids[@]}"; do
+    id=$(jq -r '.id' <<<"$i")
+    updated_at=$(jq -r '.updated_at // ""' <<<"$i")
+    if [ -z "$updated_at" ]; then continue; fi
+    local ts
+    ts=$(date -d "$updated_at" +%s 2>/dev/null) || { log "$id: qwen-failed sweep: unparsable updated_at '$updated_at'; skipped"; continue; }
+    age=$((now - ts))
+    if [ "$age" -gt "$TTL" ]; then
+      if bd -C "$r" label remove "$id" qwen-failed >/dev/null 2>&1; then
+        log "$id: qwen-failed expired ($((age / 3600))h); re-enabled for retry"
+      else
+        log "$id: qwen-failed expired ($((age / 3600))h) but bd label remove failed; still hidden"
+      fi
+    fi
+  done
+}
+
 # lint_desc <repo> <description> — one reason line if the bead can't be run, nothing if it can
 lint_desc() {
   local desc=$2 b branch test body_text
@@ -317,11 +410,26 @@ if [ -n "$lint" ]; then
   exit $rc
 fi
 gc_logs
+session_start=$(date +%s)
 while :; do
+  # session lifetime cap (repos-pglhz): after 4h become a fresh process. Re-exec, not exit: nothing supervises
+  # lane-run (no unit, no cron), so an exit would silently stop the drain.
+  now=$(date +%s)
+  session_age=$((now - session_start))
+  SESSION_LIFETIME=${LANE_SESSION_LIFETIME:-14400}
+  if [ "$session_age" -gt "$SESSION_LIFETIME" ]; then
+    log "session lifetime cap reached (${session_age}s > ${SESSION_LIFETIME}s); re-exec for a fresh process"
+    shopt -s execfail  # a failed exec (script moved mid-deploy) must not kill the unsupervised drain
+    exec "$here/lane-run" "${args[@]}"
+    log "re-exec failed (rc $?); draining on in this process"; session_start=$now
+  fi
+  # sweep expired qwen-failed labels before draining (repos-qm8jb)
+  for repo in "${repos[@]}"; do sweep_qwen_failed "$repo"; done
   did= down=
   for repo in "${repos[@]}"; do run_one && did=1; [ -z "$down" ] || break; done
   [ -n "$once" ] && [ -n "$down" ] && exit 3
   [ -n "$did" ] && [ -z "$down" ] && continue
   [ -n "$once" ] && exit 0
-  log "${down:+outage}${down:-queue empty}; idle ${idle}s"; sleep "$idle"
+  # count beads invisible to the drain (qwen-failed, human, lane-infra) — acceptance criterion 3 (repos-qm8jb)
+  log "${down:+outage}${down:-queue empty}; idle ${idle}s; hidden=$(hidden_count)"; sleep "$idle"
 done

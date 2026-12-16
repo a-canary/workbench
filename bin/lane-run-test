@@ -37,6 +37,7 @@ bd() { echo "$*" >>"$calls"
     *" list "*) [ -z "${LIST_FAIL:-}" ] || return 1; printf '%s\n' "${LIST_JSON:-[]}" ;;
     *" --claim "*) [ -z "${CLAIM_FAIL:-}" ] || return 1 ;;
     *" close "*) [ -z "${CLOSE_FAIL:-}" ] || return 1 ;;
+    *" label remove "*) [ -z "${LABEL_FAIL:-}" ] || return 1 ;;
   esac; return 0; }
 cat >"$tmp/wt-stub" <<'EOF'
 #!/usr/bin/env bash
@@ -50,6 +51,26 @@ echo "RED: t" >>"$WORKER_TASK_LOG"; echo "test still fails after worker" >>"$WOR
 exit "${STUB_RC:-0}"
 EOF
 chmod +x "$tmp/wt-stub"; export WORKER_TASK=$tmp/wt-stub
+# worker-sandbox stub: records how it was called, then runs the --exec command in --worktree (no jail in the test)
+cat >"$tmp/sbx-stub" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$SBX_CALLS"
+[ -z "${SBX_DIE:-}" ] || { echo "worker-sandbox: bwrap missing" >&2; exit 2; }
+[ -z "${SBX_TIMEOUT:-}" ] || { echo "worker-sandbox: timeout after 300s" >&2; exit 124; }
+while [ $# -gt 0 ]; do case $1 in --worktree) wt=$2; shift 2 ;; --exec) shift; break ;; *) shift ;; esac; done
+cd "$wt" && exec "$@"
+EOF
+chmod +x "$tmp/sbx-stub"; export WORKER_SANDBOX=$tmp/sbx-stub SBX_CALLS=$tmp/sbx-calls
+# gh stub: records calls; GH_FAIL=1 = create fails and no PR is open; GH_CREATE_FAIL=1 = create fails, PR already open
+mkdir -p "$tmp/ghbin"; cat >"$tmp/ghbin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >>"$GH_CALLS"
+[ -z "${GH_FAIL:-}" ] || exit 1
+[ -n "${GH_CREATE_FAIL:-}" ] && [ "$1 $2" = "pr create" ] && exit 1
+[ "$1 $2" = "pr view" ] && echo OPEN
+exit 0
+EOF
+chmod +x "$tmp/ghbin/gh"; export PATH="$tmp/ghbin:$PATH" GH_CALLS=$tmp/gh-calls
 # wb-68n2: the model endpoint (worker-sandbox's private/public port) answers GET /v1/models; this stub stands in for it
 cat >"$tmp/models-stub.py" <<'EOF'
 import http.server
@@ -228,6 +249,87 @@ check "worktrees cleaned"              "$(git -C "$tmp/r" worktree list | wc -l)
 check "lint: good bead is silent"      "$(lint_desc "$tmp/r" $'Branch: lane/x-1\nTest: true\n---\nx')" ""
 check "lint: no header"                "$(lint_desc "$tmp/r" $'just prose')" "lacks Branch:/Test:/--- task"
 check "lint: no body"                  "$(lint_desc "$tmp/r" $'Branch: lane/x-1\nTest: true')" "lacks Branch:/Test:/--- task"
+# repos-zznx/9qir5: a local lane branch that is a fast-forward of origin's (the worker's push failed) is tested AT ITS
+# HEAD in the sandbox, that exact sha is pushed, its PR opened, then the bead closed. $repo stays detached at the base.
+ahead_of() { G checkout -q -b lane/x-1 origin/lane/x-1 && G commit -q --allow-empty -m "$1" && { [ -z "${2:-}" ] || { echo m >"$tmp/r/marker"; G add marker; G commit -q -m marker; }; } && G checkout -q --detach origin/main; G rev-parse lane/x-1; }
+drop() { G branch -q -D lane/x-1; : >"$GH_CALLS"; }
+o_head() { git -C "$tmp/o.git" rev-parse lane/x-1; }
+before=$(o_head); ahead=$(ahead_of head marker)
+bead $'Branch: lane/x-1\nTest: test -f marker\n---\nx'
+check "ahead branch: tested at its head, pushed, closed" "$(go; grep -c "close X-1 --reason GREEN $ahead" "$calls")" $'rc=0 down=0\n1'
+check "ahead branch: origin now holds the tested sha"   "$(o_head)" "$ahead"
+check "ahead branch: PR opened for the branch"          "$(grep -c 'gh pr create --fill --base main --head lane/x-1' "$GH_CALLS")" 1
+check "ahead branch: no temp worktree left behind"      "$(G worktree list | wc -l | tr -d ' ')" 1
+check "ahead branch: test ran in the sandbox"           "$(grep -c -- '--lane private --timeout 300 --exec sh -c test -f marker' "$SBX_CALLS")" 1
+drop
+# a failing head is labelled human and never pushed
+before=$(o_head); ahead_of bad >/dev/null
+bead $'Branch: lane/x-1\nTest: false\n---\nx'
+check "failing head: labelled human, not closed"   "$(go; grep -c 'label add X-1 human' "$calls"; grep -c ' close ' "$calls")" $'rc=0 down=0\n1\n0'
+check "failing head: not pushed"                   "$(o_head)" "$before"
+drop
+# the sandbox's own failure is infra (lane-infra), not the head's (human)
+ahead_of sbx >/dev/null
+bead $'Branch: lane/x-1\nTest: true\n---\nx'
+check "sandbox failure: lane-infra, not human"     "$(SBX_DIE=1 go; grep -c 'label add X-1 lane-infra' "$calls"; grep -c 'label add X-1 human' "$calls")" $'rc=0 down=0\n1\n0'
+check "sandbox failure: not pushed"                "$(o_head)" "$before"
+# worktree add failing is infra too
+chmod 555 "$tmp/r/.git/worktrees" 2>/dev/null || { mkdir -p "$tmp/r/.git/worktrees"; chmod 555 "$tmp/r/.git/worktrees"; }
+check "worktree add failure: lane-infra"           "$(go; grep -c 'label add X-1 lane-infra' "$calls")" $'rc=0 down=0\n1'
+chmod 755 "$tmp/r/.git/worktrees"
+# a push origin refuses: human, not closed
+printf '#!/bin/sh\nexit 1\n' >"$tmp/o.git/hooks/pre-receive"; chmod +x "$tmp/o.git/hooks/pre-receive"; git -C "$tmp/o.git" config core.hooksPath "$tmp/o.git/hooks"  # a global core.hooksPath would skip it
+check "push refused: human, not closed"            "$(go; grep -c 'label add X-1 human' "$calls"; grep -c ' close ' "$calls")" $'rc=0 down=0\n1\n0'
+rm "$tmp/o.git/hooks/pre-receive"
+# no PR could be opened: the bead stays open for a human (the push alone delivers nothing)
+check "no PR: human, not closed"                   "$(GH_FAIL=1 go; grep -c 'label add X-1 human' "$calls"; grep -c ' close ' "$calls")" $'rc=0 down=0\n1\n0'
+drop
+# bd close failing after push + PR: lane-infra, never logged GREEN
+ahead_of close >/dev/null
+check "close fails: lane-infra"                    "$(CLOSE_FAIL=1 go; grep -c 'label add X-1 lane-infra' "$calls")" $'rc=0 down=0\n1'
+drop
+# the PR is already open (create fails, view says OPEN): that is fine, the bead closes GREEN
+ahead_of open >/dev/null
+check "PR already open: closed GREEN"              "$(GH_CREATE_FAIL=1 go; grep -c 'close X-1 --reason GREEN' "$calls"; grep -c 'gh pr view lane/x-1' "$GH_CALLS")" $'rc=0 down=0\n1\n1'
+drop
+# the head's own test timing out in the sandbox is the head's failure (human), not infra
+ahead_of slow >/dev/null
+check "head test timeout: human, not lane-infra"   "$(SBX_TIMEOUT=1 go; grep -c 'label add X-1 human' "$calls"; grep -c 'label add X-1 lane-infra' "$calls")" $'rc=0 down=0\n1\n0'
+drop
+# repos-k30se: the ahead head is untrusted; checking it out must not run the repo's own git hooks on the host
+mkdir -p "$tmp/hooks"; printf '#!/bin/sh\ntouch "%s"\n' "$tmp/pwned" >"$tmp/hooks/post-checkout"; chmod +x "$tmp/hooks/post-checkout"
+ahead_of hook >/dev/null; G config core.hooksPath "$tmp/hooks"
+check "ahead head checkout runs no repo hooks"     "$(go >/dev/null; [ -e "$tmp/pwned" ] && echo ran || echo none)" none
+G config --unset core.hooksPath; rm -f "$tmp/pwned"
+drop
+# a diverged local branch (origin moved on) is not recovered: the old "local branch exists" path
+G checkout -q -b lane/x-1 origin/main && G commit -q --allow-empty -m diverged && G checkout -q --detach origin/main
+check "diverged branch: old path, nothing pushed"  "$(go; grep -c 'label add X-1 lane-infra' "$calls"; grep -c 'gh ' "$GH_CALLS")" $'rc=0 down=0\n1\n0'
+drop
+# repos-qm8jb: qwen-failed untouched past the TTL is lifted, in this lane only; a recent one stays
+LIST_JSON=$(jq -nc --arg now "$(date -u +%FT%TZ)" '[{id:"O-1",updated_at:"2020-01-01T00:00:00Z"},{id:"F-1",updated_at:$now}]')
+: >"$calls"; label=lane:v100 sweep_qwen_failed "$tmp/r" 2>/dev/null
+check "qwen-failed sweep: old lifted, recent kept" "$(grep -c 'label remove O-1 qwen-failed' "$calls") $(grep -c 'F-1' "$calls")" "1 0"
+check "qwen-failed sweep: scoped to the lane"      "$(grep -c 'list -l qwen-failed -l lane:v100' "$calls")" 1
+# a failed lift is logged as failed, never as re-enabled
+check "qwen-failed sweep: failed lift is logged"   "$(LABEL_FAIL=1 label=lane:v100 sweep_qwen_failed "$tmp/r" 2>&1 | grep -c 'O-1.*label remove failed; still hidden') $(LABEL_FAIL=1 label=lane:v100 sweep_qwen_failed "$tmp/r" 2>&1 | grep -c 're-enabled')" "1 0"
+# an unparsable updated_at is skipped (never lifted) and logged
+LIST_JSON='[{"id":"U-1","updated_at":"not a date"}]'
+check "qwen-failed sweep: bad date skipped"        "$(: >"$calls"; label=lane:v100 sweep_qwen_failed "$tmp/r" 2>&1 | grep -c "U-1.*unparsable updated_at"; grep -c 'label remove' "$calls")" $'1\n0'
+check "qwen-failed sweep: list failure is logged"  "$(LIST_FAIL=1 label=lane:v100 sweep_qwen_failed "$tmp/r" 2>&1 | grep -c 'bd list failed')" 1
+# the idle line's hidden count: one per bead, however many of the three labels it carries
+LIST_JSON='[{"id":"A","labels":["lane:v100","qwen-failed","human"]},{"id":"B","labels":["lane:v100","lane-infra"]},{"id":"C","labels":["lane:v100"]},{"id":"D"}]'
+check "hidden count: per bead, not per label"      "$(repos=("$tmp/r") label=lane:v100 hidden_count)" 2
+check "hidden count: an unreadable repo is named"  "$(repos=("$tmp/r"); LIST_FAIL=1 label=lane:v100 hidden_count)" "0+ (unreadable: r)"
+check "hidden count: unparsable bd output is named" "$(repos=("$tmp/r"); LIST_JSON='oops' label=lane:v100 hidden_count)" "0+ (unreadable: r)"
+unset LIST_JSON
+# repos-pglhz: past the lifetime cap lane-run re-execs itself (nothing supervises it, so an exit would stop the lane)
+check "lifetime cap re-execs, does not exit" \
+  "$(LANE_SESSION_LIFETIME=-1 timeout 3 "$here/lane-run" --repo "$tmp/r" --idle 1 2>&1 | grep -c 're-exec' | awk '{print ($1>1)}'; echo "rc=${PIPESTATUS[0]}")" $'1\nrc=124'
+# a failed re-exec (the script not executable, as mid-deploy) logs it and keeps draining in this process
+mkdir -p "$tmp/lr"; cp "$here/lane-run" "$tmp/lr/lane-run"; chmod 644 "$tmp/lr/lane-run"
+check "failed re-exec keeps draining" \
+  "$(LANE_SESSION_LIFETIME=-1 timeout 3 bash "$tmp/lr/lane-run" --repo "$tmp/r" --idle 1 2>&1 | grep -c 're-exec failed' | awk '{print ($1>1)}'; echo "rc=${PIPESTATUS[0]}")" $'1\nrc=124'
 check "lint: unsafe branch"            "$(lint_desc "$tmp/r" $'Branch: main\nTest: true\n---\nx')" "Branch: must be lane/* or v100/* (got 'main')"
 check "lint: branch not pushed"        "$(lint_desc "$tmp/r" $'Branch: lane/nope\nTest: true\n---\nx')" "branch lane/nope is not on origin"
 lb() { jq -nc --arg i "$1" --arg d "$2" --argjson l "$3" '{id:$i,description:$d,labels:$l}'; }
