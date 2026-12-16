@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# agent-stack-health-check-test: hermetic (fake HOME, fake herdr and bd first on PATH). A healthy world must print
+# HEALTH: OK, so each case below breaks exactly one thing and must turn it into an issue.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+fail=0
+good='{"result":{"workspaces":[{"label":"agents-lead","agent_status":"idle"}]}}'
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+world() { # fresh healthy world: one idle seat, bd answers nothing, clean herdr logs, no pi tasks
+  rm -rf "$d/home" "$d/bin"; mkdir -p "$d/home/repos" "$d/home/.config/herdr" "$d/home/.pi/tasks" "$d/bin"
+  : >"$d/home/.config/herdr/herdr-server.log"; : >"$d/home/.config/herdr/herdr-client.log"
+  printf '%s' "$good" >"$d/herdr.json"; echo 0 >"$d/bd.rc"; : >"$d/bd.blocked"
+  cat >"$d/bin/herdr" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "workspace list" ] && cat "$d/herdr.json"
+exit 0
+EOF
+  cat >"$d/bin/bd" <<EOF
+#!/bin/sh
+rc=\$(cat "$d/bd.rc"); [ "\$rc" = 0 ] || { echo "bd: database locked" >&2; exit "\$rc"; }
+case "\$*" in *blocked*) cat "$d/bd.blocked" ;; esac
+exit 0
+EOF
+  chmod +x "$d/bin/herdr" "$d/bin/bd"
+}
+check() { # name, expect (ok|issue)
+  local out got=issue; out=$(HOME="$d/home" PATH="$d/bin:$PATH" bash "$here/agent-stack-health-check.sh" 2>&1)
+  grep -q "HEALTH: OK" <<<"$out" && got=ok
+  if [ "$got" = "$2" ]; then echo "PASS $1"; else echo "FAIL $1 (got $got)"; echo "$out" | sed 's/^/    /'; fail=1; fi
+  [ "$1" != "a broken bd is an issue" ] || ! grep -q "No blocked beads" <<<"$out" || { echo "FAIL a failed bd printed 'No blocked beads'"; fail=1; }
+}
+world; check "a healthy world is HEALTH: OK" ok
+world; echo 1 >"$d/bd.rc"; check "a broken bd is an issue" issue
+world; echo 'not json' >"$d/herdr.json"; check "an unparsable herdr answer is an issue" issue
+world; echo '{"result":{"workspaces":[]}}' >"$d/herdr.json"; check "herdr listing no seats is an issue" issue
+world; echo '{"result":{"workspaces":[{"label":"x","agent_status":"crashed"}]}}' >"$d/herdr.json"
+check "an unexpected seat status is an issue" issue
+world; echo '● repos-x blocked thing' >"$d/bd.blocked"; check "a blocked bead is an issue" issue
+world; echo 'ERROR boom' >"$d/home/.config/herdr/herdr-server.log"; check "a herdr server error is an issue" issue
+world; rm "$d/home/.config/herdr/herdr-client.log"; check "a missing herdr client log is an issue" issue
+world; mkdir "$d/home/.pi/tasks/t1"; echo '{"state":"running"}' >"$d/home/.pi/tasks/t1/state.json"
+touch -d '3 hours ago' "$d/home/.pi/tasks/t1/state.json"; check "a task running over 120 minutes is an issue" issue
+world; mkdir "$d/home/.pi/tasks/t2"; echo '{"state":"running"}' >"$d/home/.pi/tasks/t2/state.json"
+check "a task running under 120 minutes is fine" ok
+exit $fail

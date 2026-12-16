@@ -145,9 +145,9 @@ printf 'refs/heads/b %s refs/heads/b %s\n' "$qp" "$clean" | GUARD_RC=0 "$hook" o
 no "id_rsa under a non-ASCII dir: refused" $?
 
 # fresh clone after install: global core.hooksPath -> a dir holding this hook; a real git push runs it
-mkdir -p "$tmp/home/hooks"; cp "$hook" "$tmp/home/hooks/pre-push"
-export HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1
-git config --global core.hooksPath "$tmp/home/hooks"
+mkdir -p "$tmp/fakehome/hooks"; cp "$hook" "$tmp/fakehome/hooks/pre-push"
+export HOME="$tmp/fakehome" GIT_CONFIG_NOSYSTEM=1
+git config --global core.hooksPath "$tmp/fakehome/hooks"
 git init -q --bare "$tmp/bare.git"
 git clone -q "$tmp/r" "$tmp/fresh" 2>/dev/null; cd "$tmp/fresh"
 git push -q "$tmp/bare.git" "$secret:refs/heads/x" >/dev/null 2>&1; no "fresh clone: secret push refused by global hook" $?
