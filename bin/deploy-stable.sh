@@ -95,7 +95,9 @@ fi
 # Incremental update: extensions
 if [[ -d "$WORKBENCH_DIR/pi/extensions" ]]; then
     log "updating pi extensions"
-    cp "$WORKBENCH_DIR/pi/extensions/"*.ts ~/.pi/agent/extensions/ 2>/dev/null || true
+    # pi loads every top-level .ts here as an extension: tests must not land there, helpers go in subfolders.
+    cp -r "$WORKBENCH_DIR/pi/extensions/ke" ~/.pi/agent/extensions/
+    for f in "$WORKBENCH_DIR/pi/extensions/"*.ts; do [[ $f == *.test.ts ]] || cp "$f" ~/.pi/agent/extensions/; done
     cp "$WORKBENCH_DIR/pi/extensions/"*.json ~/.pi/agent/extensions/ 2>/dev/null || true
 fi
 
