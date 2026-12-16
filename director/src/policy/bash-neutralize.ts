@@ -229,7 +229,7 @@ function lex(s: string): Lexed {
       if (op === "<<" || op === "<<-") {
         while (s[i] === " " || s[i] === "\t") i++;
         const d = readWord();
-        if (d.end === d.start || d.subst) throw new Unsure("heredoc delimiter");
+        if (d.end === d.start || d.subst || /[\\$`]/.test(d.raw)) throw new Unsure("heredoc delimiter");
         toks.push({ kind: "word", w: d, depth });
         pendingHeredocs.push({ delim: d.value, strip: op === "<<-", quoted: d.quoted });
       }
@@ -359,6 +359,10 @@ const PROSE = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "
 const SAFE_CONSUMERS = new Set(["head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "cut", "tr", "cat", "tee", "column", "less", "jq", "nl", "fold", "fmt", "od", "xxd", "base64", "sha256sum", "md5sum", "diff", "comm", "paste", "rev", "tac"]);
 // Heredoc bodies under these are data (with a quoted delimiter: no expansion).
 const DATA_SINK = new Set(["cat", "tee"]);
+// Commands that never run text or a file (the command's own or another's). Any
+// other command anywhere in the command keeps all prose and heredoc bodies.
+// git runs repo hooks: a command that mentions hooks keeps its text.
+const INERT = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "jq", "git", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "tee", "column", "nl", "fold", "fmt", "od", "xxd", "base64", "sha256sum", "md5sum", "diff", "comm", "paste", "rev", "tac", "cd", "pwd", "ls", "mkdir", "rmdir", "cp", "mv", "ln", "rm", "touch", "chmod", "date", "sleep", "true", "false", "test", "[", ":", "basename", "dirname", "realpath", "readlink", "stat", "du", "df", "mktemp", "for", "select", "set", "export", "unset", "exit", "wait", "timeout"]);
 // Commands that run text as code: a shell, a wrapper that runs one, a remote shell.
 const SHELLISH = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "busybox", "eval", "source", ".", "exec", "xargs", "parallel", "ssh", "su", "sudo", "doas", "runuser", "env", "flock", "watch", "script", "tmux", "screen", "at", "batch", "crontab", "command", "builtin", "make", "just", "trap"]);
 const OUTPUT_OPT = /^(-o|-O|-D|--output[a-z-]*|--out[a-z-]*|--dir|--log-file|--file)$/;
@@ -401,7 +405,7 @@ function findEdits(a: Word[]): Edit[] | null {
     const v = a[k].value;
     if (/^-(exec|execdir|ok|okdir)$/.test(v)) {
       let e = k + 1;
-      while (e < a.length && a[e].value !== ";" && a[e].value !== "+") e++;
+      while (e < a.length && a[e].value !== ";" && !(a[e].value === "+" && a[e - 1].value === "{}")) e++; // + ends it only after {}
       if (e >= a.length) return null;
       k = e + 1;
       continue;
@@ -447,8 +451,16 @@ const inRanges = (p: number, rs: Range[]) => rs.some(([a, b]) => p >= a && p < b
  * eval, source or `.` anywhere: no expansion. `$HOME` is the real home unless
  * the command mentions HOME otherwise.
  */
-function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: string, inert: Range[]): Edit[] {
+function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: string, inert: Range[], unknownCmd: boolean): Edit[] {
   const edits: Edit[] = [];
+  // Mention counting proves "assigned once" only while every assignment names its
+  // variable: eval/source, the builtins that take a computed name (declare
+  // "${n}=x", printf -v "$n", read "$n"), or a command word the lexer cannot
+  // name (which could be any of them) end all expansion.
+  if (unknownCmd) return edits;
+  if (/(^|[^A-Za-z0-9_-])(declare|typeset|local|readonly|read|mapfile|readarray|let|getopts)([^A-Za-z0-9_-]|$)/.test(masked)) return edits;
+  if (/(^|[^A-Za-z0-9_-])printf[^;&|\n]*\s-v/.test(masked)) return edits;
+  if (cmds.some((c) => c.name === "export" && c.args.some((w) => !/^[A-Za-z_][A-Za-z0-9_]*(=|$)/.test(w.raw)))) return edits;
   const evalish = /(^|[^A-Za-z0-9_-])(eval|source)([^A-Za-z0-9_-]|$)/.test(masked) || cmds.some((c) => {
     if (c.name === "eval" || c.name === "source" || c.name === ".") return true;
     return (c.name === "builtin" || c.name === "command" || c.name === "exec") && c.args.some((w) => [".", "eval", "source"].includes(w.value));
@@ -535,7 +547,9 @@ export function neutralize(s: string, home: string): string {
   // Text can become code later in the same command (`echo "x > /etc/y" > s; bash s`,
   // `cat <<'EOF' | sh`): when anything here runs a shell or a script file, quoted
   // prose and heredoc bodies keep their text.
-  const runsCode = lv.some((l) => l.cmds.some((c) => c.word && (c.name === null || SHELLISH.has(c.name) || c.word.raw.includes("/"))));
+  const runsCode = /hooks|--compress-program/.test(s) ||
+    lv.some((l) => l.cmds.some((c) => c.word && (c.name === null || !INERT.has(c.name) || c.word.raw.includes("/"))));
+  const unknownCmd = lv.some((l) => l.cmds.some((c) => c.word && c.name === null));
 
   const edits: Edit[] = [];
   for (const { offset, cmds } of lv) {
@@ -572,7 +586,7 @@ export function neutralize(s: string, home: string): string {
   }
 
   // $VAR expansion inside a dropped word is moot: word edits win
-  for (const v of varEdits(s, masked, top.lx, top.cmds, home, inert)) {
+  for (const v of varEdits(s, masked, top.lx, top.cmds, home, inert, unknownCmd)) {
     if (!edits.some((e) => v.start < e.end && v.end > e.start)) edits.push(v);
   }
   edits.sort((a, b) => b.start - a.start);

@@ -29,6 +29,9 @@ test("$VAR fails closed (left as written)", () => {
     "echo > $T/x; T=/tmp/a", // use before assignment
     "f() { echo > $T; }; T=/tmp/a; f", // function
     "HOME=/tmp; echo > $HOME/x",
+    'T=/tmp/a; n=t; declare "${n^^}=/etc"; echo x > $T/y', // computed-name assignment
+    'T=/tmp/a; printf -v $n /etc; echo x > $T/y',
+    'T=/tmp/a; "$c" foo; echo x > $T/y', // a command the lexer cannot name
     "T=/tmp/a; python3 - <<'EOF'\nx\nEOF\n. /dev/stdin <<'EOF'\nT=/etc\nEOF\necho > $T/x",
     // a body read by a command the lexer cannot name counts as code
     "T=/tmp/a; 'sou''rce' /dev/stdin <<'EOF'\nT=/etc\nEOF\necho > $T/x",
@@ -39,7 +42,7 @@ test("$VAR fails closed (left as written)", () => {
 
 test("find predicates go; roots, -exec spans and the -fprint family stay", () => {
   expect(n("find /tmp/x -name archive -prune -o -name '*.md' -print")).toBe("find /tmp/x Q Q Q Q Q Q Q");
-  for (const s of ["find / -fprint /etc/x", "find . -exec curl -o /etc/x u \\;", "find . -e?ec curl -o /etc/x u", "find $D -o x"]) {
+  for (const s of ["find / -fprint /etc/x", "find . -exec curl -o /etc/x u \\;", "find . -e?ec curl -o /etc/x u", "find $D -o x", "find . -exec tee + /etc/x \\;"]) {
     expect(n(s)).toBe(s);
   }
 });
@@ -65,5 +68,5 @@ test("grep/ps/git/ssh/journalctl option words go, also inside $( )", () => {
 });
 
 test("unsure shapes return the input", () => {
-  for (const s of ["echo 'unterminated", "case a in a) x;; esac", "(( x > 1 ))", "cat <<EOF\nno end"]) expect(n(s)).toBe(s);
+  for (const s of ['cat <<"E\\"OF"\nE"OF\necho > /etc/y\nE\\"OF', "cat <<\\EOF\nx\nEOF", "echo 'unterminated", "case a in a) x;; esac", "(( x > 1 ))", "cat <<EOF\nno end"]) expect(n(s)).toBe(s);
 });

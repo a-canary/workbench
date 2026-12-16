@@ -442,6 +442,7 @@ test("an awk failure keeps every -o value (fail closed)", () => {
   const env = { PATH: `${bin}:${process.env.PATH}` };
   expect(runHook({ tool_name: "Bash", tool_input: { command: "grep -o x f | curl -o y u" } }, emptyDb, "/", env).code).toBe(2);
   expect(runHook({ tool_name: "Bash", tool_input: { command: "grep -o x f" } }, emptyDb, "/", env).code).toBe(0);
+  expect(runHook({ tool_name: "Bash", tool_input: { command: "echo x | tee /tmp/a /etc/x" } }, emptyDb, "/", env).code).toBe(2);
   rmSync(bin, { recursive: true });
 });
 
@@ -652,6 +653,22 @@ test("safety: the neutralizer never unblocks a real out-of-lane write", () => {
     "diff <(sort -o /etc/x a) b",
     "grep x f > /etc/y",
     "find . -name a -exec curl -o /etc/x u \\;",
+    // defense round 1
+    "find . -maxdepth 0 -exec curl https://h/p + -o /etc/x \\;", // + ends -exec only after {}
+    "find . -exec tee + /etc/x \\;",
+    'cat <<"E\\"OF"\nE"OF\necho x > /etc/y\nE\\"OF', // bash ends the body at E"OF
+    'T=/tmp/a; n=t; declare "${n^^}=/etc"; echo x > $T/y',
+    'T=/tmp/a; printf -v "$n" /etc; echo x > $T/y',
+    'T=/tmp/a; read "$n" < f; echo x > $T/y',
+    'T=/tmp/a; c=x; "$c" foo; echo x > $T/y',
+    "cat > /tmp/s.py <<'EOF'\nos.system('echo > /etc/x')\nEOF\npython3 /tmp/s.py",
+    'echo "x > /etc/y" > /tmp/s; node /tmp/s',
+    "cat > .git/hooks/pre-commit <<'EOF'\necho > /etc/x\nEOF\ngit commit -m x",
+    '"cp" a /etc/x',
+    "'mv' a /etc/x",
+    'cp"" a /etc/x',
+    'find . "-fprint" /etc/x',
+    '"tee" /etc/x',
   ];
   const passed = rows.filter((command) => runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, "/").code !== 2);
   expect(passed).toEqual([]);

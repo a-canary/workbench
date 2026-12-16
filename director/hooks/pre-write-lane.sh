@@ -78,13 +78,14 @@ case "$tool" in
       # as a file `2`; every quote char is stripped.
       teed="$(printf '%s' "$xcmd" \
         | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
-        | grep -oE '\btee([[:space:]]+[^[:space:];|&<>]+)+' \
-        | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^(-[aip]+|--(append|ignore-interrupts|output-error.*))$/) print $i }' \
+        | grep -oE '\btee["'"'"'\\]*([[:space:]]+[^[:space:];|&<>]+)+' \
+        | tr -s ' \t' '\n' \
+        | grep -vxE 'tee["'"'"'\\]*|-[aip]+|--(append|ignore-interrupts|output-error.*)' \
         | sed -E "s/[\"']//g")"
       # find's own write forms: -fprint FILE, -fprint0 FILE, -fprintf FILE FMT, -fls FILE.
       fprints="$(printf '%s' "$xcmd" \
-        | grep -oE '(^|[[:space:]])-(fprint0?|fprintf|fls)[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
-        | sed -E 's/^[[:space:]]*-(fprint0?|fprintf|fls)[[:space:]]+["'"'"']?//')"
+        | grep -oE '(^|[[:space:]])["'"'"']?-(fprint0?|fprintf|fls)["'"'"']?[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
+        | sed -E 's/^[[:space:]]*["'"'"']?-(fprint0?|fprintf|fls)["'"'"']?[[:space:]]+["'"'"']?//')"
       # write-verb destinations (last arg of cp/mv/ln/rsync, plus -t/--target-directory;
       # dd of=; curl/wget -o). Every quote char is stripped (`"$D"/x`, an
       # unterminated `"$D/x` would otherwise resolve against cwd); an empty
@@ -97,7 +98,7 @@ case "$tool" in
       # destination.
       verbs="$(printf '%s' "$xcmd" \
         | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
-        | grep -oE '(^|[^A-Za-z0-9_.-])(cp|mv|ln|rsync)([[:space:]][^;|&<>]*|$)' \
+        | grep -oE '(^|[^A-Za-z0-9_.-])(cp|mv|ln|rsync)["'"'"'\\]*([[:space:]][^;|&<>]*|$)' \
         | awk '{ sub(/^[^A-Za-z]+/, ""); n = split($0, a, /[[:space:]]+/); if (a[n] == "") n--
                  if (n < 2) next
                  # -t is a target dir for cp/mv/ln only (rsync -t = preserve times):
