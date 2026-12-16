@@ -50,6 +50,14 @@ echo "RED: t" >>"$WORKER_TASK_LOG"; echo "test still fails after worker" >>"$WOR
 exit "${STUB_RC:-0}"
 EOF
 chmod +x "$tmp/wt-stub"; export WORKER_TASK=$tmp/wt-stub
+# worker-sandbox stub: records how it was called, then runs the --exec command in --worktree (no jail in the test)
+cat >"$tmp/sbx-stub" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$SBX_CALLS"
+while [ $# -gt 0 ]; do case $1 in --worktree) wt=$2; shift 2 ;; --exec) shift; break ;; *) shift ;; esac; done
+cd "$wt" && exec "$@"
+EOF
+chmod +x "$tmp/sbx-stub"; export WORKER_SANDBOX=$tmp/sbx-stub SBX_CALLS=$tmp/sbx-calls
 # wb-68n2: the model endpoint (worker-sandbox's private/public port) answers GET /v1/models; this stub stands in for it
 cat >"$tmp/models-stub.py" <<'EOF'
 import http.server
@@ -228,6 +236,30 @@ check "worktrees cleaned"              "$(git -C "$tmp/r" worktree list | wc -l)
 check "lint: good bead is silent"      "$(lint_desc "$tmp/r" $'Branch: lane/x-1\nTest: true\n---\nx')" ""
 check "lint: no header"                "$(lint_desc "$tmp/r" $'just prose')" "lacks Branch:/Test:/--- task"
 check "lint: no body"                  "$(lint_desc "$tmp/r" $'Branch: lane/x-1\nTest: true')" "lacks Branch:/Test:/--- task"
+# repos-9qir5: a local lane branch ahead of origin is tested AT ITS HEAD (a detached worktree), not in $repo's checkout.
+# The head adds `marker`; $repo stays detached at the base without it, so only a head test passes.
+G fetch -q origin && G checkout -q -b lane/x-1 origin/lane/x-1 && echo m >"$tmp/r/marker" && G add marker && G commit -q -m head
+ahead=$(G rev-parse HEAD); G checkout -q --detach origin/main
+bead $'Branch: lane/x-1\nTest: test -f marker\n---\nx'
+check "ahead branch: tested at its head, pushed, closed" "$(go; grep -c "close X-1 --reason GREEN $ahead" "$calls")" $'rc=0 down=0\n1'
+check "ahead branch: origin now holds the head"   "$(git -C "$tmp/o.git" rev-parse lane/x-1)" "$ahead"
+check "ahead branch: no temp worktree left behind" "$(G worktree list | wc -l | tr -d ' ')" 1
+check "ahead branch: test ran in the sandbox"    "$(grep -c -- '--lane private --timeout 300 --exec sh -c test -f marker' "$SBX_CALLS")" 1
+G branch -q -D lane/x-1
+# an ahead head that fails its test is labelled human and never pushed
+G checkout -q -b lane/x-1 origin/lane/x-1 && G commit -q --allow-empty -m bad && G checkout -q --detach origin/main
+bead $'Branch: lane/x-1\nTest: false\n---\nx'
+check "ahead branch, failing head: labelled human" "$(go; grep -c 'label add X-1 human' "$calls")" $'rc=0 down=0\n1'
+check "ahead branch, failing head: not pushed"     "$(git -C "$tmp/o.git" rev-parse lane/x-1)" "$ahead"
+G branch -q -D lane/x-1
+# repos-qm8jb: qwen-failed older than the TTL is lifted; a recent one stays
+LIST_JSON=$(jq -nc --arg now "$(date -u +%FT%TZ)" '[{id:"O-1",updated_at:"2020-01-01T00:00:00Z"},{id:"F-1",updated_at:$now}]')
+: >"$calls"; repo=$tmp/r sweep_qwen_failed 2>/dev/null
+check "qwen-failed sweep: old lifted, recent kept" "$(grep -c 'label remove O-1 qwen-failed' "$calls") $(grep -c 'F-1' "$calls")" "1 0"
+unset LIST_JSON
+# repos-pglhz: past the lifetime cap lane-run re-execs itself (nothing supervises it, so an exit would stop the lane)
+check "lifetime cap re-execs, does not exit" \
+  "$(LANE_SESSION_LIFETIME=-1 timeout 3 "$here/lane-run" --repo "$tmp/r" --idle 1 2>&1 | grep -c 're-exec' | awk '{print ($1>1)}'; echo "rc=${PIPESTATUS[0]}")" $'1\nrc=124'
 check "lint: unsafe branch"            "$(lint_desc "$tmp/r" $'Branch: main\nTest: true\n---\nx')" "Branch: must be lane/* or v100/* (got 'main')"
 check "lint: branch not pushed"        "$(lint_desc "$tmp/r" $'Branch: lane/nope\nTest: true\n---\nx')" "branch lane/nope is not on origin"
 lb() { jq -nc --arg i "$1" --arg d "$2" --argjson l "$3" '{id:$i,description:$d,labels:$l}'; }
