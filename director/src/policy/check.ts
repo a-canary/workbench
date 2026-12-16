@@ -206,8 +206,9 @@ function approvedPrefixes(dbPath: string, home: string): { prefixes: string[]; e
 // dir (/etc, /usr), ~ and anything above ~ would turn the gate off, and are ignored. ponytail: breadth only; checking
 // the citation or the event author is repos-hut6f.
 function tooBroad(prefix: string, home: string): boolean {
-  const h = resolve(home);
-  return prefix.split("/").filter(Boolean).length < 2 || prefix === h || h.startsWith(prefix + "/");
+  if (prefix.split("/").filter(Boolean).length < 2) return true;
+  // home as written and as resolved: either one may be the path a link lands on
+  return [resolve(home), safeCanon(resolve(home))].some((h) => h !== null && (prefix === h || h.startsWith(prefix + "/")));
 }
 
 function oneLine(e: unknown): string {
@@ -226,7 +227,8 @@ function inLane(abs: string, home: string, opts: LaneOpts, ledger?: { error?: st
     if (error && ledger) ledger.error = error;
     for (const prefix of prefixes) {
       const real = safeCanon(prefix);
-      if (real !== null && underPrefix(abs, real)) return true;
+      // cap the resolved path too: an approved link to / or /etc (made before or after the note) must not unlock it
+      if (real !== null && !tooBroad(real, home) && underPrefix(abs, real)) return true;
     }
   }
   return false;

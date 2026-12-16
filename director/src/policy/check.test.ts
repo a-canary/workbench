@@ -554,6 +554,17 @@ test("ownership: an unreadable map blocks; a missing map does not", () => {
   expect(checkWritePath("~/repos/rd-director/x", { home, seat: "ml-rnd-lead", ownershipMap: join(sandbox, "none.tsv") }).ok).toBe(true);
 });
 
+test("an approved symlink to / or a top-level dir unlocks nothing, whenever the link was made", () => {
+  const toEtc = join(sandbox, "to-etc");
+  const toRoot = join(sandbox, "to-root");
+  const db = ledgerWith([`lane-approve ${toEtc} (owner ok: x)`, `lane-approve ${toRoot} (owner ok: x)`]);
+  symlinkSync("/etc", toEtc); // made after the note: the cap must judge the path the link resolves to now
+  symlinkSync("/", toRoot);
+  for (const target of ["/etc/passwd", "/usr/bin/x", `${toEtc}/passwd`, `${toRoot}/usr/bin/x`]) {
+    expect([target, checkWritePath(target, { home, db }).ok]).toEqual([target, false]);
+  }
+});
+
 test("an approval of /, a top-level dir, ~ or a parent of ~ unlocks nothing; a narrow one still works", () => {
   const db = ledgerWith([
     "lane-approve / (owner ok: x)", "lane-approve /etc (owner ok: x)", "lane-approve /home (owner ok: x)",
