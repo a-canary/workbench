@@ -151,7 +151,7 @@ test("Write to /tmp passes", () => {
 });
 
 test("Write to ~/repos/** passes", () => {
-  const r = runHook({ tool_name: "Write", tool_input: { file_path: `${process.env.HOME}/repos/arc-director/lane-hook-test-x.ts` } }, emptyDb);
+  const r = runHook({ tool_name: "Write", tool_input: { file_path: `${process.env.HOME}/repos/lane-hook-test-no-such-dir/x.ts` } }, emptyDb);
   expect(r.code).toBe(0);
 });
 
