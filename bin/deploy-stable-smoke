@@ -1,21 +1,31 @@
 #!/bin/bash
-# deploy-stable-smoke: dry-run deploy-stable.sh into a throwaway HOME (stub bench, no
-# arc-skills fetch), then start pi on the deployed extensions dir. Fails if pi reports
-# any extension it cannot load: a top-level helper or test file breaks startup (repos-0b6il).
+# deploy-stable-smoke: run deploy-stable.sh into a throwaway HOME (stub bench, no
+# arc-skills fetch), then start pi on the deployed extensions dir. Fails if pi cannot
+# run, or reports any extension it cannot load: a top-level helper or test file
+# breaks startup (repos-0b6il). The HOME is pre-seeded with the stale top-level
+# helper an older deploy left behind, so the deploy must remove it.
 # Usage: bin/deploy-stable-smoke   (PI=path/to/pi to override)
 set -euo pipefail
 WB="$(cd "$(dirname "$0")/.." && pwd)"
 PI="${PI:-$HOME/.pi/agent/bin/pi}"
 S=$(mktemp -d)
 trap 'rm -rf "$S"' EXIT
-mkdir -p "$S/home/.pi/agent/extensions" "$S/home/repos/arc-skills/.git" "$S/bench/bin"
+EXT="$S/home/.pi/agent/extensions"
+mkdir -p "$EXT" "$S/home/repos/arc-skills/.git" "$S/bench/bin"
 printf '#!/bin/sh\nexit 0\n' > "$S/bench/bin/bench"; chmod +x "$S/bench/bin/bench"
+echo 'export const stale = 1;' > "$EXT/dispatch-window-check.ts"
 
-HOME="$S/home" HARNESS_BENCH="$S/bench" DEPLOY_STATE="$S/state.json" LOG="$S/deploy.log" \
+HOME="$S/home" HARNESS_BENCH="$S/bench" DEPLOY_STATE="$S/state.json" DEPLOY_LOG="$S/deploy.log" \
   "$WB/bin/deploy-stable.sh" > /dev/null 2>&1 || { echo "FAIL: deploy-stable exited non-zero"; cat "$S/deploy.log"; exit 1; }
 grep -q 'deploy complete' "$S/deploy.log" || { echo "FAIL: deploy did not complete"; cat "$S/deploy.log"; exit 1; }
 
-out=$(HOME="$S/home" timeout 120 "$PI" --agent-dir "$S/home/.pi/agent" --no-session --list-models 2>&1 || true)
-n=$(ls "$S/home/.pi/agent/extensions"/*.ts | wc -l)
+# pi prints "Failed to load extension" for each one it refuses, then lists models (exit 0).
+pi_load() { HOME="$S/home" timeout 120 "$PI" --agent-dir "$S/home/.pi/agent" --no-session --list-models 2>&1; }
+out=$(pi_load) || { echo "FAIL: pi did not run (exit $?)"; echo "$out" | head -5; exit 1; }
 if grep 'Failed to load extension' <<<"$out"; then echo "FAIL: pi could not load the deployed extensions"; exit 1; fi
-echo "PASS: pi loaded all $n deployed top-level extensions"
+n=$(ls "$EXT"/*.ts | wc -l)
+
+# Self-check: the probe must go red on a planted helper, or a PASS above means nothing.
+echo 'export const x = 1;' > "$EXT/zz-smoke-canary.ts"
+pi_load | grep -q 'zz-smoke-canary.ts' || { echo "FAIL: pi did not report the planted canary; this smoke cannot see load errors"; exit 1; }
+echo "PASS: pi loaded all $n deployed top-level extensions (stale helper removed, canary detected)"

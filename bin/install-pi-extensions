@@ -1,0 +1,16 @@
+#!/bin/bash
+# install-pi-extensions SRC DEST: the one copy step every deploy path uses
+# (deploy-stable.sh, nightly/daily-sweep.sh, bootstrap.sh). repos-0b6il.
+# pi loads every top-level .ts in DEST as an extension, so only extensions go
+# there: tests are skipped, and helpers live in subfolders (ke/, lib/), which
+# pi does not load. fixtures/ is test data and stays behind.
+set -euo pipefail
+shopt -s nullglob
+src=$1 dest=$2
+mkdir -p "$dest"
+# Retired top-level helpers. pi cannot load them, so a stale copy from an
+# older deploy keeps breaking startup. dispatch-window-check.ts moved to lib/.
+rm -f "$dest/dispatch-window-check.ts"
+for d in "$src"/*/; do [[ $(basename "$d") == fixtures ]] || cp -rf "$d" "$dest/"; done
+for f in "$src"/*.ts; do [[ $f == *.test.ts ]] || cp -f "$f" "$dest/"; done
+for f in "$src"/*.json; do cp -f "$f" "$dest/"; done

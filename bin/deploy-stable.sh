@@ -14,7 +14,7 @@ set -euo pipefail
 WORKBENCH_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DEPLOY_STATE="${DEPLOY_STATE:-$HOME/workbench-deploy-state.json}"
 HARNESS_BENCH="${HARNESS_BENCH:-$HOME/repos/harness-bench}"
-LOG="${LOG:-/tmp/workbench-deploy-$(date -u +%Y-%m-%d).log}"
+LOG="${DEPLOY_LOG:-/tmp/workbench-deploy-$(date -u +%Y-%m-%d).log}"
 
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$LOG"; }
 
@@ -95,10 +95,7 @@ fi
 # Incremental update: extensions
 if [[ -d "$WORKBENCH_DIR/pi/extensions" ]]; then
     log "updating pi extensions"
-    # pi loads every top-level .ts here as an extension: tests must not land there, helpers go in subfolders.
-    cp -r "$WORKBENCH_DIR/pi/extensions/"{ke,lib} ~/.pi/agent/extensions/
-    for f in "$WORKBENCH_DIR/pi/extensions/"*.ts; do [[ $f == *.test.ts ]] || cp "$f" ~/.pi/agent/extensions/; done
-    cp "$WORKBENCH_DIR/pi/extensions/"*.json ~/.pi/agent/extensions/ 2>/dev/null || true
+    "$WORKBENCH_DIR/bin/install-pi-extensions" "$WORKBENCH_DIR/pi/extensions" ~/.pi/agent/extensions
 fi
 
 # Record successful deploy
