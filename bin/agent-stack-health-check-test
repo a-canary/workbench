@@ -38,6 +38,9 @@ check "an unexpected seat status is an issue" issue
 world; echo '● repos-x blocked thing' >"$d/bd.blocked"; check "a blocked bead is an issue" issue
 world; echo 'ERROR boom' >"$d/home/.config/herdr/herdr-server.log"; check "a herdr server error is an issue" issue
 world; rm "$d/home/.config/herdr/herdr-client.log"; check "a missing herdr client log is an issue" issue
+world; : >"$d/herdr.json"; check "herdr down (empty answer) is an issue" issue
+world; rm "$d/home/.config/herdr/herdr-server.log"; check "a missing herdr server log is an issue" issue
+world; echo 'WARN x' >"$d/home/.config/herdr/herdr-client.log"; check "a herdr client warning is an issue" issue
 world; mkdir "$d/home/.pi/tasks/t1"; echo '{"state":"running"}' >"$d/home/.pi/tasks/t1/state.json"
 touch -d '3 hours ago' "$d/home/.pi/tasks/t1/state.json"; check "a task running over 120 minutes is an issue" issue
 world; mkdir "$d/home/.pi/tasks/t2"; echo '{"state":"running"}' >"$d/home/.pi/tasks/t2/state.json"

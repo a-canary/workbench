@@ -10,7 +10,8 @@ cd "$(dirname "$0")/.." || exit 2
 # file below. Neither set = refuse, never "clean": a scrub without the identity terms fails open (#188 review).
 opfile=${OSS_SCRUB_PATTERN_FILE:-$HOME/.config/workbench/oss-scrub-pattern}
 op=${OSS_SCRUB_PATTERN:-$(cat "$opfile" 2>/dev/null)}
-op=$(printf '%s\n' "$op" | tr -d '\r' | grep -v '^$' | paste -sd'|')  # one term per line or |-joined
+# one term per line or |-joined; each term trimmed, empty ones dropped ("a | b" must not become "a " and " b")
+op=$(printf '%s\n' "$op" | tr -d '\r' | tr '|' '\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | grep -v '^$' | paste -sd'|')
 [ -n "$op" ] || { echo "oss-scrub-check: no operator terms (set OSS_SCRUB_PATTERN or write $opfile); refusing" >&2; exit 2; }
 pat="home-lab-[0-9]|ai-lab-[0-9]|/home/[a-z][a-z0-9_-]*/|$op"
 raw=$(grep -rIniE "$pat" --exclude-dir=.git --exclude=.git --exclude-dir=node_modules --exclude=oss-scrub-check .); rc=$?
