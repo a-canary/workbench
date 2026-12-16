@@ -19,7 +19,7 @@ process.env.KE_ROOT = root;
 process.env.KE_BIN = keBin;
 
 const tools: Record<string, any> = {};
-const mod = await import("./ke-tools.ts");
+const mod = await import("../ke-tools.ts");
 const ext = mod.default;
 ext({ registerTool: (t: any) => { tools[t.name] = t; } } as any);
 const run = async (name: string, params: any) => (await tools[name].execute("id", params)).content[0].text as string;

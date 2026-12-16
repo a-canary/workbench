@@ -11,7 +11,7 @@ import { execFileSync } from "child_process";
 import { existsSync, readFileSync, mkdirSync, statSync } from "fs";
 import { join, basename, dirname } from "path";
 import os from "os";
-import { resolveEntryPath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke-path.ts";
+import { resolveEntryPath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke/ke-path.ts";
 
 const KE_ROOT = process.env.KE_ROOT || join(os.homedir(), "vault", "ke");
 const KE_BIN = process.env.KE_BIN || join(os.homedir(), ".bun", "bin", "ke");
