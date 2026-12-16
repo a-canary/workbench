@@ -1,7 +1,7 @@
 // repos-9dg52: the ke_* tools wire ke-path's checks to the vault and the ke CLI. These tests drive each tool's
 // execute() against a temp vault and a stub ke binary; the pi modules are mocked, so plain `bun test` runs it.
 import { test, expect, mock } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readFileSync, existsSync, chmodSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readFileSync, existsSync, chmodSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -12,13 +12,15 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), "ke-tools-")));
 const outside = realpathSync(mkdtempSync(join(tmpdir(), "ke-tools-out-")));
 const argLog = join(outside, "ke-args.log");
 const keBin = join(outside, "ke-stub");
-writeFileSync(keBin, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${argLog}'\necho ok\n`);
+const failFlag = join(outside, "ke-fail");
+writeFileSync(keBin, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${argLog}'\nif [ -e '${failFlag}' ]; then echo boom >&2; exit 1; fi\necho ok\n`);
 chmodSync(keBin, 0o755);
 process.env.KE_ROOT = root;
 process.env.KE_BIN = keBin;
 
 const tools: Record<string, any> = {};
-const ext = (await import("./ke-tools.ts")).default;
+const mod = await import("./ke-tools.ts");
+const ext = mod.default;
 ext({ registerTool: (t: any) => { tools[t.name] = t; } } as any);
 const run = async (name: string, params: any) => (await tools[name].execute("id", params)).content[0].text as string;
 const lastArgs = () => readFileSync(argLog, "utf-8").trim().split("\n");
@@ -76,5 +78,36 @@ test("ke_search passes the query as one argument and validates it", async () => 
   expect(await run("ke_search", { query: "--full" })).toContain("must not start with -");
   for (const limit of [0, -1, 1.5, NaN, 1000]) {
     expect(await run("ke_search", { query: "x", limit })).toContain("limit must be");
+  }
+});
+
+test("ke_update: BOM frontmatter is kept, a missing updated: line is added, a bare note gets frontmatter", async () => {
+  writeFileSync(join(root, "notes", "bom.md"), "\uFEFF---\ntitle: \"Bom\"\ncreated: 2026-01-01\n---\nold\n");
+  expect(await run("ke_update", { id: "notes/bom", content: "fresh" })).toContain("Updated");
+  const bom = readFileSync(join(root, "notes", "bom.md"), "utf-8");
+  expect(bom.startsWith("---\ntitle: \"Bom\"\ncreated: 2026-01-01\nupdated: ")).toBe(true);
+  expect(bom).toContain("# Bom\n\nfresh");
+  writeFileSync(join(root, "notes", "bare.md"), "just text\n");
+  expect(await run("ke_update", { id: "notes/bare", content: "body" })).toContain("Updated");
+  expect(readFileSync(join(root, "notes", "bare.md"), "utf-8")).toMatch(/^---\nupdated: \d{4}-\d{2}-\d{2}\n---\n\n# bare\n\nbody/);
+});
+
+test("frontmatter round-trips awkward titles; only created/updated stay plain dates", () => {
+  for (const title of ['say "hi"', "`code`", "*star", "> quote", "2026-12-16", "a: b # c"]) {
+    const text = mod.formatFrontmatter({ title, created: "2026-12-16" });
+    expect(text).toContain(`title: ${JSON.stringify(title)}`);
+    expect(text).toContain("created: 2026-12-16\n");
+    expect(mod.parseFrontmatter(text + "body").data.title).toBe(title);
+  }
+});
+
+test("a failing ke is surfaced, not swallowed", async () => {
+  writeFileSync(failFlag, "");
+  try {
+    expect(await run("ke_search", { query: "x" })).toContain("boom");
+    expect(await run("ke_add", { topic: "notes", title: "Reindex Fails", content: "x" })).toContain("Warning: reindex failed: boom");
+    expect(await run("ke_update", { id: "notes/reindex-fails", content: "y" })).toContain("Warning: reindex failed: boom");
+  } finally {
+    rmSync(failFlag);
   }
 });

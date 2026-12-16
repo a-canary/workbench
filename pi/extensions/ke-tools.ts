@@ -33,7 +33,7 @@ function runKe(args: string[], timeoutMs = 60000): { success: boolean; output: s
 
 
 
-function parseFrontmatter(text: string): { data: Record<string, any>; body: string } {
+export function parseFrontmatter(text: string): { data: Record<string, any>; body: string } {
   const lines = text.split("\n");
   if (lines[0] !== "---") return { data: {}, body: text };
   let end = -1;
@@ -67,7 +67,9 @@ function parseFrontmatter(text: string): { data: Record<string, any>; body: stri
   return { data, body: lines.slice(end + 1).join("\n") };
 }
 
-function formatFrontmatter(data: Record<string, any>): string {
+const DATE_KEYS = new Set(["created", "updated"]);
+
+export function formatFrontmatter(data: Record<string, any>): string {
   let yaml = "---\n";
   for (const [key, val] of Object.entries(data)) {
     if (val === undefined || val === null || val === "") continue;
@@ -77,7 +79,8 @@ function formatFrontmatter(data: Record<string, any>): string {
       const s = String(val);
       // Dates stay plain (readers expect a date); every other scalar is written as a JSON string, which is valid YAML.
       // The old test quoted only on : # [ { and wrote values starting with ` * > " unquoted, which YAML cannot parse.
-      yaml += /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${key}: ${s}\n` : `${key}: ${JSON.stringify(s)}\n`;
+      // Only the date keys stay plain: a title that looks like a date must still load as a string.
+      yaml += DATE_KEYS.has(key) && /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${key}: ${s}\n` : `${key}: ${JSON.stringify(s)}\n`;
     }
   }
   return yaml + "---\n";
@@ -238,7 +241,8 @@ const keUpdateTool = defineTool({
     // Read existing
     let existing: string;
     try {
-      existing = readFileSync(absPath, "utf-8");
+      // A leading BOM would hide the frontmatter from both parsers; drop it.
+      existing = readFileSync(absPath, "utf-8").replace(/^\uFEFF/, "");
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error reading entry: ${e.message}` }] };
     }
