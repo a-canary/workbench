@@ -128,8 +128,9 @@ test("writeNewEntry refuses any existing path, a link included (no write-through
 });
 
 test("overwriteEntry rewrites a file but never follows a link at the entry name", () => {
-  overwriteEntry(join(wroot, "notes", "made.md"), "C");
-  expect(readFileSync(join(wroot, "notes", "made.md"), "utf-8")).toBe("C");
+  writeFileSync(join(wroot, "notes", "over.md"), "A");
+  overwriteEntry(join(wroot, "notes", "over.md"), "C");
+  expect(readFileSync(join(wroot, "notes", "over.md"), "utf-8")).toBe("C");
   expect(() => overwriteEntry(join(wroot, "notes", "linked.md"), "PWNED")).toThrow(/ELOOP/);
   expect(readFileSync(join(woutside, "existing.md"), "utf-8")).toBe("ORIGINAL");
 });

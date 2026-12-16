@@ -8,7 +8,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "child_process";
-import { existsSync, readFileSync, mkdirSync } from "fs";
+import { existsSync, readFileSync, mkdirSync, statSync } from "fs";
 import { join, basename, dirname } from "path";
 import os from "os";
 import { resolveEntryPath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke-path.ts";
@@ -102,12 +102,21 @@ function looksLikeFlag(v: string): boolean {
   return v.trim().startsWith("-");
 }
 
+// ke list globs `<topic>/**/*.md`, so path containment is not enough: braces or ** would reach outside it.
+// A topic is plain path segments that never start with a dot (no .., no dot dirs, no glob characters).
+export const TOPIC_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+
+// A FIFO or directory named x.md would hang or fail the synchronous read; only a regular file is an entry.
+function isEntryFile(p: string): boolean {
+  try { return statSync(p).isFile(); } catch { return false; }
+}
+
 // ── ke_search ──────────────────────────────────────────────────────────────
 
 const keSearchTool = defineTool({
   name: "ke_search",
   label: "KE Search",
-  description: "Semantic search across the Knowledge Engine vault. Returns ranked matches with scores, titles, summaries, and paths. Use --format yaml via the limit parameter for structured output.",
+  description: "Semantic search across the Knowledge Engine vault. Returns ranked matches with scores, titles, summaries, and paths.",
   parameters: Type.Object({
     query: Type.String({ description: "Search query string" }),
     limit: Type.Optional(Type.Number({ description: "Max results to return (default 10)" })),
@@ -219,7 +228,7 @@ const keUpdateTool = defineTool({
       return { content: [{ type: "text", text: `Error: ${e.message}` }] };
     }
 
-    if (!existsSync(absPath)) {
+    if (!isEntryFile(absPath)) {
       return {
         content: [{ type: "text", text: `Error: entry not found for id "${params.id}". Searched at: ${absPath}` }],
         details: { success: false, id: params.id },
@@ -238,7 +247,13 @@ const keUpdateTool = defineTool({
 
     // Update timestamp; the rest of the frontmatter is kept as written.
     fm.updated = today();
-    const head = touchFrontmatter(existing, fm.updated) ?? formatFrontmatter(fm);
+    const touched = touchFrontmatter(existing, fm.updated);
+    // A note that opens with --- but did not parse (CRLF, no newline after the closing ---) would lose its
+    // title, created and tags if rewritten from scratch; refuse instead.
+    if (touched === null && existing.startsWith("---")) {
+      return { content: [{ type: "text", text: `Error: could not parse the frontmatter of ${params.id}; not rewriting it` }] };
+    }
+    const head = touched ?? formatFrontmatter(fm);
 
     // Rebuild content
     const body = `# ${fm.title || basename(absPath, ".md")}\n\n${params.content}\n`;
@@ -277,7 +292,7 @@ const keGetTool = defineTool({
       return { content: [{ type: "text", text: `Error: ${e.message}` }] };
     }
 
-    if (!existsSync(absPath)) {
+    if (!isEntryFile(absPath)) {
       return {
         content: [{ type: "text", text: `Error: entry not found for id "${params.id}". Searched at: ${absPath}` }],
         details: { success: false, id: params.id },
@@ -311,7 +326,7 @@ const keListTool = defineTool({
     if (topic) {
       // ke list globs `<topic>/**/*.md` from the vault root, so an unchecked topic lists files outside it.
       try {
-        if (looksLikeFlag(topic)) throw new Error("topic must not start with -");
+        if (!TOPIC_RE.test(topic)) throw new Error("topic must be plain path segments (letters, digits, _ . -), not starting with . or -");
         resolveTopicDir(topic, KE_ROOT);
       } catch (e: any) {
         return { content: [{ type: "text", text: `Error: ${e.message}` }] };

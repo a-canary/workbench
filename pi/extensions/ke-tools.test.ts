@@ -1,0 +1,80 @@
+// repos-9dg52: the ke_* tools wire ke-path's checks to the vault and the ke CLI. These tests drive each tool's
+// execute() against a temp vault and a stub ke binary; the pi modules are mocked, so plain `bun test` runs it.
+import { test, expect, mock } from "bun:test";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readFileSync, existsSync, chmodSync } from "fs";
+import { join } from "path";
+import { tmpdir } from "os";
+
+mock.module("@earendil-works/pi-ai", () => ({ Type: new Proxy({}, { get: () => () => ({}) }) }));
+mock.module("@earendil-works/pi-coding-agent", () => ({ defineTool: (t: any) => t }));
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ke-tools-")));
+const outside = realpathSync(mkdtempSync(join(tmpdir(), "ke-tools-out-")));
+const argLog = join(outside, "ke-args.log");
+const keBin = join(outside, "ke-stub");
+writeFileSync(keBin, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${argLog}'\necho ok\n`);
+chmodSync(keBin, 0o755);
+process.env.KE_ROOT = root;
+process.env.KE_BIN = keBin;
+
+const tools: Record<string, any> = {};
+const ext = (await import("./ke-tools.ts")).default;
+ext({ registerTool: (t: any) => { tools[t.name] = t; } } as any);
+const run = async (name: string, params: any) => (await tools[name].execute("id", params)).content[0].text as string;
+const lastArgs = () => readFileSync(argLog, "utf-8").trim().split("\n");
+
+mkdirSync(join(root, "notes"), { recursive: true });
+mkdirSync(join(root, ".git"), { recursive: true });
+writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+test("ke_add writes a new entry inside the vault and refuses a duplicate", async () => {
+  expect(await run("ke_add", { topic: "notes", title: "First Note", content: "body" })).toContain("Added: notes/first-note.md");
+  expect(readFileSync(join(root, "notes", "first-note.md"), "utf-8")).toContain("body");
+  expect(await run("ke_add", { topic: "notes", title: "First Note", content: "again" })).toContain("already exists");
+});
+
+test("ke_add refuses an empty slug, an escaping topic, and a planted link", async () => {
+  expect(await run("ke_add", { topic: "notes", title: "!!!", content: "x" })).toContain("at least one letter");
+  expect(await run("ke_add", { topic: "../out", title: "x", content: "x" })).toContain("outside the KE vault");
+  expect(await run("ke_add", { topic: ".git", title: "hooks", content: "x" })).toContain("not a KE entry");
+  symlinkSync(join(outside, "pwned.md"), join(root, "notes", "trap.md"));
+  expect(await run("ke_add", { topic: "notes", title: "trap", content: "PWNED" })).toContain("symlink");
+  expect(existsSync(join(outside, "pwned.md"))).toBe(false);
+});
+
+test("ke_update keeps frontmatter, refuses non-entries and unparsed frontmatter", async () => {
+  expect(await run("ke_update", { id: "notes/first-note", content: "new body" })).toContain("Updated: notes/first-note.md");
+  const text = readFileSync(join(root, "notes", "first-note.md"), "utf-8");
+  expect(text).toContain('title: "First Note"');
+  expect(text).toContain("new body");
+  expect(await run("ke_update", { id: join(root, ".git", "HEAD"), content: "x" })).toContain("not a KE entry");
+  expect(readFileSync(join(root, ".git", "HEAD"), "utf-8")).toBe("ref: refs/heads/main\n");
+  expect(await run("ke_update", { id: "/etc/passwd", content: "x" })).toContain("outside the KE vault");
+  writeFileSync(join(root, "notes", "crlf.md"), "---\r\ntitle: keep\r\n---\r\nbody\r\n");
+  expect(await run("ke_update", { id: "notes/crlf.md", content: "x" })).toContain("could not parse");
+  expect(readFileSync(join(root, "notes", "crlf.md"), "utf-8")).toContain("title: keep");
+  mkdirSync(join(root, "notes", "dir.md"));
+  expect(await run("ke_update", { id: "notes/dir.md", content: "x" })).toContain("not found");
+});
+
+test("ke_get reads an entry and refuses paths outside the vault", async () => {
+  expect(await run("ke_get", { id: "first-note" })).toContain("new body");
+  expect(await run("ke_get", { id: "../../etc/passwd" })).toContain("outside the KE vault");
+});
+
+test("ke_list passes a plain topic and refuses globs, dot dirs and flags", async () => {
+  await run("ke_list", { topic: "notes" });
+  expect(lastArgs().slice(-2)).toEqual(["list", "notes"]);
+  for (const bad of ["{..,notes}", "**", "../x", ".git", "--help", "notes/*"]) {
+    expect(await run("ke_list", { topic: bad })).toContain("Error");
+  }
+});
+
+test("ke_search passes the query as one argument and validates it", async () => {
+  await run("ke_search", { query: "two words", limit: 3 });
+  expect(lastArgs().slice(-4)).toEqual(["search", "two words", "--limit", "3"]);
+  expect(await run("ke_search", { query: "--full" })).toContain("must not start with -");
+  for (const limit of [0, -1, 1.5, NaN, 1000]) {
+    expect(await run("ke_search", { query: "x", limit })).toContain("limit must be");
+  }
+});
