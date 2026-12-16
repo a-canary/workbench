@@ -79,12 +79,7 @@ apply_manifest() {
     local ext_dest=$(jq -r '.components["pi-extensions"].dest' "$manifest")
     ext_dest=$(eval echo "$ext_dest")
     if [[ -d "$ext_src" ]]; then
-        run mkdir -p "$ext_dest"
-        # pi loads every top-level .ts here as an extension: tests must not land there, helpers go in subfolders.
-        local f
-        run cp -rf "$ext_src"/ke "$ext_dest/"
-        for f in "$ext_src"/*.ts; do [[ $f == *.test.ts ]] || run cp -f "$f" "$ext_dest/"; done
-        run cp -f "$ext_src"/*.json "$ext_dest/" 2>/dev/null || true
+        run "$WORKBENCH_DIR/bin/install-pi-extensions" "$ext_src" "$ext_dest"
         log "deployed pi-extensions to $ext_dest"
     fi
 

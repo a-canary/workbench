@@ -1,0 +1,27 @@
+#!/bin/bash
+# install-pi-extensions SRC DEST [BACKUP_SUFFIX]: the one copy step every deploy
+# path uses (deploy-stable.sh, nightly/daily-sweep.sh, bootstrap.sh). repos-0b6il.
+# pi loads every top-level .ts in DEST as an extension, so only extensions go
+# there: tests are skipped, and helpers live in subfolders (ke/, lib/), which
+# pi does not load. fixtures/ is test data and stays behind.
+# With BACKUP_SUFFIX, a DEST file that differs is kept as <file><suffix> first.
+set -euo pipefail
+shopt -s nullglob
+src=$1 dest=$2 bak=${3:-}
+
+put() {
+    if [[ -n $bak && -e $2 ]] && ! cmp -s "$1" "$2"; then cp -p "$2" "$2$bak"; fi
+    cp -f "$1" "$2"
+}
+
+mkdir -p "$dest"
+# Retired top-level helpers. pi cannot load them, so a stale copy from an
+# older deploy keeps breaking startup. dispatch-window-check.ts moved to lib/.
+rm -f "$dest/dispatch-window-check.ts"
+# ponytail: one folder level (ke/, lib/ are flat); recurse if a helper folder nests.
+for d in "$src"/*/; do
+    n=$(basename "$d"); [[ $n == fixtures ]] && continue
+    mkdir -p "$dest/$n"
+    for f in "$d"*; do [[ -f $f ]] && put "$f" "$dest/$n/${f##*/}"; done
+done
+for f in "$src"/*.ts "$src"/*.json; do [[ $f == *.test.ts ]] || put "$f" "$dest/${f##*/}"; done
