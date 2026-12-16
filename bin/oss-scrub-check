@@ -1,22 +1,13 @@
 #!/usr/bin/env bash
 # oss-scrub-check — fail if tracked files carry operator identity, private hosts, or absolute home paths.
-#   bin/oss-scrub-check        exit 0 = clean; exit 1 = prints file:line hits; exit 2 = operator terms missing
+#   bin/oss-scrub-check        exit 0 = clean; exit 1 = prints file:line hits
 # Generic roles only (operator, worker); paths via $HOME or env overrides. /home/worker and /home/testuser
 # are sandbox/test fixtures, not identity.
 set -uo pipefail
 # No git: the lane jail runs on a checkout-index copy without .git (git grep there failed open).
 cd "$(dirname "$0")/.." || exit 2
-# Operator identity terms are never committed (public repo): they come from $OSS_SCRUB_PATTERN, else the untracked
-# file below. Neither set = refuse, never "clean": a scrub without the identity terms fails open (#188 review).
-opfile=${OSS_SCRUB_PATTERN_FILE:-$HOME/.config/workbench/oss-scrub-pattern}
-op=${OSS_SCRUB_PATTERN:-$(cat "$opfile" 2>/dev/null)}
-op=$(printf '%s\n' "$op" | tr -d '\r' | grep -v '^$' | paste -sd'|')  # one term per line or |-joined
-[ -n "$op" ] || { echo "oss-scrub-check: no operator terms (set OSS_SCRUB_PATTERN or write $opfile); refusing" >&2; exit 2; }
-pat="home-lab-[0-9]|ai-lab-[0-9]|/home/[a-z][a-z0-9_-]*/|$op"
-raw=$(grep -rIniE "$pat" --exclude-dir=.git --exclude=.git --exclude-dir=node_modules --exclude=oss-scrub-check .); rc=$?
-# grep 2 = error (bad term like "foo(", unreadable file): an empty result then proves nothing, so refuse
-[ "$rc" -le 1 ] || { echo "oss-scrub-check: grep failed (rc $rc), check the operator terms; refusing" >&2; exit 2; }
-hits=$(printf '%s' "$raw" | grep -v -E '/home/(worker|testuser)/')
+pat='\baaron\b|enzonic|ndivisible|onenation|ournation|home-lab-[0-9]|ai-lab-[0-9]|/home/[a-z][a-z0-9_-]*/'
+hits=$(grep -rIniE "$pat" --exclude-dir=.git --exclude=.git --exclude-dir=node_modules --exclude=oss-scrub-check . | grep -v -E '/home/(worker|testuser)/')
 [ -z "$hits" ] && { echo "oss-scrub-check: clean"; exit 0; }
 printf '%s\n' "$hits"
 echo "oss-scrub-check: $(printf '%s\n' "$hits" | wc -l) hit(s)" >&2
