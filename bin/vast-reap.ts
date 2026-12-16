@@ -108,8 +108,8 @@ function listInstances(bin: string): Instance[] {
 }
 
 function gpuUtil(v: Instance["gpu_util"]): number | null {
-  if (v === null || v === undefined || v === "") return null;
-  const n = Number(v);
+  // a finite number or a plain decimal string only: Number() reads false, [] and " " as 0, i.e. idle (repos-a5tzm)
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\s*\d+(\.\d+)?\s*$/.test(v) ? Number(v) : NaN;
   return Number.isFinite(n) ? n : null;
 }
 
