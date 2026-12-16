@@ -8,10 +8,10 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
+import { existsSync, readFileSync, mkdirSync } from "fs";
 import { join, basename, dirname } from "path";
 import os from "os";
-import { resolveEntryPath, resolveWriteTarget } from "./ke-path.ts";
+import { resolveEntryPath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke-path.ts";
 
 const KE_ROOT = process.env.KE_ROOT || join(os.homedir(), "vault", "ke");
 const KE_BIN = process.env.KE_BIN || join(os.homedir(), ".bun", "bin", "ke");
@@ -97,15 +97,9 @@ function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function slugify(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-}
-
-function entrySummary(absPath: string, data: Record<string, any>, body: string): string {
-  const title = data.title || basename(absPath, ".md");
-  const tags = Array.isArray(data.tags) ? ` #${data.tags.join(" #")}` : "";
-  const updated = data.updated || data.created || "";
-  return `${basename(absPath)}  ${title}${tags}${updated ? `  [${updated}]` : ""}`;
+// ke has no `--`; it strips any argv element that starts with "--" as a flag, so refuse a value shaped like one.
+function looksLikeFlag(v: string): boolean {
+  return v.trim().startsWith("-");
 }
 
 // ── ke_search ──────────────────────────────────────────────────────────────
@@ -120,6 +114,8 @@ const keSearchTool = defineTool({
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
     const limit = params.limit ?? 10;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return { content: [{ type: "text", text: "Error: limit must be a whole number from 1 to 100" }] };
+    if (looksLikeFlag(params.query)) return { content: [{ type: "text", text: "Error: query must not start with -" }] };
     const result = runKe(["search", params.query, "--limit", String(limit)]);
     return {
       content: [{ type: "text", text: result.output }],
@@ -146,6 +142,7 @@ const keAddTool = defineTool({
     if (!params.title?.trim()) return { content: [{ type: "text", text: "Error: title is required" }] };
 
     const slug = slugify(params.title);
+    if (!slug) return { content: [{ type: "text", text: "Error: title needs at least one letter or digit" }] };
     const topicDir = params.topic.trim();
     let targetPath: string;
     try {
@@ -188,7 +185,7 @@ const keAddTool = defineTool({
     const body = `# ${params.title}\n\n${params.content}\n`;
     const fullContent = formatFrontmatter(fm) + "\n" + body;
     try {
-      writeFileSync(targetPath, fullContent, "utf-8");
+      writeNewEntry(targetPath, fullContent);
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error writing file: ${e.message}` }] };
     }
@@ -247,7 +244,7 @@ const keUpdateTool = defineTool({
     const body = `# ${fm.title || basename(absPath, ".md")}\n\n${params.content}\n`;
     const fullContent = head + "\n" + body;
     try {
-      writeFileSync(absPath, fullContent, "utf-8");
+      overwriteEntry(absPath, fullContent);
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error writing updated entry: ${e.message}` }] };
     }
@@ -310,7 +307,17 @@ const keListTool = defineTool({
     topic: Type.Optional(Type.String({ description: "Optional topic directory to filter by (e.g. 'fixes', 'decisions')" })),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const args = params.topic ? ["list", params.topic] : ["list"];
+    const topic = params.topic?.trim();
+    if (topic) {
+      // ke list globs `<topic>/**/*.md` from the vault root, so an unchecked topic lists files outside it.
+      try {
+        if (looksLikeFlag(topic)) throw new Error("topic must not start with -");
+        resolveTopicDir(topic, KE_ROOT);
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+      }
+    }
+    const args = topic ? ["list", topic] : ["list"];
     const result = runKe(args, 30000);
     return {
       content: [{ type: "text", text: result.output }],

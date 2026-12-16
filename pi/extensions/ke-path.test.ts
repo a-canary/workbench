@@ -1,11 +1,10 @@
 // repos-9dg52: a ke tool id or topic must never resolve outside the KE vault (defend-attack on workbench #179).
 // ke-path.ts holds the pure path logic (no pi imports) so this test runs under plain `bun test`.
-// Claude-Edit: a
 import { test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { resolveEntryPath, resolveTopicDir, resolveWriteTarget } from "./ke-path.ts";
+import { resolveEntryPath, resolveTopicDir, resolveWriteTarget, slugify, writeNewEntry, overwriteEntry } from "./ke-path.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "ke-path-")));
 mkdirSync(join(root, "topics"), { recursive: true });
@@ -95,8 +94,42 @@ test("a directory sitting at the entry name is refused", () => {
 // be steered out of the vault by a symlink planted at the entry name.
 for (const bad of ["notes/linked", "notes/dangling"]) {
   test(`resolveEntryPath ${bad} cannot be steered outside the vault`, () => {
-    let p: string | null = null;
-    try { p = resolveEntryPath(bad, wroot); } catch { /* refused: good */ }
-    if (p !== null) expect(p.startsWith(wroot + "/")).toBe(true);
+    expect(() => resolveEntryPath(bad, wroot)).toThrow(/outside the KE vault/);
   });
 }
+
+// An absolute id skipped the .md rule: ke_update could overwrite .git/HEAD or a hook inside the vault.
+const groot = realpathSync(mkdtempSync(join(tmpdir(), "ke-git-")));
+mkdirSync(join(groot, ".git", "hooks"), { recursive: true });
+writeFileSync(join(groot, ".git", "HEAD"), "ref: x");
+writeFileSync(join(groot, ".git", "hooks", "pre-commit.md"), "x");
+writeFileSync(join(groot, "README"), "x");
+for (const bad of [join(groot, ".git/HEAD"), join(groot, ".git/hooks/pre-commit.md"), join(groot, "README"), ".git/hooks/pre-commit.md", ".git/hooks/pre-commit"]) {
+  test(`non-entry ${bad} is refused`, () => {
+    expect(() => resolveEntryPath(bad, groot)).toThrow(/not a KE entry/);
+  });
+}
+
+test("a write into a dot dir is refused", () => {
+  expect(() => resolveWriteTarget(".git/hooks/x", groot)).toThrow(/not a KE entry/);
+});
+
+test("a title with no letters or digits slugs to empty, which ke_add refuses", () => {
+  expect(slugify("!!! ???")).toBe("");
+  expect(slugify(" Hello, World ")).toBe("hello-world");
+});
+
+test("writeNewEntry refuses any existing path, a link included (no write-through race)", () => {
+  writeNewEntry(join(wroot, "notes", "made.md"), "A");
+  expect(readFileSync(join(wroot, "notes", "made.md"), "utf-8")).toBe("A");
+  expect(() => writeNewEntry(join(wroot, "notes", "made.md"), "B")).toThrow(/EEXIST/);
+  expect(() => writeNewEntry(join(wroot, "notes", "dangling.md"), "PWNED")).toThrow(/EEXIST/);
+  expect(() => readFileSync(join(woutside, "pwned.md"))).toThrow();
+});
+
+test("overwriteEntry rewrites a file but never follows a link at the entry name", () => {
+  overwriteEntry(join(wroot, "notes", "made.md"), "C");
+  expect(readFileSync(join(wroot, "notes", "made.md"), "utf-8")).toBe("C");
+  expect(() => overwriteEntry(join(wroot, "notes", "linked.md"), "PWNED")).toThrow(/ELOOP/);
+  expect(readFileSync(join(woutside, "existing.md"), "utf-8")).toBe("ORIGINAL");
+});

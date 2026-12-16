@@ -1,5 +1,5 @@
-import { realpathSync, lstatSync, readdirSync, statSync } from "fs";
-import { join, resolve, isAbsolute, sep } from "path";
+import { realpathSync, lstatSync, readdirSync, openSync, closeSync, writeFileSync, constants } from "fs";
+import { join, resolve, isAbsolute, sep, relative } from "path";
 
 /**
  * Resolve a KE entry id to an absolute path inside the vault.
@@ -7,25 +7,48 @@ import { join, resolve, isAbsolute, sep } from "path";
  * Throws if the resolved path would escape the vault root.
  */
 export function resolveEntryPath(id: string, root: string): string {
-  let p = id.trim();
-  if (isAbsolute(p)) {
-    return contain(p, root);
-  }
+  return entryOnly(resolveAnyPath(id.trim(), root), root);
+}
+
+function resolveAnyPath(p: string, root: string): string {
+  if (isAbsolute(p)) return contain(p, root);
   // Already has .md extension? Use as-is relative to root
-  if (p.endsWith(".md")) {
-    return contain(join(root, p), root);
-  }
+  if (p.endsWith(".md")) return contain(join(root, p), root);
   // Has a slash → topic/slug, add .md
-  if (p.includes("/")) {
-    return contain(join(root, `${p}.md`), root);
+  if (p.includes("/")) return contain(join(root, `${p}.md`), root);
+  // Bare slug: try to find it anywhere in the vault; default: put in "notes/" topic
+  return contain(findEntryBySlug(p, root) ?? join(root, `notes/${p}.md`), root);
+}
+
+/**
+ * An entry is a .md file that is not under a dot path (.git, .obsidian).
+ * Absolute ids skipped the .md rule, so ke_update could overwrite .git/HEAD or a hook.
+ */
+function entryOnly(p: string, root: string): string {
+  const rel = relative(realpathSync(root), p);
+  if (!p.toLowerCase().endsWith(".md") || rel.split(sep).some((s) => s.startsWith("."))) {
+    throw new Error(`ke: ${p} is not a KE entry (a .md file outside dot dirs)`);
   }
-  // Bare slug: try to find it anywhere in the vault
-  const found = findEntryBySlug(p, root);
-  if (found) {
-    return contain(found, root);
-  }
-  // Default: put in "notes/" topic
-  return contain(join(root, `notes/${p}.md`), root);
+  return p;
+}
+
+export function slugify(title: string): string {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+}
+
+/** Create a new entry; "wx" fails on anything already at the path, a link planted after the check included. */
+export function writeNewEntry(p: string, text: string): void {
+  writeFileSync(p, text, { encoding: "utf-8", flag: "wx" });
+}
+
+/**
+ * Overwrite an existing entry without following a link at the entry name, even one planted after the check.
+ * ponytail: O_NOFOLLOW guards the last component only; a parent dir swapped for a link between check and
+ * open is not caught. Use openat-style dir fds if agents ever race the vault.
+ */
+export function overwriteEntry(p: string, text: string): void {
+  const fd = openSync(p, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW);
+  try { writeFileSync(fd, text, "utf-8"); } finally { closeSync(fd); }
 }
 
 /**
@@ -99,7 +122,7 @@ export function resolveWriteTarget(p: string, root: string): string {
     throw new Error(`ke: ${target} is not a regular file`);
   }
 
-  return contain(target, root);
+  return entryOnly(contain(target, root), root);
 }
 
 /**
