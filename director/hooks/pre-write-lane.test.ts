@@ -752,7 +752,7 @@ test("an unresolvable $VAR target says how to rewrite it before owner approval",
   expect(r.code).toBe(2);
   const fix = r.stderr.indexOf("spell the path out literally, or assign it once as VAR=/abs/path");
   expect(fix).toBeGreaterThan(-1);
-  expect(fix).toBeLessThan(r.stderr.indexOf("owner's ok"));
+  expect(fix).toBeLessThan(r.stderr.indexOf("ask the owner"));
 });
 
 test("a relative target against an out-of-lane base says to give an absolute path first", () => {
@@ -760,5 +760,5 @@ test("a relative target against an out-of-lane base says to give an absolute pat
   expect(r.code).toBe(2);
   const fix = r.stderr.indexOf("rewrite it as an absolute path");
   expect(fix).toBeGreaterThan(-1);
-  expect(fix).toBeLessThan(r.stderr.indexOf("owner's ok"));
+  expect(fix).toBeLessThan(r.stderr.indexOf("ask the owner"));
 });
