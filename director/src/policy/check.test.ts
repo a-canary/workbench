@@ -124,7 +124,7 @@ test("the block message says to write in the lane or ask the owner, never to sel
   expect(v.ok).toBe(false);
   expect(v.reason).toMatch(/Write inside your lane instead \(an absolute path\)/);
   expect(v.reason).toMatch(/ask the owner via a \/decide card/);
-  expect(v.reason).toMatch(/Only the owner records lane-approve; do not record it yourself/);
+  expect(v.reason).toMatch(/Never approve yourself: record lane-approve only after the owner answers ok, citing that card/);
   expect(v.reason).not.toMatch(/then record it yourself|kind=note|owner ok: /);
 });
 

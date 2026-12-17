@@ -388,7 +388,7 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
 function allowlistHint(): string {
   // Owner ruling repos-0q9n8 A (2026-12-17): the agent asks; it never self-approves.
   return 'Write inside your lane instead (an absolute path), or ask the owner via a /decide card for the narrowest prefix ' +
-    'the work needs. Only the owner records lane-approve; do not record it yourself.';
+    'the work needs. Never approve yourself: record lane-approve only after the owner answers ok, citing that card.';
 }
 
 // --- CLI: the merge-gate / diff-review entry point.
