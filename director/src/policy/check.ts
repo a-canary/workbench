@@ -355,9 +355,10 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
 }
 
 function allowlistHint(): string {
-  // Owner ruling 2026-12-15 (Orca item 4): the agent records the owner's plain-words ok itself, citing where it came from.
-  return 'To unlock, get the owner\'s ok in plain words (an Orca item, a /decide card, a chat reply), ' +
-    'then record it yourself: ledger event kind=note, payload "lane-approve <prefix> (owner ok: <where the ok came from>)".';
+  // Owner ruling repos-0q9n8 A (2026-12-17): the agent asks; it never self-approves. Item 4 (2026-12-15) still holds:
+  // once the owner answers ok, the agent records it citing that answer (the owner never types ledger commands).
+  return 'Write inside your lane instead (an absolute path), or ask the owner via a /decide card for the narrowest prefix ' +
+    'the work needs. Never approve yourself: record lane-approve only after the owner answers ok, citing that card.';
 }
 
 // --- CLI: the merge-gate / diff-review entry point.
