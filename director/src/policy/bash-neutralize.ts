@@ -296,6 +296,21 @@ function unwrap(name: string | null, args: Word[]): { name: string | null; args:
   return { name, args: args.slice(k) };
 }
 
+// A newline right after one of these continues the same list.
+const CONTINUES = new Set(["&&", "||", "|", "|&"]);
+
+/** The op that ends the and-or list starting at `from` ("" at the end of s). */
+function listEnd(toks: Tok[], from: number): string {
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.kind !== "op" || t.depth !== 0 || t.start < from) continue;
+    const prev = toks[k - 1];
+    if (t.op === ";" || t.op === "&") return t.op;
+    if (t.op === "\n" && !(prev?.kind === "op" && CONTINUES.has(prev.op))) return t.op;
+  }
+  return "";
+}
+
 function commands(toks: Tok[]): Cmd[] {
   const out: Cmd[] = [];
   let compound = 0;
@@ -314,7 +329,11 @@ function commands(toks: Tok[]): Cmd[] {
   };
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
-    if (t.kind === "op") { flush(t.op); continue; }
+    if (t.kind === "op") {
+      if (t.op === "\n" && !cur && CONTINUES.has(before)) continue; // `a &&⏎b` is one list
+      flush(t.op);
+      continue;
+    }
     if (!cur) cur = { assigns: [], args: [], name: null, eargs: [], bodies: [], hasRedir: false, before, after: "", depth: t.depth, compound, end: 0 };
     if (t.kind === "redir") {
       cur.hasRedir = true;
@@ -367,7 +386,8 @@ const INERT = new Set(["echo", "printf", "bd", "gh", "grep", "egrep", "fgrep", "
 // Builtins that can assign a variable by a computed name, or run text later.
 const VAR_WRITERS = new Set(["declare", "typeset", "local", "readonly", "read", "mapfile", "readarray", "let", "getopts", "unset", "trap", "alias", "coproc", "compgen", "builtin", "command", "enable"]);
 const VAR_WRITER_WORD = new RegExp(`(^|[^A-Za-z0-9_-])(${[...VAR_WRITERS].join("|")})([^A-Za-z0-9_-]|$)`);
-const GH_CODE_SUBS = new Set(["alias", "extension", "ext"]);
+// config stores programs (browser, pager, editor) a later gh runs
+const GH_CODE_SUBS = new Set(["alias", "config", "extension", "ext"]);
 // Variables bash sets on its own (cd sets PWD, read sets REPLY, getopts OPTARG ...).
 const SHELL_SET = /^(PWD|OLDPWD|RANDOM|SRANDOM|SECONDS|LINENO|REPLY|OPTARG|OPTIND|OPTERR|PPID|UID|EUID|SHLVL|HOSTNAME|HOSTTYPE|MACHTYPE|OSTYPE|BASH[A-Z_]*|_|COLUMNS|LINES|PIPESTATUS|FUNCNAME|GROUPS|HISTCMD|HISTFILE|EPOCH[A-Z]*|COMP_[A-Z]*|DIRSTACK|MAILCHECK|HOME|PATH|CDPATH|SHELL|TMOUT)$/;
 // INERT commands that can write a file from stdin or prose (sort -o, uniq IN OUT,
@@ -509,6 +529,7 @@ function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: strin
     if (c.depth !== 0 || c.compound !== 0 || c.hasRedir || c.bodies.length) continue;
     if (["|", "|&", "&"].includes(c.after) || ["|", "|&"].includes(c.before)) continue;
     if (c.before === "||") continue;
+    if (listEnd(lx.toks, c.end) === "&") continue; // the whole list runs in a background subshell
     let until = s.length;
     if (c.before === "&&") {
       if (c.after !== "&&") continue;
@@ -547,6 +568,17 @@ function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: strin
     if (val !== undefined) edits.push({ start: m.index, end: m.index + m[0].length, text: val });
   }
   return edits;
+}
+
+// ssh's own options end at the host; the words after it are the remote command.
+const SSH_ARG_OPTS = /^-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]$/;
+function sshOpts(a: Word[]): Word[] {
+  const out: Word[] = [];
+  for (let k = 0; k < a.length && a[k].raw.startsWith("-"); k++) {
+    out.push(a[k]);
+    if (SSH_ARG_OPTS.test(a[k].raw)) k++; // its value is the next word
+  }
+  return out;
 }
 
 interface Level { offset: number; lx: Lexed; cmds: Cmd[] }
@@ -601,7 +633,7 @@ export function neutralize(s: string, home: string): string {
       const gsub = nm === "git" ? gitSub(a) : null;
       const gitRead = gsub !== null && GIT_NO_OUTPUT_OPT.has(gsub);
       if (NO_OUTPUT_OPTS.has(nm) || (nm === "git" && gitRead)) {
-        for (const w of a) {
+        for (const w of nm === "ssh" ? sshOpts(a) : a) {
           if (!w.quoted && !w.subst && /^-[A-Za-z][A-Za-z0-9_=,.:-]*$/.test(w.raw)) edits.push(at({ start: w.start, end: w.end, text: "-_" }));
         }
       }

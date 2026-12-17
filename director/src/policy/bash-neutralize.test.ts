@@ -67,6 +67,24 @@ test("grep/ps/git/ssh/journalctl option words go, also inside $( )", () => {
   expect(n("diff <(sort -o /etc/x a) b")).toBe("diff <(sort -o /etc/x a) b");
 });
 
+test("defense round 4: list continuation, background lists, gh config, ssh remote words", () => {
+  for (const s of [
+    // a newline after && || | continues the list: T is not set unconditionally
+    "cd ~/bin; false &&\nT=/tmp/a/\necho x > ${T}git",
+    "true ||\nT=/tmp/a/\necho x > ${T}git",
+    "x |\nT=/tmp/a/\necho x > ${T}git",
+    // an and-or list ending in & runs in a background subshell
+    "cd ~/bin; T=/tmp/a/ && : & echo x > ${T}git",
+    // gh config stores a program a later gh runs
+    'gh config set browser "sh -c \'echo > /etc/x\'"; gh browse',
+    // words after the ssh host are the remote command
+    "ssh localhost curl -o /etc/x u",
+    "ssh -p 22 -o BatchMode=yes localhost sort -o /etc/x f",
+  ]) expect(n(s)).toBe(s.startsWith("ssh -p") ? "ssh -_ 22 -_ BatchMode=yes localhost sort -o /etc/x f" : s);
+  // a newline that ends the list still ends it
+  expect(n("T=/tmp/a\necho > $T/x")).toBe("T=/tmp/a\necho > /tmp/a/x");
+});
+
 test("unsure shapes return the input", () => {
   for (const s of ['cat <<"E\\"OF"\nE"OF\necho > /etc/y\nE\\"OF', "cat <<\\EOF\nx\nEOF", "echo 'unterminated", "case a in a) x;; esac", "(( x > 1 ))", "cat <<EOF\nno end"]) expect(n(s)).toBe(s);
 });

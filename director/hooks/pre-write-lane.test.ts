@@ -666,6 +666,11 @@ test("safety: the neutralizer never unblocks a real out-of-lane write", () => {
     "diff <(sort -o /etc/x a) b",
     "grep x f > /etc/y",
     "find . -name a -exec curl -o /etc/x u \\;",
+    // defense round 4 (under the mistake-guard ruling)
+    "cd /etc; false &&\nT=/tmp/a/\necho x > ${T}passwd",
+    "cd /etc; T=/tmp/a/ && : & echo x > ${T}passwd",
+    'gh config set browser "sh -c \'echo > /etc/x\'"; gh browse',
+    "ssh localhost curl -o /etc/x u",
     // defense round 1
     "find . -maxdepth 0 -exec curl https://h/p + -o /etc/x \\;", // + ends -exec only after {}
     "find . -exec tee + /etc/x \\;",
