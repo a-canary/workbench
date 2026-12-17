@@ -667,6 +667,13 @@ test("safety: the neutralizer never unblocks a real out-of-lane write", () => {
     "grep x f > /etc/y",
     "find . -name a -exec curl -o /etc/x u \\;",
     // defense round 4 (under the mistake-guard ruling)
+    "mkdir -p /tmp/dx/a:; T=/tmp/dx/a:/../../..; echo x > $T/etc/x",
+    "T=/tmp/dx; x=`sh -c 'echo x >> $T/home/u/.bashrc'`",
+    'git --namespace log config core.fsmonitor "tee /etc/x"; git status',
+    "$(which cp) a /etc/x",
+    "`command -v mv` a /etc/x",
+    "${CP:-cp} a /etc/x",
+    "sort --o /etc/x in",
     "cd /etc; false &&\nT=/tmp/a/\necho x > ${T}passwd",
     "cd /etc; T=/tmp/a/ && : & echo x > ${T}passwd",
     'gh config set browser "sh -c \'echo > /etc/x\'"; gh browse',

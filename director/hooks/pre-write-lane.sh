@@ -94,12 +94,13 @@ case "$tool" in
       # Redirect tokens (`2>/e`, `>>x`, `2>&1`) are dropped first so `mv a b 2>/e`
       # still ends in `b`; `redir=` above gates the redirect targets themselves.
       # Regex layer: quoted decoys (echo "cp a ~/bin/x") fail closed — acceptable.
+      # A verb may also end a $( ), backtick or ${X:-verb} expansion.
       # The verb is a whole word followed by a blank: `cp.txt`, `cp-test`,
       # `ls -ln` and `x.mv` are not verbs, and a verb with no argument names no
       # destination.
       verbs="$(printf '%s' "$xcmd" \
         | sed -E 's/(^|[[:space:]])[0-9]*>>?[&|]?[[:space:]]*[^[:space:];|&<>]*//g' \
-        | grep -oE '(^|[^A-Za-z0-9_.-])(cp|mv|ln|rsync)["'"'"'\\]*([[:space:]][^;|&<>]*|$)' \
+        | grep -oE '(^|[^A-Za-z0-9_.-]|:-)(cp|mv|ln|rsync)["'"'"'\\)`}]*([[:space:]][^;|&<>]*|$)' \
         | awk '{ sub(/^[^A-Za-z]+/, ""); n = split($0, a, /[[:space:]]+/); if (a[n] == "") n--
                  if (n < 2) next
                  # -t is a target dir for cp/mv/ln only (rsync -t = preserve times):
@@ -149,8 +150,8 @@ case "$tool" in
             if (q != "") print $0; else emit(seg) }')" || segs="$xcmd" ;; esac
       # -o starts a word: the -o inside `wb-dash-o log` or `fix/x-o HEAD` is not a flag.
       outargs="$(printf '%s' "$segs" \
-        | grep -oE '(^|[^A-Za-z0-9_./~-])-o[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
-        | sed -E 's/^[^-]*-o[[:space:]]+["'"'"']?//')"
+        | grep -oE '(^|[^A-Za-z0-9_./~-]|[[:space:]]-)-o[[:space:]]+"?'"'"'?[^[:space:];|&<>"'"'"']+' \
+        | sed -E 's/^[^-]*-?-o[[:space:]]+["'"'"']?//')"
       # The base relative targets resolve against: the session cwd unless the
       # command can move this shell's cwd. The gate catches honest mistakes,
       # not a crafted command (an expansion such as `${X:-cd}` or `eval "$c"`

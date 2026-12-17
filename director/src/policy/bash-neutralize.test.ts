@@ -79,6 +79,10 @@ test("defense round 4: list continuation, background lists, gh config, ssh remot
     'gh config set browser "sh -c \'echo > /etc/x\'"; gh browse',
     // words after the ssh host are the remote command
     "ssh localhost curl -o /etc/x u",
+    // defense round 5: values the hook's capture would cut, backticks, git two-word options
+    "T=/tmp/a:/../..; echo x > $T/etc/x",
+    "T=/tmp/a; x=`sh -c 'echo > $T/y'`",
+    'git --namespace log config core.fsmonitor "tee /etc/x"; git status',
     "ssh -p 22 -o BatchMode=yes localhost sort -o /etc/x f",
   ]) expect(n(s)).toBe(s.startsWith("ssh -p") ? "ssh -_ 22 -_ BatchMode=yes localhost sort -o /etc/x f" : s);
   // a newline that ends the list still ends it

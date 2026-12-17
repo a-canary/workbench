@@ -415,6 +415,7 @@ const SHELLISH = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "busybox",
 const OUTPUT_OPT = /^(-o|-O|-D|--output[a-z-]*|--out[a-z-]*|--dir|--log-file|--file)$/;
 
 /** git's subcommand after global options; null on a -c other than user.name/user.email. */
+const GIT_FLAGS = new Set(["--no-pager", "--paginate", "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks", "--no-advice"]);
 function gitSub(args: Word[]): string | null {
   for (let k = 0; k < args.length; k++) {
     const v = args[k].value;
@@ -425,6 +426,8 @@ function gitSub(args: Word[]): string | null {
       continue;
     }
     if (v.startsWith("--exec-path") || v.startsWith("--config")) return null;
+    // a long option not known to stand alone may take the next word (--namespace X)
+    if (v.startsWith("--") && !v.includes("=") && !GIT_FLAGS.has(v)) return null;
     if (v.startsWith("-")) continue;
     return args[k].quoted ? null : v;
   }
@@ -505,7 +508,7 @@ function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: strin
   // variable: eval/source, the builtins that take a computed name (declare
   // "${n}=x", printf -v "$n", read "$n"), or a command word the lexer cannot
   // name (which could be any of them) end all expansion.
-  if (noVars) return edits;
+  if (noVars || s.includes("`")) return edits; // a backtick hides quoting the lexer does not track
   if (VAR_WRITER_WORD.test(masked)) return edits;
   if (/(^|[^A-Za-z0-9_-])(printf[^;&|\n]*\s-v|wait[^;&|\n]*\s-p)/.test(masked)) return edits;
   // Arithmetic contexts that can assign ($(( n = 1 )), x[n=0]=1, ${a[n=0]}, [[ 1 -eq n=0 ]],
@@ -548,7 +551,7 @@ function varEdits(s: string, masked: string, lx: Lexed, cmds: Cmd[], home: strin
       } else if (/^[A-Za-z0-9_./:@%+,=~-]+$/.test(rawVal)) {
         val = rawVal.startsWith("~/") ? home + rawVal.slice(1) : rawVal;
       } else continue;
-      if (!/^\/[A-Za-z0-9_./:@%+,=-]*$/.test(val)) continue;
+      if (!/^\/[A-Za-z0-9_./-]*$/.test(val)) continue; // the hook's target capture stops at :@%+,=
       values.set(name, { value: val, from: w.end, until });
     }
   }
