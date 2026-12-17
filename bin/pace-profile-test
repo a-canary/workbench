@@ -2,10 +2,13 @@
 # pace-profile-test — hermetic contract for bin/pace-profile <seat> (repos-kcyh6).
 # Haiku reads session transcripts (untrusted: fetched pages, tool output), so it gets NO tools. It prints lines and
 # the script acts on two shapes only, at a fixed priority it never takes from the model:
-#   efficiency: <title>        -> bd create --title "efficiency: <title>" --type task --labels agents-stack -p 3
+#   efficiency: <title>        -> bd create --title "efficiency: <title>" --type task --labels agents-stack -p 3,
+#                                  or, when an open efficiency: bead already cites the same session ids (a restated
+#                                  sink, reworded by Haiku), bd comments add <that bead> "efficiency: restated: <title>"
 #   promote: <bead id> <why>   -> bd comments add <id> "promote: <why>"   (id must match ^repos-[a-z0-9]+(\.[0-9]+)*$)
-# A title holding a word that starts with "-" is dropped. Anything else is ignored; at most 5 beads and 5 promote
-# comments (one per id) per run; title cut to 120 chars, why to 200. No sessions, or agent-profile failing: no model call, rc 0.
+# A title holding a word that starts with "-" is dropped. Anything else is ignored; at most 5 writes per run (5 beads,
+# or 5 promote/restated comments, one promote per id); title cut to 120 chars, why to 200. No sessions, or
+# agent-profile failing: no model call, rc 0.
 # One run at a time: flock on <PACE_PROFILE_SESSIONS>/.pace-profile.lock; a run that cannot take it exits 0 at once.
 # Seams: PACE_PROFILE_SESSIONS (dir searched for *.jsonl, default ~/.claude/projects), PACE_PROFILE_LOG,
 #        PACE_PROFILE_AGENT (default bin/agent-profile), PACE_PROFILE_REPOS (cwd for bd, default ~/repos); claude, bd on PATH.
@@ -54,9 +57,11 @@ check "2 MCP servers dropped" "$(grep -c '\[--strict-mcp-config\]' "$tmp/claude.
 check "2 no --mcp-config" "$(grep -c '\[--mcp-config\]' "$tmp/claude.argv")" 0
 check "2 model not run from the repos dir" "$(grep -cxF "$tmp/repos" "$tmp/claude.cwd")" 0
 check "2 haiku" "$(grep -c -- '--model haiku' "$tmp/claude.args")" 1
-check "2 bead filed at P3" "$(grep -cxF 'create --title efficiency: cache defend reviews per sha --type task --labels agents-stack -p 3' "$tmp/bd.calls")" 1
+filed="create --title efficiency: cache defend reviews per sha --description proposed by the stack pace profile, evidence in $tmp/log --type task --labels agents-stack -p 3"
+check "2 bead filed at P3" "$(grep -cxF "$filed" "$tmp/bd.calls")" 1
 check "2 promote comments" "$(grep -c '^comments add repos-' "$tmp/bd.calls")" 2
-check "2 only those calls" "$(wc -l <"$tmp/bd.calls")" 3
+check "2 the dedupe read is the only extra call" "$(grep -cxF 'list --status open --title-contains efficiency: --limit 0 --json' "$tmp/bd.calls")" 1
+check "2 only those calls" "$(wc -l <"$tmp/bd.calls")" 4
 
 # 3. injection in the reply: no other priority, no bad ids, no commands
 reset
@@ -68,9 +73,9 @@ promote: ../etc nope
   efficiency: indented ignored
 EOF
 run >/dev/null
-check "3 no P0 anywhere" "$(grep -c -- '-p 0' "$tmp/bd.calls" 2>/dev/null || echo 0)" 0
-check "3 a title with a -flag word is dropped" "$(grep -c '^create' "$tmp/bd.calls" 2>/dev/null || echo 0)" 0
-check "3 bad ids dropped" "$(grep -c '^comments' "$tmp/bd.calls" 2>/dev/null || echo 0)" 0
+check "3 no P0 anywhere" "$(grep -c -- '-p 0' "$tmp/bd.calls" 2>/dev/null || true)" 0
+check "3 a title with a -flag word is dropped" "$(grep -c '^create' "$tmp/bd.calls" 2>/dev/null || true)" 0
+check "3 bad ids dropped" "$(grep -c '^comments' "$tmp/bd.calls" 2>/dev/null || true)" 0
 
 # 4. at most 5 beads
 reset; for i in 1 2 3 4 5 6 7; do echo "efficiency: e$i"; done >"$tmp/reply"; run >/dev/null
@@ -116,6 +121,31 @@ printf '%s\n' "$*" >>"$T/bd.calls"; setsid sleep 4 </dev/null >/dev/null 2>&1 &
 EOF
 run >/dev/null; command mv "$tmp/claude.args" "$tmp/claude.args.1"; run >/dev/null
 check "9 lingering child does not hold the lock" "$(test -e "$tmp/claude.args" && echo called)" called
+# 10. one bead per finding, not one per run: a restated sink comments on the open bead citing the same sessions,
+#     and a sink over different sessions still files its own bead
+reset; command rm -f "$tmp/store"
+cat >"$tmp/fake/bd" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$T/bd.calls"
+case "$1" in
+list) jq -Rn '[inputs | split("\t") | {id: .[0], title: .[1]}]' <"$T/store" 2>/dev/null ;;
+create) printf '%s\t%s\n' "repos-n$(( $(wc -l <"$T/store" 2>/dev/null || echo 0) + 1 ))" "$3" >>"$T/store" ;;
+esac
+EOF
+chmod +x "$tmp/fake/bd"
+printf 'efficiency: hung time in 3c75e725 (443.3s)\n' >"$tmp/reply"; run >/dev/null
+check "10 a new sink files a bead" "$(grep -c '^create' "$tmp/bd.calls")" 1
+printf 'efficiency: hung stalls in 3c75e725 again\n' >"$tmp/reply"; run >/dev/null
+check "10 a restated sink files no second bead" "$(grep -c '^create' "$tmp/bd.calls")" 1
+check "10 the restatement lands on that bead" "$(grep -cxF 'comments add repos-n1 efficiency: restated: hung stalls in 3c75e725 again' "$tmp/bd.calls")" 1
+printf 'efficiency: tool latency in d9f41f1d (91.8s)\n' >"$tmp/reply"; run >/dev/null
+check "10 a different sink still files its own bead" "$(grep -c '^create' "$tmp/bd.calls")" 2
+# 11. a key cannot run past its own entry: "=" is stripped from a session-id-less title's key, so a title that only
+#     prefixes another one's does not comment onto a stranger's bead
+reset; printf 'repos-A\tefficiency: fix stuff\nrepos-B\tefficiency: fix=bug stuff\n' >"$tmp/store"
+printf 'efficiency: fix\n' >"$tmp/reply"; run >/dev/null
+check "11 a prefix of another key is its own finding" "$(grep -c '^create' "$tmp/bd.calls")" 1
+check "11 nothing commented onto a stranger" "$(grep -c '^comments' "$tmp/bd.calls")" 0
 
 [ $fails = 0 ] && echo "pace-profile-test: PASS" || echo "pace-profile-test: FAIL"
 exit $fails
