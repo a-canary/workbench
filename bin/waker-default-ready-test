@@ -24,19 +24,22 @@ mkdir -p "$tmp/bin" "$tmp/fakehm"
 # --- stub bd: serves $W/beads.json, filtered by --label and/or --assignee when given ---
 cat >"$tmp/bin/bd" <<'BDEOF'
 #!/bin/bash
-mode=""; label=""; assignee=""
+mode=""; label=""; assignee=""; status=""
 while [ $# -gt 0 ]; do
   case "$1" in
     ready|list|show) [ -z "$mode" ] && mode="$1" ;;
     --label|--assignee) arg="$1"; shift; val="$1"; [ "$arg" = --label ] && label="$val" || assignee="$val" ;;
+    --status) shift; status="$1" ;;
   esac
   shift
 done
+[ "$mode" = ready ] && status=open   # ready = open beads; a bead without "status" is open
 case "$mode" in
   show) echo '[{"id":"x","priority":1}]' ;;
   ready|list)
-    jq --arg l "$label" --arg a "$assignee" '
-      [.[] | select(($l == "" or .label == $l) and ($a == "" or .assignee == $a))]
+    jq --arg l "$label" --arg a "$assignee" --arg s "$status" '
+      [.[] | select(($l == "" or .label == $l) and ($a == "" or .assignee == $a)
+                    and ($s == "" or (.status // "open") == $s))]
     ' "$W/beads.json" 2>/dev/null ;;
   *) echo '[]' ;;
 esac
@@ -145,6 +148,26 @@ echo $? >"$W/rc"
 check "4 tick exit 0" "$(cat "$W/rc")" 0
 check "4 the default is the fake vault seat-ready.sh" "$(cat "$W/seat-ready-called" 2>/dev/null)" "called"
 has "4 the vault script's bead is nudged" "$W/out" "seat=ndv nudged bead=assignee-4"
+
+# --- case 5: a missing seat-ready.sh is logged, never a silent "nothing ready" ---
+world
+echo '[]' >"$W/beads.json"
+env -i HOME="$tmp/fakehm" W="$W" PATH="$tmp/bin:$PATH" \
+  WAKER_SEATS="$W/seats" WAKER_BUDGET="$W/budget" SEAT_READY_CMD="$tmp/no-such-seat-ready.sh" \
+  WAKER_METER_CMD="$tmp/bin/meter" WAKER_ALIVE_CMD="$tmp/bin/alive" \
+  WAKER_IDLE_CMD="$tmp/bin/idle" WAKER_NUDGE_CMD="$tmp/bin/nudge" WAKER_DRAIN_CMD="" \
+  "$waker" >"$W/out" 2>"$W/err"
+has "5 missing seat-ready.sh is logged" "$W/out" "waker: ready-cmd-missing $tmp/no-such-seat-ready.sh is not executable; no seat is offered work"
+
+# --- case 6: an in_progress bead assigned to the seat under another label holds it (busy, not offered more) ---
+world
+cat >"$W/beads.json" <<'EOF'
+[{"id":"held-6","label":"agent-stack","assignee":"ndv","status":"in_progress","updated_at":"2999-01-01T00:00:00Z"},
+ {"id":"next-6","label":"lead","assignee":"ndv"}]
+EOF
+tick
+has "6 assignee-held bead under another label: busy" "$W/out" "seat=ndv busy holds=held-6"
+check "6 nothing sent" "$(cat "$W/nudged" 2>/dev/null)" ""
 
 [ $fails = 0 ] && echo "waker-default-ready-test: PASS" || echo "waker-default-ready-test: FAIL"
 exit $fails

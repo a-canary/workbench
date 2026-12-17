@@ -17,33 +17,41 @@ ws_json=$(herdr workspace list 2>/dev/null)
 if [[ -z "$ws_json" ]]; then
     report_issue "Cannot reach herdr workspace list"
 else
+    # a parse failure or zero seats is an issue, never a quiet OK
+    if ! seats=$(echo "$ws_json" | jq -ce '.result.workspaces[]' 2>&1) || [[ -z "$seats" ]]; then
+        report_issue "herdr workspace list is unreadable or lists no seats"
+        seats=""
+    fi
     while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
         label=$(echo "$line" | jq -r '.label')
         status=$(echo "$line" | jq -r '.agent_status')
         case "$status" in
             idle|working|done) report_ok "$label: $status" ;;
             *) report_issue "$label: $status (unexpected)" ;;
         esac
-    done < <(echo "$ws_json" | jq -c '.result.workspaces[]')
+    done <<< "$seats"
 fi
 
 report_section "Blocked Beads"
-blocked=$(cd ~/repos && bd list --status blocked --limit 20 2>/dev/null)
-if [[ -z "$blocked" ]]; then
+if ! blocked=$(cd ~/repos && bd list --status blocked --limit 20 2>&1); then
+    report_issue "bd list --status blocked failed: ${blocked%%$'\n'*}"
+elif [[ -z "$blocked" || "$blocked" == "No issues found." ]]; then  # bd's own "none" answer
     report_ok "No blocked beads"
 else
     count=$(echo "$blocked" | grep -c '^●' || true)
     if [[ $count -gt 0 ]]; then
         report_issue "$count blocked beads:"
         echo "$blocked" | grep '^●' | head -10 | sed 's/^/    /'
-    else
-        report_ok "No blocked beads"
+    else  # never a quiet OK: output we cannot read is an issue, not "none"
+        report_issue "bd list --status blocked: unrecognised output: ${blocked%%$'\n'*}"
     fi
 fi
 
 report_section "In-Progress Beads (agents-stack)"
-inprog=$(cd ~/repos && bd list --status in_progress --limit 10 2>/dev/null)
-if [[ -n "$inprog" ]]; then
+if ! inprog=$(cd ~/repos && bd list --status in_progress --limit 10 2>&1); then
+    report_issue "bd list --status in_progress failed: ${inprog%%$'\n'*}"
+elif [[ -n "$inprog" ]]; then
     count=$(echo "$inprog" | grep -c '^◐' || true)
     if [[ $count -gt 0 ]]; then
         echo "  $count in progress:"

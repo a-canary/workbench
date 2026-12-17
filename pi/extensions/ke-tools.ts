@@ -8,9 +8,10 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "fs";
-import { join, basename, dirname, isAbsolute } from "path";
+import { existsSync, readFileSync, mkdirSync, statSync } from "fs";
+import { join, basename, dirname } from "path";
 import os from "os";
+import { resolveEntryPath, resolveUpdatePath, resolveWriteTarget, resolveTopicDir, slugify, writeNewEntry, overwriteEntry } from "./ke/ke-path.ts";
 
 const KE_ROOT = process.env.KE_ROOT || join(os.homedir(), "vault", "ke");
 const KE_BIN = process.env.KE_BIN || join(os.homedir(), ".bun", "bin", "ke");
@@ -30,44 +31,9 @@ function runKe(args: string[], timeoutMs = 60000): { success: boolean; output: s
   }
 }
 
-function resolveEntryPath(id: string): string {
-  // Accept: "topic/title.md", "topic/title", absolute path, or bare slug
-  let p = id.trim();
-  if (isAbsolute(p)) return p;
-  // Already has .md extension? Use as-is relative to KE_ROOT
-  if (p.endsWith(".md")) return join(KE_ROOT, p);
-  // Has a slash → topic/slug, add .md
-  if (p.includes("/")) return join(KE_ROOT, `${p}.md`);
-  // Bare slug: try to find it anywhere in the vault
-  try {
-    const found = findEntryBySlug(p);
-    if (found) return found;
-  } catch { /* fall through */ }
-  // Default: put in "notes/" topic
-  return join(KE_ROOT, `notes/${p}.md`);
-}
 
-function findEntryBySlug(slug: string): string | null {
-  const target = `${slug}.md`;
-  function walk(dir: string): string | null {
-    try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "_index") continue;
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          const r = walk(full);
-          if (r) return r;
-        } else if (entry.isFile() && entry.name === target) {
-          return full;
-        }
-      }
-    } catch { /* skip unreadable dirs */ }
-    return null;
-  }
-  return walk(KE_ROOT);
-}
 
-function parseFrontmatter(text: string): { data: Record<string, any>; body: string } {
+export function parseFrontmatter(text: string): { data: Record<string, any>; body: string } {
   const lines = text.split("\n");
   if (lines[0] !== "---") return { data: {}, body: text };
   let end = -1;
@@ -101,7 +67,9 @@ function parseFrontmatter(text: string): { data: Record<string, any>; body: stri
   return { data, body: lines.slice(end + 1).join("\n") };
 }
 
-function formatFrontmatter(data: Record<string, any>): string {
+const DATE_KEYS = new Set(["created", "updated"]);
+
+export function formatFrontmatter(data: Record<string, any>): string {
   let yaml = "---\n";
   for (const [key, val] of Object.entries(data)) {
     if (val === undefined || val === null || val === "") continue;
@@ -111,7 +79,8 @@ function formatFrontmatter(data: Record<string, any>): string {
       const s = String(val);
       // Dates stay plain (readers expect a date); every other scalar is written as a JSON string, which is valid YAML.
       // The old test quoted only on : # [ { and wrote values starting with ` * > " unquoted, which YAML cannot parse.
-      yaml += /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${key}: ${s}\n` : `${key}: ${JSON.stringify(s)}\n`;
+      // Only the date keys stay plain: a title that looks like a date must still load as a string.
+      yaml += DATE_KEYS.has(key) && /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${key}: ${s}\n` : `${key}: ${JSON.stringify(s)}\n`;
     }
   }
   return yaml + "---\n";
@@ -131,15 +100,18 @@ function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function slugify(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+// ke has no `--`; it strips any argv element that starts with "--" as a flag, so refuse a value shaped like one.
+function looksLikeFlag(v: string): boolean {
+  return v.trim().startsWith("-");
 }
 
-function entrySummary(absPath: string, data: Record<string, any>, body: string): string {
-  const title = data.title || basename(absPath, ".md");
-  const tags = Array.isArray(data.tags) ? ` #${data.tags.join(" #")}` : "";
-  const updated = data.updated || data.created || "";
-  return `${basename(absPath)}  ${title}${tags}${updated ? `  [${updated}]` : ""}`;
+// ke list globs `<topic>/**/*.md`, so path containment is not enough: braces or ** would reach outside it.
+// A topic is plain path segments that never start with a dot (no .., no dot dirs, no glob characters).
+export const TOPIC_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+
+// A FIFO or directory named x.md would hang or fail the synchronous read; only a regular file is an entry.
+function isEntryFile(p: string): boolean {
+  try { return statSync(p).isFile(); } catch { return false; }
 }
 
 // ── ke_search ──────────────────────────────────────────────────────────────
@@ -147,13 +119,15 @@ function entrySummary(absPath: string, data: Record<string, any>, body: string):
 const keSearchTool = defineTool({
   name: "ke_search",
   label: "KE Search",
-  description: "Semantic search across the Knowledge Engine vault. Returns ranked matches with scores, titles, summaries, and paths. Use --format yaml via the limit parameter for structured output.",
+  description: "Semantic search across the Knowledge Engine vault. Returns ranked matches with scores, titles, summaries, and paths.",
   parameters: Type.Object({
     query: Type.String({ description: "Search query string" }),
     limit: Type.Optional(Type.Number({ description: "Max results to return (default 10)" })),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
     const limit = params.limit ?? 10;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return { content: [{ type: "text", text: "Error: limit must be a whole number from 1 to 100" }] };
+    if (looksLikeFlag(params.query)) return { content: [{ type: "text", text: "Error: query must not start with -" }] };
     const result = runKe(["search", params.query, "--limit", String(limit)]);
     return {
       content: [{ type: "text", text: result.output }],
@@ -180,9 +154,19 @@ const keAddTool = defineTool({
     if (!params.title?.trim()) return { content: [{ type: "text", text: "Error: title is required" }] };
 
     const slug = slugify(params.title);
+    if (!slug) return { content: [{ type: "text", text: "Error: title needs at least one letter or digit" }] };
     const topicDir = params.topic.trim();
-    const targetDir = join(KE_ROOT, topicDir);
-    const targetPath = join(targetDir, `${slug}.md`);
+    // Same topic rule as ke_list, so every topic ke_add makes can be listed.
+    if (!TOPIC_RE.test(topicDir)) return { content: [{ type: "text", text: "Error: topic must be plain path segments (letters, digits, _ . -), not starting with . or -" }] };
+    let targetPath: string;
+    try {
+      // Contain the whole entry path, not just its topic dir: a symlink at the
+      // entry name would otherwise send writeFileSync outside the vault.
+      targetPath = resolveWriteTarget(join(topicDir, `${slug}.md`), KE_ROOT);
+    } catch (e: any) {
+      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
+    const targetDir = dirname(targetPath);
 
     // Check for duplicate
     if (existsSync(targetPath)) {
@@ -215,7 +199,7 @@ const keAddTool = defineTool({
     const body = `# ${params.title}\n\n${params.content}\n`;
     const fullContent = formatFrontmatter(fm) + "\n" + body;
     try {
-      writeFileSync(targetPath, fullContent, "utf-8");
+      writeNewEntry(targetPath, fullContent);
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error writing file: ${e.message}` }] };
     }
@@ -242,9 +226,14 @@ const keUpdateTool = defineTool({
     content: Type.String({ description: "New markdown content for the entry" }),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const absPath = resolveEntryPath(params.id);
+    let absPath: string;
+    try {
+      absPath = resolveUpdatePath(params.id, KE_ROOT);
+    } catch (e: any) {
+      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
 
-    if (!existsSync(absPath)) {
+    if (!isEntryFile(absPath)) {
       return {
         content: [{ type: "text", text: `Error: entry not found for id "${params.id}". Searched at: ${absPath}` }],
         details: { success: false, id: params.id },
@@ -254,7 +243,8 @@ const keUpdateTool = defineTool({
     // Read existing
     let existing: string;
     try {
-      existing = readFileSync(absPath, "utf-8");
+      // A leading BOM would hide the frontmatter from both parsers; drop it.
+      existing = readFileSync(absPath, "utf-8").replace(/^\uFEFF/, "");
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error reading entry: ${e.message}` }] };
     }
@@ -263,13 +253,19 @@ const keUpdateTool = defineTool({
 
     // Update timestamp; the rest of the frontmatter is kept as written.
     fm.updated = today();
-    const head = touchFrontmatter(existing, fm.updated) ?? formatFrontmatter(fm);
+    const touched = touchFrontmatter(existing, fm.updated);
+    // A note that opens with --- but did not parse (CRLF, no newline after the closing ---) would lose its
+    // title, created and tags if rewritten from scratch; refuse instead.
+    if (touched === null && existing.startsWith("---")) {
+      return { content: [{ type: "text", text: `Error: could not parse the frontmatter of ${params.id}; not rewriting it` }] };
+    }
+    const head = touched ?? formatFrontmatter(fm);
 
     // Rebuild content
     const body = `# ${fm.title || basename(absPath, ".md")}\n\n${params.content}\n`;
     const fullContent = head + "\n" + body;
     try {
-      writeFileSync(absPath, fullContent, "utf-8");
+      overwriteEntry(absPath, fullContent);
     } catch (e: any) {
       return { content: [{ type: "text", text: `Error writing updated entry: ${e.message}` }] };
     }
@@ -295,22 +291,14 @@ const keGetTool = defineTool({
     id: Type.String({ description: "Entry identifier: path relative to vault (e.g. 'fixes/my-fix.md'), topic/slug, or bare slug to search for" }),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const absPath = resolveEntryPath(params.id);
+    let absPath: string;
+    try {
+      absPath = resolveEntryPath(params.id, KE_ROOT);
+    } catch (e: any) {
+      return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+    }
 
-    if (!existsSync(absPath)) {
-      // Try searching by slug
-      const found = findEntryBySlug(params.id.replace(/\.md$/, ""));
-      if (found) {
-        try {
-          const content = readFileSync(found, "utf-8");
-          return {
-            content: [{ type: "text", text: `Found at: ${found.replace(KE_ROOT + "/", "")}\n\n${content}` }],
-            details: { success: true, path: found.replace(KE_ROOT + "/", "") },
-          };
-        } catch (e: any) {
-          return { content: [{ type: "text", text: `Error reading entry: ${e.message}` }] };
-        }
-      }
+    if (!isEntryFile(absPath)) {
       return {
         content: [{ type: "text", text: `Error: entry not found for id "${params.id}". Searched at: ${absPath}` }],
         details: { success: false, id: params.id },
@@ -340,7 +328,17 @@ const keListTool = defineTool({
     topic: Type.Optional(Type.String({ description: "Optional topic directory to filter by (e.g. 'fixes', 'decisions')" })),
   }),
   async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const args = params.topic ? ["list", params.topic] : ["list"];
+    const topic = params.topic?.trim();
+    if (topic) {
+      // ke list globs `<topic>/**/*.md` from the vault root, so an unchecked topic lists files outside it.
+      try {
+        if (!TOPIC_RE.test(topic)) throw new Error("topic must be plain path segments (letters, digits, _ . -), not starting with . or -");
+        resolveTopicDir(topic, KE_ROOT);
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `Error: ${e.message}` }] };
+      }
+    }
+    const args = topic ? ["list", topic] : ["list"];
     const result = runKe(args, 30000);
     return {
       content: [{ type: "text", text: result.output }],

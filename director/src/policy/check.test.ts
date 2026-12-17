@@ -524,3 +524,91 @@ test("canon: /proc paths, /dev/fd and in-lane links into /proc are unresolvable"
     expect({ t, ok: checkWritePath(t, { home }).ok }).toEqual({ t, ok: false });
   }
 });
+
+// --- round-2 review (#192) ---
+test("ownership: the owned directory itself is blocked, with or without a trailing slash", () => {
+  const map = join(sandbox, "ownership.tsv");
+  makeOwnershipMap(map, ["rd-director/jobs/local-v100/\tinference-lead"]);
+  for (const target of ["~/repos/rd-director/jobs/local-v100", "~/repos/rd-director/jobs/local-v100/"]) {
+    const v = checkWritePath(target, { home, seat: "ml-rnd-lead", ownershipMap: map });
+    expect(v.ok).toBe(false);
+  }
+});
+
+test("ownership: a directory that holds an owned path is blocked (cp/mv into it)", () => {
+  const map = join(sandbox, "ownership.tsv");
+  makeOwnershipMap(map, ["rd-director/bin/jobs\tinference-lead"]);
+  const into = checkWritePath("~/repos/rd-director/bin/", { home, seat: "ml-rnd-lead", ownershipMap: map });
+  expect(into.ok).toBe(false);
+  if (!into.ok) expect(into.reason).toContain("holds rd-director/bin/jobs");
+  expect(checkWritePath("~/repos/rd-director/bin/", { home, seat: "inference-lead", ownershipMap: map }).ok).toBe(true);
+  expect(checkWritePath("~/repos/rd-director/src/x.ts", { home, seat: "ml-rnd-lead", ownershipMap: map }).ok).toBe(true);
+});
+
+test("ownership: an unreadable map blocks; a missing map does not", () => {
+  const dirMap = join(sandbox, "map-is-a-dir");
+  mkdirSync(dirMap);
+  const v = checkWritePath("~/repos/rd-director/x", { home, seat: "ml-rnd-lead", ownershipMap: dirMap });
+  expect(v.ok).toBe(false);
+  if (!v.ok) expect(v.reason).toContain("cannot be read");
+  expect(checkWritePath("~/repos/rd-director/x", { home, seat: "ml-rnd-lead", ownershipMap: join(sandbox, "none.tsv") }).ok).toBe(true);
+});
+
+test("an approved symlink to / or a top-level dir unlocks nothing, whenever the link was made", () => {
+  const toEtc = join(sandbox, "to-etc");
+  const toRoot = join(sandbox, "to-root");
+  const db = ledgerWith([`lane-approve ${toEtc} (owner ok: x)`, `lane-approve ${toRoot} (owner ok: x)`]);
+  symlinkSync("/etc", toEtc); // made after the note: the cap must judge the path the link resolves to now
+  symlinkSync("/", toRoot);
+  for (const target of ["/etc/passwd", "/usr/bin/x", `${toEtc}/passwd`, `${toRoot}/usr/bin/x`]) {
+    expect([target, checkWritePath(target, { home, db }).ok]).toEqual([target, false]);
+  }
+});
+
+test("an approval of /, a top-level dir, ~ or a parent of ~ unlocks nothing; a narrow one still works", () => {
+  const db = ledgerWith([
+    "lane-approve / (owner ok: x)", "lane-approve /etc (owner ok: x)", "lane-approve /home (owner ok: x)",
+    `lane-approve ${home} (owner ok: x)`, "lane-approve ~ (owner ok: x)", "lane-approve /opt/narrow-ok/ (owner ok: x)",
+  ]);
+  for (const target of ["/etc/passwd", "/usr/local/bin/x", "~/.ssh/authorized_keys", "/var/tmp/x"]) {
+    expect(checkWritePath(target, { home, db }).ok).toBe(false);
+  }
+  expect(checkWritePath("/opt/narrow-ok/f", { home, db }).ok).toBe(true);
+});
+
+// repos-sjtnv (counsel 2026-12-16): the gate's own settings and hooks, and ssh keys, are never unlocked by an approval.
+test("an approval never unlocks ~/.claude/settings*.json, ~/.claude/hooks/ or ~/.ssh; ~/.claude/projects stays unlockable", () => {
+  const db = ledgerWith([
+    "lane-approve ~/.claude (owner ok: x)", "lane-approve ~/.claude/hooks (owner ok: x)",
+    "lane-approve ~/.ssh (owner ok: x)", "lane-approve ~/.claude/projects (owner ok: x)",
+  ]);
+  for (const target of [
+    "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/hooks/pre-write-lane.sh",
+    "~/.claude/hooks", "~/.ssh/authorized_keys", "~/.ssh", "~/.claude", "~/.claude/projects/../settings.json",
+  ]) {
+    const v = checkWritePath(target, { home, db });
+    expect([target, v.ok]).toEqual([target, false]);
+    if (!v.ok) expect(v.reason).toContain("never unlocks");
+  }
+  expect(checkWritePath("~/.claude/projects/p/memory/m.md", { home, db }).ok).toBe(true);
+  expect(checkWritePath("~/.claude/CLAUDE.md", { home, db }).ok).toBe(true);
+  expect(checkWritePath("~/.claude/settings-notes.md", { home, db }).ok).toBe(true);
+});
+
+test("the hard deny judges the resolved path: a link into ~/.claude/hooks, or ~/.claude itself a link, unlocks nothing", () => {
+  const link = join(sandbox, "cl");
+  symlinkSync(join(home, ".claude"), link); // in-lane /tmp link whose target is ~/.claude
+  const db = ledgerWith([`lane-approve ${home}/.claude (owner ok: x)`]);
+  expect(checkWritePath(join(link, "hooks", "x.sh"), { home, db }).ok).toBe(false);
+  expect(checkWritePath(join(link, "settings.json"), { home, db }).ok).toBe(false);
+  expect(checkWritePath(join(link, "projects", "m.md"), { home, db }).ok).toBe(true);
+  // ~/.claude a link out of /tmp: approving its real dir does not unlock its hooks or settings
+  const h = join(sandbox, "h");
+  mkdirSync(h);
+  symlinkSync("/usr/share/lane-check-claude", join(h, ".claude"));
+  rmSync(join(sandbox, "test-ledger.db"));
+  const real = ledgerWith(["lane-approve /usr/share/lane-check-claude (owner ok: x)"]);
+  expect(checkWritePath("~/.claude/hooks/x.sh", { home: h, db: real }).ok).toBe(false);
+  expect(checkWritePath("/usr/share/lane-check-claude/settings.json", { home: h, db: real }).ok).toBe(false);
+  expect(checkWritePath("/usr/share/lane-check-claude/projects/m.md", { home: h, db: real }).ok).toBe(true);
+});

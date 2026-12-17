@@ -8,7 +8,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export interface LaneOpts {
   /** ledger db to consult for human-gate approvals; missing file = no approvals */
@@ -189,6 +189,7 @@ function approvedPrefixes(dbPath: string, home: string): { prefixes: string[]; e
       if (!r.p) continue;
       for (const m of r.p.matchAll(/lane-(approve|revoke)\s+(\S+)/g)) {
         const prefix = resolve(expandHome(m[2], home));
+        if (m[1] === "approve" && tooBroad(prefix, home)) continue; // never unlocked by a ledger note
         if (m[1] === "approve") live.add(prefix);
         else live.delete(prefix);
       }
@@ -199,6 +200,30 @@ function approvedPrefixes(dbPath: string, home: string): { prefixes: string[]; e
     db.close();
   }
   return { prefixes: [...live] };
+}
+
+// An approval is recorded by the agent itself (owner ruling 2026-12-15), so its breadth is capped here: /, a top-level
+// dir (/etc, /usr), ~ and anything above ~ would turn the gate off, and are ignored. ponytail: breadth only; checking
+// the citation or the event author is repos-hut6f.
+function tooBroad(prefix: string, home: string): boolean {
+  if (prefix.split("/").filter(Boolean).length < 2) return true;
+  // home as written and as resolved: either one may be the path a link lands on
+  return [resolve(home), safeCanon(resolve(home))].some((h) => h !== null && (prefix === h || h.startsWith(prefix + "/")));
+}
+
+// Hard deny for approvals (repos-sjtnv, counsel 2026-12-16): the gate's own enforcement surface (~/.claude/settings*.json,
+// ~/.claude/hooks/) and ~/.ssh are never unlocked by a lane-approve, with no "operator-written" exception, because the
+// event author is agent-writable text. The operator edits them by hand. Judged on the textual and the resolved path, and
+// a write to a dir that holds one of them (mv/rm/cp onto ~/.claude) is denied too. ~/.claude/projects stays unlockable.
+function approvalDenied(paths: string[], home: string): boolean {
+  const at = (sub: string) =>
+    [resolve(home), safeCanon(resolve(home))]
+      .flatMap((h) => (h === null ? [] : [join(h, sub), safeCanon(join(h, sub))]))
+      .filter((r): r is string => r !== null);
+  const holds = (p: string, r: string) => r === p || r.startsWith(p + "/");
+  return paths.some((p) =>
+    [...at(".claude/hooks"), ...at(".ssh")].some((r) => holds(p, r) || underPrefix(p, r)) ||
+    at(".claude").some((c) => holds(p, c) || (dirname(p) === c && /^settings.*\.json$/.test(basename(p)))));
 }
 
 function oneLine(e: unknown): string {
@@ -217,7 +242,8 @@ function inLane(abs: string, home: string, opts: LaneOpts, ledger?: { error?: st
     if (error && ledger) ledger.error = error;
     for (const prefix of prefixes) {
       const real = safeCanon(prefix);
-      if (real !== null && underPrefix(abs, real)) return true;
+      // cap the resolved path too: an approved link to / or /etc (made before or after the note) must not unlock it
+      if (real !== null && !tooBroad(real, home) && underPrefix(abs, real)) return true;
     }
   }
   return false;
@@ -278,6 +304,14 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
     };
   }
 
+  // rawAbs is non-null whenever abs is; resolve() is its textual form, `..` collapsed
+  if (opts.db && approvalDenied([resolve(rawAbs as string), abs], home) && !inLane(abs, home, { ...opts, db: undefined })) {
+    return {
+      ok: false,
+      reason: `write-lane violation: ${abs} is ~/.claude settings or hooks, or ~/.ssh, which a lane-approve never unlocks (repos-sjtnv). The operator edits it by hand.`,
+    };
+  }
+
   const laneErr: { error?: string } = {};
   if (!inLane(abs, home, opts, laneErr)) {
     if (laneErr.error && opts.db) {
@@ -307,7 +341,14 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
 
 function checkOwnership(abs: string, home: string, seat: string, mapPath?: string): LaneVerdict {
   const map = mapPath ?? join(home, "vault", "director", "ownership.tsv");
-  if (!existsSync(map)) return { ok: true };
+  let text: string;
+  try {
+    text = readFileSync(map, "utf8");
+  } catch (e) {
+    // no map = no ownership rules; any other error (EACCES, EISDIR...) must not switch enforcement off
+    if ((e as { code?: string }).code === "ENOENT") return { ok: true };
+    return { ok: false, reason: `ownership check: ${map} cannot be read (${oneLine(e)}), so ${abs} cannot be checked. ` + allowlistHint() };
+  }
 
   // Resolve the path relative to ~/repos to match against the map's prefixes.
   const reposDir = safeCanon(join(home, "repos"));
@@ -315,10 +356,9 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
     return { ok: false, reason: `ownership check: ~/repos cannot be resolved, so ${abs} cannot be checked. ` + allowlistHint() };
   }
   if (!abs.startsWith(reposDir + "/") && abs !== reposDir) return { ok: true }; // not under ~/repos
-  const rel = abs.slice(reposDir.length + 1); // strip ~/repos/
+  const rel = abs === reposDir ? "" : abs.slice(reposDir.length + 1); // strip ~/repos/
 
-  const lines = readFileSync(map, "utf8").split("\n");
-  for (const line of lines) {
+  for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const tab = trimmed.indexOf("\t");
@@ -326,32 +366,20 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
     const prefix = trimmed.slice(0, tab);
     const owner = trimmed.slice(tab + 1).trim();
 
-    // Boundary-safe prefix match: "rd-director/bin/jobs" matches itself and subpaths,
-    // but not "rd-director/bin/jobs-backup". Directory prefixes end in "/".
-    const isDirPrefix = prefix.endsWith("/");
-    if (isDirPrefix) {
-      if (rel === prefix || rel.startsWith(prefix)) {
-        if (owner !== seat) {
-          return {
-            ok: false,
-            reason: `ownership violation: ${rel} is owned by ${owner}, you are ${seat}. ` +
-              `File a bead for ${owner} (bd create ... --assignee ${owner}) with the change you want and why; do not edit it yourself. ` +
-              `Org chart: ~/vault/director/org-chart.md`,
-          };
-        }
-      }
-    } else {
-      // Exact file match or subpath (prefix + /)
-      if (rel === prefix || rel.startsWith(prefix + "/")) {
-        if (owner !== seat) {
-          return {
-            ok: false,
-            reason: `ownership violation: ${rel} is owned by ${owner}, you are ${seat}. ` +
-              `File a bead for ${owner} (bd create ... --assignee ${owner}) with the change you want and why; do not edit it yourself. ` +
-              `Org chart: ~/vault/director/org-chart.md`,
-          };
-        }
-      }
+    // Boundary-safe: "rd-director/bin/jobs" (or "…/jobs/") covers itself and its subpaths, not "…/jobs-backup".
+    // A write whose target is a directory that holds an owned path (cp/mv/ln into it, canon drops the trailing /)
+    // can land on that path too, so it is blocked as well.
+    const p = prefix.replace(/\/+$/, "");
+    if (!p || owner === seat) continue;
+    const covers = rel === p || rel.startsWith(p + "/");
+    const holds = rel === "" || p.startsWith(rel + "/");
+    if (covers || holds) {
+      return {
+        ok: false,
+        reason: `ownership violation: ${rel || "~/repos"} ${covers ? "is" : "holds"} ${p} owned by ${owner}, you are ${seat}. ` +
+          `File a bead for ${owner} (bd create ... --assignee ${owner}) with the change you want and why; do not edit it yourself. ` +
+          `Org chart: ~/vault/director/org-chart.md`,
+      };
     }
   }
   return { ok: true };
@@ -360,7 +388,8 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
 function allowlistHint(): string {
   // Owner ruling 2026-12-15 (Orca item 4): the agent records the owner's plain-words ok itself, citing where it came from.
   return 'To unlock, get the owner\'s ok in plain words (an Orca item, a /decide card, a chat reply), ' +
-    'then record it yourself: ledger event kind=note, payload "lane-approve <prefix> (owner ok: <where the ok came from>)".';
+    'then record it yourself: ledger event kind=note, payload "lane-approve <prefix> (owner ok: <where the ok came from>)". ' +
+    'Keep the prefix as narrow as the work: /, a top-level dir, ~ and its parents are never unlocked.';
 }
 
 // --- CLI: the merge-gate / diff-review entry point.

@@ -79,9 +79,7 @@ apply_manifest() {
     local ext_dest=$(jq -r '.components["pi-extensions"].dest' "$manifest")
     ext_dest=$(eval echo "$ext_dest")
     if [[ -d "$ext_src" ]]; then
-        run mkdir -p "$ext_dest"
-        run cp -f "$ext_src"/*.ts "$ext_dest/" 2>/dev/null || log "WARN: no .ts extensions to deploy"
-        run cp -f "$ext_src"/*.json "$ext_dest/" 2>/dev/null || true
+        run "$WORKBENCH_DIR/bin/install-pi-extensions" "$ext_src" "$ext_dest"
         log "deployed pi-extensions to $ext_dest"
     fi
 

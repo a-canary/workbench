@@ -53,6 +53,18 @@ case $1 in
 esac
 TMUX
 chmod +x "$tmp/fake/tmux"
+# herdr seam stub: a non-Claude seat (nc=1) is alive/idle through herdr, not tmux (repos-9ma8e). It reads the same
+# $W/alive and $W/idle markers as the tmux fakes, so live_idle works for both kinds of seat.
+cat >"$tmp/fake/herdr" <<'HERDR'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "agent get")    [ -f "$W/alive/$3" ] || exit 1; st=working; [ -f "$W/idle/$3" ] && st=idle
+                  printf '{"result":{"agent":{"name":"%s","agent":"pi","agent_status":"%s"}}}\n' "$3" "$st" ;;
+  "agent prompt") echo "$3" >>"$W/herdr.sent" ;;
+  *)              exit 1 ;;
+esac
+HERDR
+chmod +x "$tmp/fake/herdr"
 export PATH="$tmp/fake:$PATH"   # also covers the calls below that do not go through tick
 cat >"$tmp/bin/meter" <<'EOF'
 #!/bin/bash
@@ -215,6 +227,13 @@ check "17 ndv still started" "$(started)" "ndv n-1,"
 printf '#!/bin/sh\necho "$1 $2 $3" >>"$W/escalated"\n' >"$tmp/bin/esc"; chmod +x "$tmp/bin/esc"
 for _ in 2 3 4 5 6; do tick WAKER_ESCALATE_CMD="$tmp/bin/esc"; done
 check "17 fifth failure escalated once" "$(cat "$W/escalated")" "trading 5 3"
+# a failed escalation is logged and retried on the next failure, then not repeated once it went through
+world; ready trading t-1; sed -i 's|"start":"[^"]*"|"start":"exit 3"|' "$W/seats/trading.json"; rm -f "$W/escalated"
+printf '#!/bin/sh\nexit 4\n' >"$tmp/bin/esc-fail"; chmod +x "$tmp/bin/esc-fail"
+for _ in 1 2 3 4; do tick; done; tick WAKER_ESCALATE_CMD="$tmp/bin/esc-fail"
+has "17 failed escalation logged" "$W/out" "seat=trading start-escalate-failed fails=5 rc=4"
+tick WAKER_ESCALATE_CMD="$tmp/bin/esc"; tick WAKER_ESCALATE_CMD="$tmp/bin/esc"
+check "17 escalation retried on the 6th, once" "$(cat "$W/escalated" 2>/dev/null)" "trading 6 3"
 check "17 exit 0" "$(cat "$W/rc")" 0
 
 # 18. a session the start command leaves running (a tmux server) must not keep the tick lock
@@ -516,6 +535,15 @@ printf '#!/bin/sh\necho "n-3 $(date -u -d "1 hour ago" +%%FT%%TZ)"\n' >"$tmp/bin
 world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-old"
 has "45 stalled holder flagged" "$W/out" "seat=ndv stalled holds=n-3"
 check "45 stall check names the held bead" "$(nudged)" "ndv n-3,"
+
+# 45c. a busy command that prints only the id: held, age unknown = busy (never "stalled" by a midnight timestamp)
+printf '#!/bin/sh\necho "$3" >"$W/busy-seat"; echo n-3\n' >"$tmp/bin/busy-idonly"; chmod +x "$tmp/bin/busy-idonly"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-idonly"
+has "45c id-only holder is busy" "$W/out" "seat=ndv busy holds=n-3"
+check "45c the busy command is given the seat" "$(cat "$W/busy-seat")" "ndv"
+printf '#!/bin/sh\necho "n-3 not-a-date"\n' >"$tmp/bin/busy-baddate"; chmod +x "$tmp/bin/busy-baddate"
+world; ready ndv n-7; live_idle ndv; ntick WAKER_BUSY_CMD="$tmp/bin/busy-baddate"
+has "45c unparsable timestamp is busy" "$W/out" "seat=ndv busy holds=n-3"
 
 [ $fails = 0 ] && echo "waker-test: PASS" || echo "waker-test: FAIL"
 exit $fails

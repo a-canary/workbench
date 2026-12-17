@@ -61,9 +61,7 @@ echo "  → ~/.pi/ (changed files kept as *.bak-$STAMP)"
 
 # --- Pi extensions ---
 echo "extensions:"
-for f in "$WORKBENCH_DIR"/pi/extensions/*.ts "$WORKBENCH_DIR"/pi/extensions/*.json; do
-    if [[ -e "$f" ]]; then install_file "$f" ~/.pi/agent/extensions/"${f##*/}"; fi
-done
+run "$WORKBENCH_DIR/bin/install-pi-extensions" "$WORKBENCH_DIR/pi/extensions" ~/.pi/agent/extensions ".bak-$STAMP"
 echo "  → ~/.pi/agent/extensions/"
 
 # --- QA role dependencies (optional: a failure warns, it does not abort) ---

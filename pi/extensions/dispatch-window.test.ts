@@ -5,7 +5,7 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, writeFileSync, chmodSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { windowBlock, DISPATCH_TOOLS } from "./dispatch-window-check.ts";
+import { windowBlock, DISPATCH_TOOLS } from "./lib/dispatch-window-check.ts";
 
 // a fake `date` first on PATH makes the real script see a chosen UTC time
 function fakeDate(u: string, hm: string, iso: string): string {

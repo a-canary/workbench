@@ -1,0 +1,57 @@
+#!/bin/bash
+# deploy-stable-smoke: run each deploy path's pi-extension install into a throwaway HOME,
+# then start pi on the result. Fails if pi cannot run, or reports any extension it cannot
+# load: a top-level helper or test file breaks startup (repos-0b6il).
+#   - deploy-stable.sh, whole script (stub bench, no arc-skills fetch)
+#   - nightly/daily-sweep.sh, its apply_manifest step
+#   - bootstrap.sh --dry-run must route through bin/install-pi-extensions with a .bak suffix
+# Each HOME is seeded with the stale top-level helper an older deploy left behind.
+# Usage: bin/deploy-stable-smoke   (PI=path/to/pi to override)
+set -euo pipefail
+WB="$(cd "$(dirname "$0")/.." && pwd)"
+PI="${PI:-$HOME/.pi/agent/bin/pi}"
+S=$(mktemp -d)
+trap 'rm -rf "$S"' EXIT
+fail() { echo "FAIL: $*"; exit 1; }
+seed() { mkdir -p "$1/.pi/agent/extensions"; echo 'export const stale = 1;' > "$1/.pi/agent/extensions/dispatch-window-check.ts"; }
+# pi prints "Failed to load extension" for each one it refuses, then lists models (exit 0).
+pi_load() { HOME="$1" timeout 120 "$PI" --agent-dir "$1/.pi/agent" --no-session --list-models 2>&1; }
+pi_check() { # home label
+    local out; out=$(pi_load "$1") || fail "$2: pi did not run (exit $?): $(head -3 <<<"$out")"
+    if grep 'Failed to load extension' <<<"$out"; then fail "$2: pi could not load the deployed extensions"; fi
+    echo "ok   $2: pi loaded $(ls "$1/.pi/agent/extensions"/*.ts | wc -l) top-level extensions"
+}
+
+# deploy-stable.sh
+H="$S/stable"; seed "$H"; mkdir -p "$H/repos/arc-skills/.git" "$S/bench/bin"
+printf '#!/bin/sh\nexit 0\n' > "$S/bench/bin/bench"; chmod +x "$S/bench/bin/bench"
+HOME="$H" HARNESS_BENCH="$S/bench" DEPLOY_STATE="$S/state.json" DEPLOY_LOG="$S/deploy.log" \
+  "$WB/bin/deploy-stable.sh" > /dev/null 2>&1 || { cat "$S/deploy.log"; fail "deploy-stable exited non-zero"; }
+grep -q 'deploy complete' "$S/deploy.log" || fail "deploy-stable did not complete"
+pi_check "$H" deploy-stable
+
+# daily-sweep.sh apply_manifest (skills step is skipped: no .sweep-skills checkout)
+H="$S/sweep"; seed "$H"
+HOME="$H" WORKBENCH_DIR="$WB" bash -c 'set -euo pipefail; run() { "$@"; }; log() { :; }
+  eval "$(sed -n "/^apply_manifest()/,/^}/p" "$WORKBENCH_DIR/nightly/daily-sweep.sh")"; apply_manifest' \
+  || fail "daily-sweep apply_manifest exited non-zero"
+pi_check "$H" daily-sweep
+
+# bootstrap.sh: same installer, in backup mode
+H="$S/boot"; mkdir -p "$H"
+out=$(HOME="$H" "$WB/bootstrap.sh" --dry-run 2>&1) || fail "bootstrap --dry-run exited non-zero"
+grep -qF "would run: $WB/bin/install-pi-extensions $WB/pi/extensions $H/.pi/agent/extensions .bak-" <<<"$out" \
+  || fail "bootstrap does not install extensions through bin/install-pi-extensions with a .bak suffix"
+echo "ok   bootstrap: installs through bin/install-pi-extensions in backup mode"
+
+# Backup mode: a locally edited file is kept as .bak before the overwrite, an unchanged one is not.
+B="$S/bak"; "$WB/bin/install-pi-extensions" "$WB/pi/extensions" "$B"
+echo '// local edit' >> "$B/ke/ke-path.ts"
+"$WB/bin/install-pi-extensions" "$WB/pi/extensions" "$B" .bak-smoke
+grep -q 'local edit' "$B/ke/ke-path.ts.bak-smoke" && ! ls "$B"/*.bak-smoke >/dev/null 2>&1 || fail "installer backup mode"
+echo "ok   installer: edited file backed up, unchanged files not"
+
+# Self-check: the probe must go red on a planted helper, or the ok lines above mean nothing.
+H="$S/stable"; echo 'export const x = 1;' > "$H/.pi/agent/extensions/zz-smoke-canary.ts"
+pi_load "$H" | grep -q 'Failed to load extension.*zz-smoke-canary\.ts' || fail "pi did not report the planted canary; this smoke cannot see load errors"
+echo "PASS: all deploy paths leave a pi that loads every top-level extension"
