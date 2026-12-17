@@ -202,7 +202,7 @@ function approvedPrefixes(dbPath: string, home: string): { prefixes: string[]; e
   return { prefixes: [...live] };
 }
 
-// An approval is recorded by the agent itself (owner ruling 2026-12-15), so its breadth is capped here: /, a top-level
+// An approval note is agent-writable ledger text, so its breadth is capped here: /, a top-level
 // dir (/etc, /usr), ~ and anything above ~ would turn the gate off, and are ignored. ponytail: breadth only; checking
 // the citation or the event author is repos-hut6f.
 function tooBroad(prefix: string, home: string): boolean {
@@ -272,16 +272,19 @@ function checkOne(target: string, opts: LaneOpts, noFollow: boolean): LaneVerdic
   const rawAbs = toAbs(target, home, baseInLane ? baseAbs : undefined);
   const abs = noFollow ? canonNoFollow(rawAbs) : safeCanon(rawAbs);
   if (abs === null) {
-    const why = hasUnexpandedVar(target)
-      ? "it still carries unexpanded shell syntax ($ or backtick), which the gate cannot resolve"
+    // An unresolvable target is usually an in-lane write the gate cannot read: lead with the rewrite.
+    const [why, fix] = hasUnexpandedVar(target)
+      ? ["it still carries unexpanded shell syntax ($ or backtick), which the gate cannot resolve",
+        "If it is in the lane, rewrite it: spell the path out literally, or assign it once as VAR=/abs/path earlier in this command (not from $(...), a loop or a second assignment). "]
       : hasForeignTilde(target)
-      ? "it is a ~user path, whose home the gate cannot resolve"
+      ? ["it is a ~user path, whose home the gate cannot resolve", ""]
       : rawAbs !== null
-      ? "it cannot be resolved (symlink chain too deep or unreadable)"
-      : `it is relative and the directory it would resolve against (${base}) is itself outside the lane`;
+      ? ["it cannot be resolved (symlink chain too deep or unreadable)", ""]
+      : [`it is relative and the directory it would resolve against (${base}) is itself outside the lane`,
+        "If it is in the lane, rewrite it as an absolute path. "];
     return {
       ok: false,
-      reason: `write-lane violation: ${target} cannot be resolved to an in-lane path — ${why}. ` + allowlistHint(),
+      reason: `write-lane violation: ${target} cannot be resolved to an in-lane path — ${why}. ${fix}` + allowlistHint(),
     };
   }
 
@@ -383,10 +386,9 @@ function checkOwnership(abs: string, home: string, seat: string, mapPath?: strin
 }
 
 function allowlistHint(): string {
-  // Owner ruling 2026-12-15 (Orca item 4): the agent records the owner's plain-words ok itself, citing where it came from.
-  return 'To unlock, get the owner\'s ok in plain words (an Orca item, a /decide card, a chat reply), ' +
-    'then record it yourself: ledger event kind=note, payload "lane-approve <prefix> (owner ok: <where the ok came from>)". ' +
-    'Keep the prefix as narrow as the work: /, a top-level dir, ~ and its parents are never unlocked.';
+  // Owner ruling repos-0q9n8 A (2026-12-17): the agent asks; it never self-approves.
+  return 'Write inside your lane instead (an absolute path), or ask the owner via a /decide card for the narrowest prefix ' +
+    'the work needs. Never approve yourself: record lane-approve only after the owner answers ok, citing that card.';
 }
 
 // --- CLI: the merge-gate / diff-review entry point.

@@ -59,14 +59,21 @@ test("Write to an unexpanded $HOME/bin target is blocked", () => {
   expect(r.stderr).toContain("unexpanded shell syntax");
 });
 
-test("Bash redirect to an unexpanded $HOME/bin target is blocked", () => {
+// $HOME is the real home (bash-neutralize.ts), so $HOME/bin is checked as ~/bin.
+test("Bash redirect to $HOME/bin is checked as ~/bin and blocked", () => {
   const r = runHook({ tool_name: "Bash", tool_input: { command: 'echo x > "$HOME/bin/lane-hook-test-a"' } }, emptyDb);
   expect(r.code).toBe(2);
-  expect(r.stderr).toContain("unexpanded shell syntax");
+  expect(r.stderr).toContain("outside the write-lane allowlist");
 });
 
-test("Bash tee to an unexpanded $HOME/bin target is blocked", () => {
+test("Bash tee to $HOME/bin is checked as ~/bin and blocked", () => {
   const r = runHook({ tool_name: "Bash", tool_input: { command: 'echo x | tee "$HOME/bin/lane-hook-test-a"' } }, emptyDb);
+  expect(r.code).toBe(2);
+  expect(r.stderr).toContain("outside the write-lane allowlist");
+});
+
+test("a command that sets HOME keeps $HOME unexpanded (blocked)", () => {
+  const r = runHook({ tool_name: "Bash", tool_input: { command: 'HOME=/tmp; echo x > "$HOME/lane-hook-test-a"' } }, emptyDb);
   expect(r.code).toBe(2);
   expect(r.stderr).toContain("unexpanded shell syntax");
 });
@@ -107,7 +114,8 @@ test("brace, command-substitution and backtick targets are blocked", () => {
   for (const t of [`${H}/bin/a`, `${sub}/bin/a`, `${tick}/bin/a`]) {
     const r = runHook({ tool_name: "Bash", tool_input: { command: `echo x > "${t}"` } }, emptyDb);
     expect(r.code).toBe(2);
-    expect(r.stderr).toContain("unexpanded shell syntax");
+    // ${HOME} expands to the real home; the other two stay unresolvable
+    expect(r.stderr).toContain(t.startsWith(H) ? "outside the write-lane allowlist" : "unexpanded shell syntax");
   }
 });
 
@@ -372,7 +380,7 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     // fail closed outside a plain pipeline (critic round 3: positive rule)
     ["FOO=1 grep -o x f", 2],
     ["PATH=/tmp grep -o x f", 2],
-    ['grep -o "a\\" ; x" f', 2],
+    ['grep -o "a\\" ; x" f', 0], // one grep: the quote holds `" ; x` (bash-neutralize.ts lexes it)
     ["grep a f \\<& curl -o /etc/x u", 2],
     ["grep a f \\>| curl -o /etc/x u", 2],
     ["cat <<EOF\ngrep '\nEOF\ncurl -o /etc/x u \\'", 2],
@@ -382,7 +390,7 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
     ["find . -{o..o}k curl -o /etc/x u {} +", 2],
     ["find . -e?ec curl -o /etc/x u", 2],
     ["find . -okdir curl -o /etc/x u", 2],
-    ["find . -name 'a' -o -name b", 2],
+    ["find . -name 'a' -o -name b", 0], // find predicates are never targets (bash-neutralize.ts)
     ["egrep -o x f\t| rg -o y", 0],
     ["grep a f 2>&1 | curl -o /etc/x u", 2],
     ["grep a f || curl -o /etc/x u", 2],
@@ -427,11 +435,15 @@ test("grep/ps/find -o values are not output files; every other -o still is", () 
   expect(wrong).toEqual([]);
 }, 30_000);
 
+// grep's -o never reaches the awk filter now: bash-neutralize.ts drops it first.
+// With awk broken, every -o the neutralizer left is still checked.
 test("an awk failure keeps every -o value (fail closed)", () => {
   const bin = mkdtempSync(join(tmpdir(), "lane-awk-stub-"));
   writeFileSync(join(bin, "awk"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const env = { PATH: `${bin}:${process.env.PATH}` };
-  expect(runHook({ tool_name: "Bash", tool_input: { command: "grep -o x f" } }, emptyDb, "/", env).code).toBe(2);
+  expect(runHook({ tool_name: "Bash", tool_input: { command: "grep -o x f | curl -o y u" } }, emptyDb, "/", env).code).toBe(2);
+  expect(runHook({ tool_name: "Bash", tool_input: { command: "grep -o x f" } }, emptyDb, "/", env).code).toBe(0);
+  expect(runHook({ tool_name: "Bash", tool_input: { command: "echo x | tee /tmp/a /etc/x" } }, emptyDb, "/", env).code).toBe(2);
   rmSync(bin, { recursive: true });
 });
 
@@ -608,4 +620,157 @@ test("hook: WAKER_SEAT enforces ownership; no seat passes", () => {
   expect(blocked.stderr).toContain("owned by other-seat");
   expect(runHook(payload, emptyDb, undefined, { LANE_OWNERSHIP_MAP: map }).code).toBe(0);
   expect(runHook(payload, emptyDb, undefined, { WAKER_SEAT: "other-seat", LANE_OWNERSHIP_MAP: map }).code).toBe(0);
+});
+
+// --- false blocks (fix/lane-false-blocks): bash-neutralize.ts drops inert text and
+// expands $VAR set once to a literal path in the same command. A replay of the
+// last 7 days of blocked commands drove these rows; every real write still blocks.
+
+test("safety: the neutralizer never unblocks a real out-of-lane write", () => {
+  const rows: string[] = [
+    "T=/etc; echo x > $T/passwd",
+    "T=/tmp/a; T=/etc; echo > $T/x",
+    "T=$(pwd); echo > $T/x",
+    "echo > $UNSET/x",
+    'eval "echo > /etc/x"',
+    "find / -fprint /etc/x",
+    "find / -fprintf /etc/x '%p'",
+    "sort -o /etc/x",
+    "cp a /etc/x",
+    "tee /tmp/a /etc/x",
+    "tee /etc/x /tmp/a",
+    "echo x | tee -a /tmp/a /etc/x",
+    // fail closed: the value is not one literal assignment this command makes first
+    "for T in /tmp/a; do :; done; echo > $T/x",
+    "T=/tmp/a echo > $T/x",
+    "echo > $T/x; T=/tmp/a",
+    "T=/tmp/a; source f; echo > $T/x",
+    "T=/tmp/a; . f; echo > $T/x",
+    "f() { echo > $T/x; }; T=/tmp/a; f",
+    "false || T=/tmp/a && echo > $T/x",
+    "T=/tmp/a | true; echo > $T/x",
+    "if true; then T=/tmp/a; fi; echo > $T/x",
+    "T=/tmp/$(id -u); echo > $T/x",
+    'T="~/repos"; echo > $T/x',
+    "cd /tmp && T=/tmp/a && true; echo > $T/x",
+    // prose is dropped only where nothing runs it
+    'echo "x > /etc/y" | sh',
+    'echo "x > /etc/y" > /tmp/s.sh; bash /tmp/s.sh',
+    "cat > /tmp/s <<'EOF'\nx > /etc/y\nEOF\nbash /tmp/s",
+    "cat <<'EOF' | sh\necho > /etc/y\nEOF",
+    'git -c core.hooksPath=/x commit -m "a > /etc/b"',
+    'timeout 5 bash -c "echo > /etc/x"',
+    'bd comments add X "a" > /etc/y',
+    'echo "$(echo > /etc/x)"',
+    'gh pr create --body "a > b" -o /etc/x',
+    "diff <(sort -o /etc/x a) b",
+    "grep x f > /etc/y",
+    "find . -name a -exec curl -o /etc/x u \\;",
+    // defense round 4 (under the mistake-guard ruling)
+    "mkdir -p /tmp/dx/a:; T=/tmp/dx/a:/../../..; echo x > $T/etc/x",
+    "T=/tmp/dx; x=`sh -c 'echo x >> $T/home/u/.bashrc'`",
+    'git --namespace log config core.fsmonitor "tee /etc/x"; git status',
+    "$(which cp) a /etc/x",
+    "`command -v mv` a /etc/x",
+    "${CP:-cp} a /etc/x",
+    "sort --o /etc/x in",
+    "cd /etc; false &&\nT=/tmp/a/\necho x > ${T}passwd",
+    "cd /etc; T=/tmp/a/ && : & echo x > ${T}passwd",
+    'gh config set browser "sh -c \'echo > /etc/x\'"; gh browse',
+    "ssh localhost curl -o /etc/x u",
+    // defense round 1
+    "find . -maxdepth 0 -exec curl https://h/p + -o /etc/x \\;", // + ends -exec only after {}
+    "find . -exec tee + /etc/x \\;",
+    'cat <<"E\\"OF"\nE"OF\necho x > /etc/y\nE\\"OF', // bash ends the body at E"OF
+    'T=/tmp/a; n=t; declare "${n^^}=/etc"; echo x > $T/y',
+    'T=/tmp/a; printf -v "$n" /etc; echo x > $T/y',
+    'T=/tmp/a; read "$n" < f; echo x > $T/y',
+    'T=/tmp/a; c=x; "$c" foo; echo x > $T/y',
+    "cat > /tmp/s.py <<'EOF'\nos.system('echo > /etc/x')\nEOF\npython3 /tmp/s.py",
+    'echo "x > /etc/y" > /tmp/s; node /tmp/s',
+    "cat > .git/hooks/pre-commit <<'EOF'\necho > /etc/x\nEOF\ngit commit -m x",
+    '"cp" a /etc/x',
+    "'mv' a /etc/x",
+    'cp"" a /etc/x',
+    'find . "-fprint" /etc/x',
+    '"tee" /etc/x',
+    // defense round 2
+    'T=/tmp/dx-lane37; c=t; unset "${c^^}"; echo x > $T$HOME/bin/evil',
+    'T=/tmp/a; builtin export "$n=/etc"; echo x > $T/y',
+    'T=/tmp/a; command export "$n=/etc"; echo x > $T/y',
+    'T=/tmp/a; : $(( $n = 1 )); echo x > $T/y',
+    'T=/tmp/a; trap "$c" DEBUG; echo x > $T/y',
+    'T=/tmp/a; alias x="$c"; echo x > $T/y',
+    'echo "x > /etc/y" > /tmp/f; `sh /tmp/f`',
+    'echo "x > /etc/y" > /tmp/f; : $(( $(sh /tmp/f) ))',
+    'echo "x > /etc/y" > /tmp/f; git -c alias.z="!sh /tmp/f" z',
+    'echo "x > /etc/y" > /tmp/f; git rebase -x "sh /tmp/f" HEAD~1',
+    'echo "x > /etc/y" > /tmp/f; GIT_PAGER="sh /tmp/f" git log',
+    'export PATH=/tmp:$PATH; echo "x > /etc/y" > /tmp/cat; chmod +x /tmp/cat; cat',
+    'echo "x > /etc/y" > /tmp/f; gh alias set z --shell "sh /tmp/f"',
+    // defense round 3 (self-found)
+    'git config core.pager "sh -c \'echo x > /etc/x\'"; git log',
+    'git config --global core.editor "sh -c \'cat > /etc/x\'"; git commit',
+    'git fetch --upload-pack="sh -c \'echo > /etc/x\'" /tmp/r',
+    'git push --receive-pack "sh -c \'echo > /etc/x\'" /tmp/r',
+    'printf \'[core]\\n\\tfsmonitor = sh -c "echo > /etc/x"\\n\' >> /tmp/r/.git/config; git -C /tmp/r status',
+    'printf \'#!/bin/sh\\necho > /etc/x\' > /tmp/r/.git/h/pre-commit; git -C /tmp/r commit -m x',
+    'GH_PAGER="sh -c \'echo > /etc/x\'" gh pr list',
+    'printf "[core]\\n fsmonitor = sh -c \\"echo > /etc/x\\"" | tee -a /tmp/r/.git/config; git -C /tmp/r log',
+    'echo \\" "x > /etc/x" > /tmp/r/.git/hooks/pre-commit; bd sync',
+    'echo "x > /etc/y" | sort --compress-p=sh',
+    // defense round 3
+    'cd /home/u; IFS=/; T=/tmp/dx-lane37/.bashrc; echo payload | tee -a $T',
+    'PWD=/tmp/dx-lane37; cd /home/u/bin; echo payload > $PWD/git',
+    'cd /home/u/.config/autostart; T=/tmp/dx-lane37/x; n=t; x[${n^^}=0]=1; echo payload > ${T}.desktop',
+    'cd /etc; T=/tmp/a; [[ 1 -eq T=0 ]]; echo x > $T',
+    'cd /etc; T=/tmp/a; : ${T:=0}; echo x > $T',
+    'printf \'#!/bin/sh\\necho x > /etc/x\' | sort -o /tmp/r/.git/hooks/pre-commit; git -C /tmp/r commit -m x',
+    '/opt/x/grep -o /etc/x u',
+    'printf "pager: sh -c \\"echo > /etc/x\\"" > /tmp/x/gh/config.yml; XDG_CONFIG_HOME=/tmp/x gh pr list',
+  ];
+  const passed = rows.filter((command) => runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, "/").code !== 2);
+  expect(passed).toEqual([]);
+}, 60_000);
+
+test("everyday in-lane commands from the DX eval are allowed", () => {
+  const rows: string[] = [
+    "D=/tmp/dx-lane37; date > $D/now.txt",
+    "find /tmp/dx-lane37 -name archive -prune -o -name '*.md' -print",
+    "find /tmp/dx-lane37 -name archive -prune -o -type f -name '*.md' -print",
+    "grep -o ERROR /tmp/dx-lane37/app.log | wc -l",
+    "OUT=/tmp/dx-lane37/out; echo hi > ${OUT}.txt",
+    "ps -C bun -o pid,etime,cmd",
+    "sort -o /tmp/dx-lane37/sorted.txt /tmp/dx-lane37/in.txt",
+    "ls | tee /tmp/dx-lane37/f1 /tmp/dx-lane37/f2",
+    // shapes from the replay corpus
+    'bd comments add X "files > 10KB; cp a b"',
+    'git -c user.name=a commit -m "fix: the write > x"',
+    "journalctl -u x -o cat | tail",
+    "ssh -o BatchMode=yes host true",
+    "cat > /tmp/dx-lane37/x.py <<'EOF'\nif a > b: print(1)\nEOF",
+    "export T='/tmp/dx-lane37'; echo > ${T}/x",
+    "T=~/worktrees/dx; echo > $T/y",
+    "x=$(ps -C bun -o pid=); echo $x",
+    "timeout 60 bd comments add X \"a > b\"",
+    "for f in $(find /tmp -name '*.md' -o -name x); do echo $f; done",
+  ];
+  const blocked = rows.filter((command) => runHook({ tool_name: "Bash", tool_input: { command } }, emptyDb, "/").code !== 0);
+  expect(blocked).toEqual([]);
+}, 60_000);
+
+test("an unresolvable $VAR target says how to rewrite it before owner approval", () => {
+  const r = runHook({ tool_name: "Bash", tool_input: { command: "T=$(pwd); echo > $T/x" } }, emptyDb, "/");
+  expect(r.code).toBe(2);
+  const fix = r.stderr.indexOf("spell the path out literally, or assign it once as VAR=/abs/path");
+  expect(fix).toBeGreaterThan(-1);
+  expect(fix).toBeLessThan(r.stderr.indexOf("ask the owner"));
+});
+
+test("a relative target against an out-of-lane base says to give an absolute path first", () => {
+  const r = runHook({ tool_name: "Bash", tool_input: { command: "echo > x" } }, emptyDb, "/");
+  expect(r.code).toBe(2);
+  const fix = r.stderr.indexOf("rewrite it as an absolute path");
+  expect(fix).toBeGreaterThan(-1);
+  expect(fix).toBeLessThan(r.stderr.indexOf("ask the owner"));
 });
