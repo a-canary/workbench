@@ -3,10 +3,15 @@
 # propose efficiency work. Spends model quota; the waker runs it once per breach, detached.
 # Contract: bin/pace-profile-test. Haiku gets NO tools (transcripts are untrusted). It prints lines and this
 # script acts on two shapes only, at column 0, at a fixed priority it never takes from the model:
-#   efficiency: <title>        -> bd create --title "efficiency: <title>" --type task --labels agents-stack -p 3
+#   efficiency: <title>        -> bd create --title "efficiency: <title>" --type task --labels agents-stack -p 3 with a
+#                                  description saying which seat's profile proposed it and where the evidence log is,
+#                                  or, if an open efficiency: bead already cites the same session ids (a restated sink,
+#                                  reworded), bd comments add <that bead> "efficiency: restated: <title>"
 #   promote: <bead id> <why>   -> bd comments add <id> "promote: <why>"  (id ^repos-[a-z0-9]+(\.[0-9]+)*$)
-# A title with a word starting "-" is dropped; at most 5 beads per run. No sessions (none modified in 600 min)
-# or agent-profile failing: logged, no model call, exit 0. bd runs in PACE_PROFILE_REPOS, args never eval'd.
+# A title with a word starting "-" is dropped. Caps per run, exactly as enforced: at most 5 beads filed (n<5); at most
+# 5 comments (m<5) shared by restated and promote lines, one promote per id. A failed or garbled dedupe read skips
+# filing for the run, logged. No sessions (none modified in 600 min) or agent-profile failing: logged, no model call,
+# exit 0. bd runs in PACE_PROFILE_REPOS, args never eval'd.
 # Seams: PACE_PROFILE_SESSIONS, PACE_PROFILE_LOG, PACE_PROFILE_AGENT, PACE_PROFILE_REPOS.
 set -u
 seat="${1:?usage: pace-profile <seat>}"
@@ -40,7 +45,24 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/pace-profile.XXXXXX"); trap 'rm -rf "$out"' EXI
     reply=$(cd "$out" && printf '%s\n' "$prompt" | claude -p --model haiku --tools "" --strict-mcp-config 8>&-) \
         || { echo "claude failed"; exit 0; }
     cd "$repos" || { echo "no repos dir"; exit 0; }
-    n=0 m=0 seen=" "
+    n=0 m=0 seen=" " have=" " desc="proposed by the $seat pace profile, evidence in $log"
+    # one bead per finding, not one per run: Haiku rewords every breach, so a finding's identity is the session ids
+    # its title cites, not its words. Key the open efficiency: beads the same way; a title citing none falls back to
+    # its own words, with "=" stripped so a key can never run past its own entry.
+    # a failed, garbled, or null dedupe read would leave have empty and quietly file one bead per finding: fail loud
+    # and skip filing this run. Both exits below skip promote: lines too, by design: the next breach reruns everything.
+    if ! bd list --status open --title-contains "efficiency:" --limit 0 --json </dev/null 8>&- >"$out/list.json"; then
+        echo "bd list failed; skipping filing this run"; exit 0
+    fi
+    if ! listtsv=$(jq -r '.[] | .id + "\t" + .title' <"$out/list.json" 2>&1); then
+        echo "dedupe read failed: $listtsv; skipping filing this run"; exit 0
+    fi
+    while IFS=$'\t' read -r id title; do
+        [ -n "$id" ] || continue
+        title=${title#efficiency: }
+        k=$(grep -oE '[0-9a-f]{8}' <<<"$title" | sort -u | tr -d '\n'); k=${k:-${title//[[:space:]=]/}}
+        have="$have$k=$id "
+    done <<<"$listtsv"
     while IFS= read -r line; do
         case "$line" in
         "efficiency: "*)
@@ -48,7 +70,26 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/pace-profile.XXXXXX"); trap 'rm -rf "$out"' EXI
             title=${line#efficiency: }; title=${title:0:120}
             [ -n "${title//[[:space:]]/}" ] || continue
             case " $title" in *" -"*) echo "dropped title: $title"; continue;; esac
-            bd create --title "efficiency: $title" --type task --labels agents-stack -p 3 </dev/null 8>&- && n=$((n+1))
+            k=$(grep -oE '[0-9a-f]{8}' <<<"$title" | sort -u | tr -d '\n'); k=${k:-${title//[[:space:]=]/}}
+            case " $have" in
+            *" $k="*)
+                [ "$m" -lt 5 ] || continue
+                id=${have#*" $k="}
+                [[ "${id%% *}" =~ ^repos-[a-z0-9]+(\.[0-9]+)*$ ]] || { echo "dropped id: ${id%% *}"; continue; }
+                bd comments add "${id%% *}" "efficiency: restated: $title" </dev/null 8>&- && m=$((m+1)) ;;
+            *)
+                if created=$(bd create --title "efficiency: $title" --description "$desc" --type task \
+                    --labels agents-stack -p 3 </dev/null 8>&-); then
+                    n=$((n+1))
+                    # record this run's own bead under its key so a later line citing the same sessions restates onto
+                    # it instead of filing twice; an id we cannot parse is stored as "none", so a later duplicate is
+                    # dropped (and logged) rather than filed a second time
+                    newid=$(grep -oE 'repos-[a-z0-9]+(\.[0-9]+)*' <<<"$created" | head -n1)
+                    [ -n "$newid" ] || echo "no bead id in create output for: $title"
+                    have="$have$k=${newid:-none} "
+                fi
+                ;;
+            esac
             ;;
         "promote: "*)
             rest=${line#promote: }
