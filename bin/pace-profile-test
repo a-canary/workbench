@@ -3,8 +3,9 @@
 # Haiku reads session transcripts (untrusted: fetched pages, tool output), so it gets NO tools. It prints lines and
 # the script acts on two shapes only, at a fixed priority it never takes from the model:
 #   efficiency: <title>        -> bd create --title "efficiency: <title>" --type task --labels agents-stack -p 3,
-#                                  or, when an open efficiency: bead already cites the same session ids (a restated
-#                                  sink, reworded by Haiku), bd comments add <that bead> "efficiency: restated: <title>"
+#                                  or, when an open efficiency: bead — or one this run already filed — cites the same
+#                                  session ids (a restated sink, reworded by Haiku), bd comments add <that bead>
+#                                  "efficiency: restated: <title>"
 #                                  (that bead's id must match the promote regex, else the line is dropped)
 #   promote: <bead id> <why>   -> bd comments add <id> "promote: <why>"   (id must match ^repos-[a-z0-9]+(\.[0-9]+)*$)
 # A title holding a word that starts with "-" is dropped. Anything else is ignored; at most 5 writes per run (5 beads,
@@ -12,7 +13,8 @@
 # agent-profile failing: no model call, rc 0.
 # One run at a time: flock on <PACE_PROFILE_SESSIONS>/.pace-profile.lock; a run that cannot take it exits 0 at once.
 # Seams: PACE_PROFILE_SESSIONS (dir searched for *.jsonl, default ~/.claude/projects), PACE_PROFILE_LOG,
-#        PACE_PROFILE_AGENT (default bin/agent-profile), PACE_PROFILE_REPOS (cwd for bd, default ~/repos); claude, bd on PATH.
+#        PACE_PROFILE_AGENT (default bin/agent-profile), PACE_PROFILE_REPOS (cwd for bd, default ~/repos);
+#        claude, bd, jq on PATH. A failed or garbled dedupe read skips filing for the run, logged.
 set -u
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pace-profile-test.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
@@ -129,8 +131,9 @@ cat >"$tmp/fake/bd" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >>"$T/bd.calls"
 case "$1" in
-list) jq -Rn '[inputs | split("\t") | {id: .[0], title: .[1]}]' <"$T/store" 2>/dev/null ;;
-create) printf '%s\t%s\n' "repos-n$(( $(wc -l <"$T/store" 2>/dev/null || echo 0) + 1 ))" "$3" >>"$T/store" ;;
+list) cat "$T/store" 2>/dev/null | jq -Rn '[inputs | split("\t") | {id: .[0], title: .[1]}]' ;;
+create) id="repos-n$(( $(wc -l <"$T/store" 2>/dev/null || echo 0) + 1 ))"
+      printf '%s\t%s\n' "$id" "$3" >>"$T/store"; echo "$id" ;;
 esac
 EOF
 chmod +x "$tmp/fake/bd"
@@ -160,6 +163,37 @@ run >/dev/null
 check "13 no comment onto a bad id" "$(grep -c '^comments' "$tmp/bd.calls")" 0
 check "13 a bad id files no bead either" "$(grep -c '^create' "$tmp/bd.calls")" 0
 check "13 the drop is logged" "$(grep -c 'dropped id: repos-BAD' "$tmp/log")" 1
+# 14. intra-run dedupe: two lines of one reply citing the same sessions file one bead; the second restates onto it
+reset; command rm -f "$tmp/store"
+printf 'efficiency: hung time in 3c75e725\nefficiency: hung stalls in 3c75e725 again\n' >"$tmp/reply"
+run >/dev/null
+check "14 one bead for a repeated session id in one reply" "$(grep -c '^create' "$tmp/bd.calls")" 1
+check "14 the repeat restates onto the new bead" "$(grep -cxF 'comments add repos-n1 efficiency: restated: hung stalls in 3c75e725 again' "$tmp/bd.calls")" 1
+# 15. a dedupe read that fails or garbles skips filing this run, loudly (no silent one-bead-per-finding fallback)
+reset; command rm -f "$tmp/store"
+printf 'efficiency: hung time in 3c75e725\n' >"$tmp/reply"
+cat >"$tmp/fake/bd" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$T/bd.calls"
+case "$1" in
+list) echo "not json" ;;
+*) echo "$2 is not a valid flag" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/fake/bd"
+check "15 rc 0" "$(run)" 0
+check "15 a garbled read is logged" "$(grep -c 'dedupe read failed' "$tmp/log")" 1
+check "15 nothing filed on a garbled read" "$(grep -cE '^(create|comments)' "$tmp/bd.calls")" 0
+cat >"$tmp/fake/bd" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$T/bd.calls"
+[ "$1" = list ] && { echo "--title-contains: unknown flag" >&2; exit 1; }
+exit 0
+EOF
+chmod +x "$tmp/fake/bd"
+check "15b rc 0" "$(run)" 0
+check "15b a failed list is logged" "$(grep -c 'bd list failed' "$tmp/log")" 1
+check "15b nothing filed on a failed list" "$(grep -cE '^(create|comments)' "$tmp/bd.calls")" 0
 
 [ $fails = 0 ] && echo "pace-profile-test: PASS" || echo "pace-profile-test: FAIL"
 exit $fails
