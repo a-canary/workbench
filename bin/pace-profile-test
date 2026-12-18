@@ -5,6 +5,7 @@
 #   efficiency: <title>        -> bd create --title "efficiency: <title>" --type task --labels agents-stack -p 3,
 #                                  or, when an open efficiency: bead already cites the same session ids (a restated
 #                                  sink, reworded by Haiku), bd comments add <that bead> "efficiency: restated: <title>"
+#                                  (that bead's id must match the promote regex, else the line is dropped)
 #   promote: <bead id> <why>   -> bd comments add <id> "promote: <why>"   (id must match ^repos-[a-z0-9]+(\.[0-9]+)*$)
 # A title holding a word that starts with "-" is dropped. Anything else is ignored; at most 5 writes per run (5 beads,
 # or 5 promote/restated comments, one promote per id); title cut to 120 chars, why to 200. No sessions, or
@@ -146,6 +147,19 @@ reset; printf 'repos-A\tefficiency: fix stuff\nrepos-B\tefficiency: fix=bug stuf
 printf 'efficiency: fix\n' >"$tmp/reply"; run >/dev/null
 check "11 a prefix of another key is its own finding" "$(grep -c '^create' "$tmp/bd.calls")" 1
 check "11 nothing commented onto a stranger" "$(grep -c '^comments' "$tmp/bd.calls")" 0
+# 12. restated comments are capped too: 6 findings all citing one open bead's session post exactly 5 comments, no beads
+reset; printf 'repos-n1\tefficiency: hung time in 3c75e725 (443.3s)\n' >"$tmp/store"
+for i in 1 2 3 4 5 6; do echo "efficiency: restated$i in 3c75e725"; done >"$tmp/reply"
+run >/dev/null
+check "12 restated comments capped at 5" "$(grep -c '^comments add' "$tmp/bd.calls")" 5
+check "12 restatements file no beads" "$(grep -c '^create' "$tmp/bd.calls")" 0
+# 13. a restated target whose bead id fails the promote regex is dropped, logged, neither commented on nor filed
+reset; printf 'repos-BAD\tefficiency: bad id in 3c75e725\n' >"$tmp/store"
+printf 'efficiency: restated in 3c75e725\n' >"$tmp/reply"
+run >/dev/null
+check "13 no comment onto a bad id" "$(grep -c '^comments' "$tmp/bd.calls")" 0
+check "13 a bad id files no bead either" "$(grep -c '^create' "$tmp/bd.calls")" 0
+check "13 the drop is logged" "$(grep -c 'dropped id: repos-BAD' "$tmp/log")" 1
 
 [ $fails = 0 ] && echo "pace-profile-test: PASS" || echo "pace-profile-test: FAIL"
 exit $fails

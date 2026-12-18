@@ -66,6 +66,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/pace-profile.XXXXXX"); trap 'rm -rf "$out"' EXI
             *" $k="*)
                 [ "$m" -lt 5 ] || continue
                 id=${have#*" $k="}
+                [[ "${id%% *}" =~ ^repos-[a-z0-9]+(\.[0-9]+)*$ ]] || { echo "dropped id: ${id%% *}"; continue; }
                 bd comments add "${id%% *}" "efficiency: restated: $title" </dev/null 8>&- && m=$((m+1)) ;;
             *) bd create --title "efficiency: $title" --description "$desc" --type task \
                 --labels agents-stack -p 3 </dev/null 8>&- && n=$((n+1)) ;;
