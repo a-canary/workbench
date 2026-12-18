@@ -50,7 +50,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/pace-profile.XXXXXX"); trap 'rm -rf "$out"' EXI
     # its title cites, not its words. Key the open efficiency: beads the same way; a title citing none falls back to
     # its own words, with "=" stripped so a key can never run past its own entry.
     # a failed, garbled, or null dedupe read would leave have empty and quietly file one bead per finding: fail loud
-    # and skip filing this run (the next breach reruns it)
+    # and skip filing this run. Both exits below skip promote: lines too, by design: the next breach reruns everything.
     if ! bd list --status open --title-contains "efficiency:" --limit 0 --json </dev/null 8>&- >"$out/list.json"; then
         echo "bd list failed; skipping filing this run"; exit 0
     fi

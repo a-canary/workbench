@@ -194,6 +194,22 @@ chmod +x "$tmp/fake/bd"
 check "15b rc 0" "$(run)" 0
 check "15b a failed list is logged" "$(grep -c 'bd list failed' "$tmp/log")" 1
 check "15b nothing filed on a failed list" "$(grep -cE '^(create|comments)' "$tmp/bd.calls")" 0
+# 16. a create whose output holds no bead id: the key is stored as "none", so a same-run duplicate citing the same
+#     sessions is dropped, not filed a second time; the missing id is logged
+reset; command rm -f "$tmp/store"
+cat >"$tmp/fake/bd" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$T/bd.calls"
+case "$1" in
+list) cat "$T/store" 2>/dev/null | jq -Rn '[inputs | split("\t") | {id: .[0], title: .[1]}]' ;;
+esac
+EOF
+chmod +x "$tmp/fake/bd"
+printf 'efficiency: hung time in 3c75e725\nefficiency: hung stalls in 3c75e725 again\n' >"$tmp/reply"
+run >/dev/null
+check "16 one bead when create prints no id" "$(grep -c '^create' "$tmp/bd.calls")" 1
+check "16 the missing id is logged" "$(grep -c 'no bead id in create output for: hung time in 3c75e725' "$tmp/log")" 1
+check "16 the same-run duplicate is not commented" "$(grep -c '^comments' "$tmp/bd.calls")" 0
 
 [ $fails = 0 ] && echo "pace-profile-test: PASS" || echo "pace-profile-test: FAIL"
 exit $fails
