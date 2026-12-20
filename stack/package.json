@@ -1,0 +1,29 @@
+{
+  "name": "workbench-pi-stack",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The workbench pi agent stack: 7 lead extensions and 7 host roles, installed as one pi package entry.",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/action-logger.ts",
+      "./extensions/anti-sycophancy-check.ts",
+      "./extensions/anti-sycophancy-inject.ts",
+      "./extensions/budget-hook.ts",
+      "./extensions/changes-hook.ts",
+      "./extensions/pre-write-lane.ts",
+      "./extensions/reread-guard.ts"
+    ],
+    "roles": [
+      "./roles/director.md",
+      "./roles/driver.md",
+      "./roles/hitl-assistant.md",
+      "./roles/overseer.md",
+      "./roles/qa.md",
+      "./roles/scout.md",
+      "./roles/worker.md"
+    ]
+  }
+}

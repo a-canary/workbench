@@ -1,0 +1,59 @@
+{
+  "packages": [
+    "git:github.com/DietrichGebert/ponytail@14f133a35df6c6e629faaec19135c0aa79d05665",
+    "npm:pi-agent-browser-native@0.9.76",
+    "npm:@jamiefutch/pi-timeout@0.1.4",
+    "npm:@abix5/pi-beads@0.2.2",
+    "npm:pi-vcc@0.4.1",
+    "npm:pi-background-tasks@2.6.10",
+    "~/studios/workbench/repos/workbench/stack"
+  ],
+  "extensions": [
+    "~/.pi/agent/extensions/disk-guard.ts",
+    "~/.pi/agent/extensions/git-guard.ts",
+    "~/.pi/agent/extensions/herdr-agent-state.ts",
+    "~/.pi/agent/extensions/write-guard.ts"
+  ],
+  "skills": [
+    "~/studios/workbench/shared/skills",
+    "~/studios/workbench/repos/arc-skills/skills"
+  ],
+  "lastChangelogVersion": "1.9.1",
+  "theme": "dark",
+  "defaultProvider": "v100",
+  "defaultModel": "queue",
+  "defaultThinkingLevel": "medium",
+  "steeringMode": "all",
+  "followUpMode": "all",
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 32768,
+    "keepRecentTokens": 24000
+  },
+  "sendSessionAffinityHeaders": true,
+  "runTimeout": {
+    "fallbackMaxSeconds": 300
+  },
+  "modelThinkingLevels": {
+    "v100/fast": "high",
+    "v100/queue": "high"
+  },
+  "httpIdleTimeoutMs": 1500000,
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-agent-browser-native\",\"scope\":\"user\"}": "0.9.76",
+    "{\"source\":\"npm:pi-vcc\",\"scope\":\"user\"}": "0.4.1",
+    "{\"source\":\"npm:pi-roles\",\"scope\":\"user\"}": "0.2.3"
+  },
+  "retry": {
+    "provider": {
+      "timeoutMs": 1500000
+    }
+  },
+  "thinkingBudgets": {
+    "minimal": 16384,
+    "low": 16384,
+    "medium": 16384,
+    "high": 16384
+  },
+  "radiusIntroShown": true
+}
