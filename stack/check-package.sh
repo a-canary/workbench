@@ -1,7 +1,8 @@
 #!/bin/bash
 # check-package.sh — the stack installs and loads as ONE pi package entry.
 #
-# (1) stack/package.json is valid JSON and every path its "pi" key lists exists.
+# (1) stack/package.json is valid JSON, every path its "pi" key lists exists,
+#     and every tool a folded role named still appears in the role that replaced it.
 # (2) pi runs against an isolated agent dir built from stack/settings.example.json
 #     (cloud model, print mode) and every stack extension loads.
 #
@@ -38,6 +39,32 @@ if missing:
     print("MISSING:\n  " + "\n  ".join(missing))
     sys.exit(1)
 print(f"  valid JSON, {d.get('name')} {d.get('version')}")
+PY
+
+echo "== (1b) role fold: no tool lost (wb-dp8 option A)"
+python3 - "$here" <<'PY' || exit 1
+import os, re, sys
+here = sys.argv[1]
+fold = {('./roles/director.md', './roles/driver.md', './roles/overseer.md'): './roles/lead.md',
+        ('./roles/hitl-assistant.md',): './roles/assistant.md'}
+
+def tools(rel):
+    head = open(os.path.join(here, rel)).read().split('---')[1]
+    m = re.search(r'^tools:(.*)$', head, re.M)
+    return [t.strip() for t in m.group(1).split(',')] if m else []
+
+lost = 0
+for sources, target in fold.items():
+    have = tools(target)
+    for src in sources:
+        if not os.path.exists(os.path.join(here, src)):   # retired by the operator
+            continue
+        missing = [t for t in tools(src) if t not in have]
+        print(f"  {src.split('/')[-1]} -> {target.split('/')[-1]}: "
+              + ('all tools kept' if not missing else 'LOST ' + ', '.join(missing)))
+        lost += len(missing)
+if lost:
+    sys.exit(1)
 PY
 
 echo "== (2) load: pi --agent-dir <tmp> -p --model $model"
