@@ -69,17 +69,27 @@ fail_note() { write_verdict note - "$1"; echo "challenger-bench: $1" >&2; exit "
 export PATH="$PATH:/home/aaron/.local/bin"
 DL="$MODELS/$SLUG"
 mkdir -p "$DL"
+# cleanup is installed BEFORE the download loop: a partial download dir is removed
+# on any exit path (mid-way hf failure included), not just after the bench
+cleanup() {
+  kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
+}
+trap cleanup EXIT
 
 # exact quant file match: list the repo, keep .gguf files whose name carries the quant
-# label as a whole dash/underscore-delimited token (catches every shard of a
-# multi-part quant, rejects lookalike labels). Never a "*LABEL*" substring glob.
+# label as a WHOLE TOKEN bounded by start/end of the filename stem, '.', or '-'
+# (or a shard suffix -0000N-of-0000M). '_' and alphanumerics do NOT delimit a
+# quant: Q6_K must not match Q6_K_L or UD-Q6_K_XL, Q4_0 must not match Q4_0_4_4.
+# Never a "*LABEL*" substring glob.
 FILES=$(python3 - "$REPO" "$QUANT" <<'PY'
 import re, sys
 from huggingface_hub import list_repo_files
 repo, quant = sys.argv[1], sys.argv[2]
-pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(quant) + r"(?![A-Za-z0-9])")
+pat = re.compile(r"(?:^|(?<=[.-]))" + re.escape(quant) + r"(?:$|(?=[.-]))")
 for f in sorted(list_repo_files(repo)):
-    if f.endswith(".gguf") and pat.search(f.rsplit("/", 1)[-1]):
+    if f.endswith(".gguf") and pat.search(f.rsplit("/", 1)[-1][:-len(".gguf")]):
         print(f)
 PY
 )
@@ -94,7 +104,9 @@ fi
 
 while IFS= read -r f; do
   [ -n "$f" ] || continue
-  hf download "$REPO" "$f" --local-dir "$DL" >/dev/null 2>&1 \
+  # '--local-dir' first, then '--' before the filename: a path starting with '-'
+  # is never parsed as an option
+  hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2>&1 \
     || fail_note "hf download failed for $REPO $f"
 done <<< "$FILES"
 GGUF=$(find "$DL" -name '*.gguf' | sort | head -1)
@@ -115,18 +127,22 @@ fi
   --alias "$MODEL_ID" --port $PORT --no-webui --metrics \
   > "$LOGD/challenger-$SLUG.log" 2>&1 &
 echo $! > "$PIDFILE"
-cleanup() {
-  kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
-  rm -f "$PIDFILE"
-  rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
-}
-trap cleanup EXIT
 ok=0
 for i in $(seq 90); do  # 7.5 min load ceiling
   if curl -s -m3 -o /dev/null -f "http://127.0.0.1:$PORT/health"; then ok=1; break; fi
   sleep 5
 done
 [ "$ok" = 1 ] || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
+kill -0 "$(cat "$PIDFILE")" 2>/dev/null || fail_note "server process died during load"
+# the served alias must be the model we meant to bench (a stale server on the port
+# would otherwise bench the wrong model)
+ALIAS=$(curl -s -m5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("data") or [{}])[0].get("id", ""))
+except Exception:
+    print("")')
+[ "$ALIAS" = "$MODEL_ID" ] || fail_note "served alias '$ALIAS' != model '$MODEL_ID'"
 
 # 3. bench: fixed short-prompt battery, decode tok/s from the SSE stream
 TPS=$(python3 - "$PORT" "$MODEL_ID" <<'PY'

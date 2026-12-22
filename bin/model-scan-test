@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # model-scan-test -- vramladder challenger: fixture -> candidate list, strict
 # validation, challenger selection (new or moved-up only, champion excluded),
-# gguf size reporting (no clamp), and cmd_vramladder's submit / failure / capped
-# / dry-run branches against a stubbed gpujob. Fixture is real vramladder data
-# saved under bin/testdata/; the cmd branches use a synthetic fixture.
+# per-quant gguf size reporting, cmd_vramladder's submit / failure / capped /
+# dedup / dry-run branches against a stubbed gpujob, and main()'s HF-failure
+# retry behavior. Fixture is real vramladder data saved under bin/testdata/;
+# the cmd branches use a synthetic fixture.
 # Run: bin/model-scan-test   (exit 0 = all pass)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 python3 - "$here" <<'PY'
-import importlib.util, json, os, stat, sys, tempfile
+import importlib.util, json, os, stat, sys, tempfile, time, urllib.error
 from importlib.machinery import SourceFileLoader
 
 here = sys.argv[1]
@@ -68,7 +69,20 @@ except ValueError:
     check("parse: unknown gpu raises", "ValueError", "ValueError")
 
 # --- gguf size: real sizes, the 40 GB clamp that made the <=60 GB filter a no-op is gone
-check("gguf_size_gb: no clamp", ms.gguf_size_gb([{"size": 70e9}, {"size": 5e9}]), 75.0)
+# per-quant semantics: shards of one quant sum; the fit filter sees the largest
+# quant that fits (or the smallest when nothing fits), never the repo total
+check("gguf_size_gb: unsharded own size",
+      ms.gguf_size_gb([{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]), 5.0)
+check("gguf_size_gb: shards of one quant sum",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9}]), 70.0)
+check("gguf_size_gb: largest fitting quant, not repo total",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "small-Q4_K_M.gguf", "size": 5e9}]), 5.0)
+check("gguf_size_gb: nothing fitting -> over cap (filter rejects)",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9}]), 70.0)
 check("gguf_size_gb: empty", ms.gguf_size_gb([]), 0.0)
 
 # --- validation: strict shapes before anything reaches gpujob/hf/llama-server ----
@@ -100,8 +114,23 @@ check("select: seen at rank -> not a challenger",
       ms.select_challengers(sc, {"seen": {"m1": 1}, "skipped": {}}), [])
 check("select: moved-up -> challenger again",
       [c["id"] for c in ms.select_challengers(sc, {"seen": {"m1": 5}, "skipped": {}})], ["m1"])
+dropped = [{"id": "m1", "rank": 3, "quant": "UD-Q4_K_XL", "repo": "o/m-GGUF",
+            "file": "q/m-1.gguf"},
+           {"id": "m2", "rank": 1, "quant": "UD-Q4_K_XL", "repo": "o/m2-GGUF",
+            "file": "q/m2-1.gguf"}]
 check("select: dropped in rank -> not a challenger",
-      ms.select_challengers(sc, {"seen": {"m1": 1}, "skipped": {}}), [])
+      [c["id"] for c in ms.select_challengers(dropped, {"seen": {"m1": 1},
+                                                        "skipped": {}})], ["m2"])
+# block 1: skipped values must be ints (rank), never the "invalid shape" string,
+# or a later valid shape crashes on `rank >= str` -- and a model skipped earlier
+# must be selected again once its shape validates
+l2 = {"seen": {}, "skipped": {}}
+ms.select_challengers([{"id": "bad-two", "rank": 2, "quant": "Also Bad (y)",
+                        "repo": "o/b2-GGUF", "file": "b.gguf"}], l2)
+check("select: skip recorded at its rank (int)", l2["skipped"]["bad-two"], 2)
+check("select: legacy string skip -> no crash, valid now -> selected",
+      [c["id"] for c in ms.select_challengers(
+          sc, {"seen": {}, "skipped": {"m1": "invalid shape"}})], ["m1"])
 
 # --- fail loud on 0 rows ---------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -127,14 +156,18 @@ def synth_fixture():
     ]
     return ({"gpus": synth_gpus, "models": models, "reported_runs": []})
 
-def run_cmd(td, gpujob_rc=0, cap=None, argv=None):
-    """Run cmd_vramladder in a sandbox; returns (ledger, latest, gpujob log lines)."""
+def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False):
+    """Run cmd_vramladder in a sandbox; returns (exit, ledger, latest, gpujob log lines).
+    seed_ledger pre-seeds the budget ledger (dedup tests); empty_stdout makes the
+    stub exit 0 without printing a job id (gpujob-accepted-but-silent test)."""
     stub = os.path.join(td, "gpujob-stub")
     log = os.path.join(td, "gpujob-args.log")
     with open(stub, "w") as f:
         f.write("#!/usr/bin/env bash\n"
                 f'printf \'%s\\n\' "$*" >> "{log}"\n'
-                f'[ "${{FAKE_GPUJOB_RC:-{gpujob_rc}}}" = 0 ] && {{ echo "20261222-fake-job-1"; exit 0; }} || exit 1\n')
+                + (f'[ "${{FAKE_GPUJOB_RC:-{gpujob_rc}}}" = 0 ] && exit 0 || exit 1\n'
+                   if empty_stdout else
+                   f'[ "${{FAKE_GPUJOB_RC:-{gpujob_rc}}}" = 0 ] && {{ echo "20261222-fake-job-1"; exit 0; }} || exit 1\n'))
     os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     fx2 = synth_fixture()
     ms.REPORT_DIR = td
@@ -147,6 +180,8 @@ def run_cmd(td, gpujob_rc=0, cap=None, argv=None):
                                     "reported_runs": "reported_runs"}[name]]
     os.environ["FAKE_GPUJOB_RC"] = str(gpujob_rc)
     os.environ["FAKE_GPUJOB_LOG"] = log
+    if seed_ledger is not None:
+        json.dump(seed_ledger, open(ms.VL_LEDGER, "w"))
     try:
         ms.cmd_vramladder(argv or [])
         exit_code = 0
@@ -191,6 +226,34 @@ check("cmd capped: ledger spent at cap", led["spent_min"], 240)
 check("cmd capped: capped model not marked seen",
       "gamma-mod" not in latest["seen"], True)
 
+# dedup ordering: a "submitting" ledger entry (crash mid-submit, or gpujob exit 0
+# with empty stdout) must be marked seen BEFORE selection -- never resubmitted
+today = time.strftime("%Y-%m-%d", time.gmtime())
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_ledger={"date": today, "spent_min": 120,
+                 "jobs": [{"model": "alpha-mod", "est_minutes": 120,
+                           "status": "submitting",
+                           "submitted": "2026-12-22T01:00:00Z"}]})
+check("cmd dedup: 'submitting' model not resubmitted",
+      any("alpha-mod" in ln for ln in lines), False)
+check("cmd dedup: the other two still submitted", len(lines), 2)
+check("cmd dedup: spent = seeded 120 + 240", led["spent_min"], 360)
+check("cmd dedup: alpha entry stays 'submitting'",
+      [j["status"] for j in led["jobs"] if j["model"] == "alpha-mod"], ["submitting"])
+check("cmd dedup: alpha marked seen at its rank",
+      latest["seen"].get("alpha-mod"), 1)
+
+# gpujob exit 0 with empty stdout: accepted, job id unknown -- must not crash
+# (IndexError on splitlines()[-1]) and must not be resubmitted
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), empty_stdout=True)
+check("cmd empty-stdout: exit 0", code, 0)
+check("cmd empty-stdout: all jobs recorded submitted",
+      [j["status"] for j in led["jobs"]], ["submitted"] * 3)
+check("cmd empty-stdout: job id placeholder recorded",
+      "no job id" in led["jobs"][0].get("job", ""), True)
+check("cmd empty-stdout: baseline seen advanced", len(latest["seen"]), 3)
+
 # dry-run baseline rule: no baseline, no ledger, report still written
 td = tempfile.mkdtemp()
 code, led, latest, lines = run_cmd(td, argv=["--dry-run"])
@@ -201,6 +264,37 @@ check("cmd dry-run: ledger NOT written", os.path.exists(ms.VL_LEDGER), False)
 check("cmd dry-run: report written",
       any("DRY RUN" in open(os.path.join(td, f)).read()
           for f in os.listdir(td) if f.endswith("-vramladder.md")), True)
+
+# --- main(): an HF fetch failure must be logged and must NOT advance `since`
+# past the failed repo (keep it retryable); a clean run does advance -----------
+def run_main(td, fail_ids):
+    ms.REPORT_DIR = td
+    ms.STATE = os.path.join(td, "last-scan.json")
+    json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+    listing = [{"id": f"org/m{i}", "createdAt": f"2026-02-0{i + 1}T00:00:00Z",
+                "tags": ["gguf"], "library_name": "", "safetensors": {},
+                "downloads": 1, "likes": 2} for i in range(2)]
+    def fake_api(url):
+        if "/api/models?" in url:
+            return listing
+        mid = url.split("/api/models/", 1)[-1].split("?")[0]
+        if mid in fail_ids:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        return {"id": mid, "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+    ms.api = fake_api
+    ms.main()
+    return json.load(open(ms.STATE))
+
+mtd = tempfile.mkdtemp()
+st = run_main(mtd, {"org/m1"})
+check("main: HF failure -> since NOT advanced (repo retryable)",
+      st["since"], "2026-01-01T00:00:00Z")
+check("main: HF failure -> ts NOT advanced (next run retries)", st["ts"], 0)
+check("main: HF failure logged with repo id",
+      any("org/m1" in ln for ln in open(os.path.join(mtd, "scan.log")).read().splitlines())
+      if os.path.exists(os.path.join(mtd, "scan.log")) else False, True)
+st = run_main(tempfile.mkdtemp(), set())
+check("main: clean run -> since advanced to newest", st["since"], "2026-02-02T00:00:00Z")
 
 print("model-scan-test:", "FAIL" if fails else "all pass")
 sys.exit(fails)

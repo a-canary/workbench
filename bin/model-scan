@@ -2,7 +2,7 @@
 """model-scan -- workbench inference-optimization model discovery (owner: workbench studio).
 
 Every 4 days, find new HuggingFace text-generation models worth benching for workbench.
-Envelope: ai-trainer-box PG500 = V100 32GB VRAM (sm70) + 32GB RAM + 80GB NVMe.
+Envelope: ai-trainer-box PG500 = V100 32GB VRAM (sm70) + 64GB RAM + 80GB NVMe.
 Filters: GGUF repos (llama.cpp-runnable), file <= 60GB (NVMe), text-generation pipeline.
 Writes a markdown report; never queues GPU work itself. What to run and how is the
 studio's decision -- it submits via the shared gpu-jobs utility (~/services/gpu-jobs),
@@ -26,10 +26,21 @@ REPORT_DIR = os.path.expanduser("/mnt/fast/repos/workbench/results/model-scan")
 INTERVAL_S = 4 * 86400
 MAX_CANDIDATES = 12
 
-def gguf_size_gb(siblings):
-    """Total GGUF size in GB from HF sibling entries. Real size, no clamp: the
-    <=60GB fit filter below must see true sizes (a clamp makes it a no-op)."""
-    return sum(s.get("size", 0) for s in siblings) / 1e9
+def gguf_size_gb(siblings, cap_gb=60):
+    """Size in GB of the largest single GGUF quant that fits `cap_gb`, else the
+    largest quant overall (still over cap, so the fit filter rejects it).
+    Per-quant, not repo total: shards of one quant (-0000N-of-0000M.gguf) sum
+    into one quant; an unsharded file is its own quant. A repo total hides a
+    small quant inside a big repo (70GB repo + 5GB quant = servable)."""
+    groups = {}
+    for s in siblings:
+        key = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", s.get("rfilename", ""))
+        groups[key] = groups.get(key, 0) + (s.get("size") or 0)
+    if not groups:
+        return 0.0
+    cap = cap_gb * 1e9
+    fitting = [v for v in groups.values() if v <= cap]
+    return max(fitting if fitting else groups.values()) / 1e9
 
 def gate():
     if os.path.exists(STATE):
@@ -43,6 +54,12 @@ def api(url):
     req = urllib.request.Request(url, headers={"User-Agent": "gpu-jobs-model-discovery"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
+
+def scan_log(msg):
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with open(os.path.join(REPORT_DIR, "scan.log"), "a") as f:
+        f.write(f"{stamp} model-scan: {msg}\n")
 
 def main():
     if not gate():
@@ -58,6 +75,7 @@ def main():
     newest = max((m.get("createdAt", "") for m in models), default=None)
 
     rows = []
+    failed = []  # repos whose detail fetch failed: keep retryable, do not advance `since`
     for m in models:
         mid = m.get("id", "")
         tags = m.get("tags", [])
@@ -74,8 +92,9 @@ def main():
                      if s.get("rfilename", "").endswith(".gguf")]
             if ggufs:
                 size_gb = gguf_size_gb(ggufs)
-        except Exception:
-            pass
+        except Exception as e:
+            failed.append(mid)
+            scan_log(f"HF fetch failed for {mid}: {e}")
         params = m.get("safetensors", {}) or {}  # noqa: E501 (size handled below)
         total_p = sum((v or {}).get("parameters", 0) for v in params.values() if isinstance(v, dict))
         rows.append({"id": mid, "created": m.get("createdAt"), "downloads": m.get("downloads"),
@@ -89,7 +108,7 @@ def main():
     date = time.strftime("%Y-%m-%d")
     path = os.path.join(REPORT_DIR, f"{date}-model-scan.md")
     with open(path, "w") as f:
-        f.write(f"# Model scan {date}\n\nEnvelope: V100 32GB (sm70) + 32GB RAM + 80GB NVMe.\n"
+        f.write(f"# Model scan {date}\n\nEnvelope: V100 32GB (sm70) + 64GB RAM + 80GB NVMe.\n"
                 f"New text-generation GGUF repos since last scan: {len(rows)}; with size info: {len(fits)}.\n\n")
         f.write("| model | created | params(B) | gguf files (GB) | downloads | likes |\n|---|---|---|---|---|---|\n")
         for r in fits[:MAX_CANDIDATES]:
@@ -97,7 +116,12 @@ def main():
                     f"| {r['params_b'] or '?'} | {r['gguf_files_gb']} | {r['downloads']} | {r['likes']} |\n")
         f.write("\nPick candidates, then run the standing workflow: snapshot + delta -> "
                 "up to 5 optimization iterations -> 1hr wikibench-25-v1.\n")
-    json.dump({"ts": time.time(), "since": newest}, open(STATE, "w"))
+    if failed:
+        # do NOT advance ts/since past a failed repo: the next run retries it
+        scan_log(f"{len(failed)} HF fetch(es) failed; since/ts NOT advanced "
+                 f"(failed repos retried next run): {', '.join(failed)}")
+    else:
+        json.dump({"ts": time.time(), "since": newest}, open(STATE, "w"))
     print(f"model-scan: wrote {path} ({len(fits)} candidates with size info)")
 
 # --- vramladder nightly challenger -------------------------------------------
@@ -218,21 +242,23 @@ def validate_challenger(c):
 
 def select_challengers(cands, latest):
     """Only new or moved-up entries become challengers; the champion never does.
-    `latest` is the diff baseline {seen: {id: rank}, skipped: {id: reason}} and is
-    mutated: invalid-shape candidates are recorded as skipped at their current rank.
-    Budget-capped and failed-submit candidates are deliberately NOT recorded, so the
-    next run retries them."""
-    handled = {**latest.get("seen", {}), **latest.get("skipped", {})}
+    `latest` is the diff baseline {seen: {id: rank}, skipped: {id: rank}} and is
+    mutated: invalid-shape candidates are recorded in skipped at their current
+    rank (an int -- a string here crashes the rank comparison below) and are
+    retried on a later run once their shape validates; they never suppress
+    selection. Budget-capped and failed-submit candidates are deliberately NOT
+    recorded, so the next run retries them."""
+    seen = latest.get("seen", {})
     out = []
     for c in cands:
         if c["id"] == CHAMPION_ID:
             continue
         if not validate_challenger(c):
-            latest.setdefault("skipped", {})[c["id"]] = "invalid shape"
+            latest.setdefault("skipped", {})[c["id"]] = c["rank"]
             continue
-        hr = handled.get(c["id"])
+        hr = seen.get(c["id"])
         if hr is not None and c["rank"] >= hr:
-            continue  # already submitted or skipped, and not moved up
+            continue  # already submitted, and not moved up
         out.append(c)
     return out[:MAX_CHALLENGERS]
 
@@ -259,19 +285,20 @@ def cmd_vramladder(argv):
               else {"date": date, "candidates": [], "seen": {}, "skipped": {}})
     latest["date"] = date
     latest["candidates"] = cands
+    led = vl_ledger(date)
+    # dedup BEFORE selection: models with a today job already submitted/submitting
+    # are marked seen, so a crash mid-submit (or gpujob exit 0 with empty stdout)
+    # can never double-submit
+    rank_of = {c["id"]: c["rank"] for c in cands}
+    for j in led["jobs"]:
+        if j.get("status") in ("submitted", "submitting"):
+            latest.setdefault("seen", {})[j["model"]] = rank_of.get(j["model"], 0)
     challengers = select_challengers(cands, latest)
     jobs = [{"id": c["id"], "est_minutes": BENCH_TIMEOUT_MIN,
              # 40 GiB cap: box2 has 64 GB RAM; a mostly-CPU-resident big quant still
              # needs size+overhead, but never more than the box can give
              "mem_gib": min(40, math.ceil(c["size_gb"] or 0) + 4), "cand": c}
             for c in challengers]
-    led = vl_ledger(date)
-    # dedup: models with a today job already submitted/submitting are handled
-    # (a leftover "submitting" means a crash mid-submit -- never double-submit)
-    rank_of = {c["id"]: c["rank"] for c in cands}
-    for j in led["jobs"]:
-        if j.get("status") in ("submitted", "submitting"):
-            latest.setdefault("seen", {})[j["model"]] = rank_of.get(j["model"], 0)
 
     path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
     with open(path, "w") as f:
@@ -294,7 +321,7 @@ def cmd_vramladder(argv):
         for c in challengers:
             f.write(f"- {c['name']} ({c['quant']}, {c['size_gb']} GB) -- submit attempt below\n")
         for c in sorted(latest.get("skipped", {})):
-            f.write(f"- skipped: {c} ({latest['skipped'][c]})\n")
+            f.write(f"- skipped: {c} (invalid shape at rank {latest['skipped'][c]})\n")
         f.write(f"\nBudget: {led['spent_min']} GPU-min spent tonight of {NIGHT_CAP_MIN} cap.\n")
 
     if "--dry-run" in argv:
@@ -340,7 +367,8 @@ def cmd_vramladder(argv):
             failures += 1
             continue
         entry["status"] = "submitted"
-        entry["job"] = r.stdout.strip().splitlines()[-1]
+        lines = r.stdout.strip().splitlines()
+        entry["job"] = lines[-1] if lines else "(gpujob exit 0, no job id on stdout)"
         json.dump(led, open(VL_LEDGER, "w"), indent=1)
         latest.setdefault("seen", {})[c["id"]] = c["rank"]  # baseline advances per success
         json.dump(latest, open(VL_LATEST, "w"), indent=1)
