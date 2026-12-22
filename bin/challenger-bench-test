@@ -31,6 +31,9 @@ EOF
   cat > "$td/stubs/hf" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_HF_LOG"
+# FAKE_HF_HANG: block (in 1s slices so a SIGTERM trap can fire promptly) so
+# the kill test can signal the bench mid-download (defend r8 block 1)
+if [ -n "${FAKE_HF_HANG:-}" ]; then while :; do /bin/sleep 1; done; fi
 # strict argv: exactly `download <repo> --local-dir <dir> -- <file>`. Any stray
 # argument (e.g. a `2"$HF_ERR"` glued into the word instead of a redirect)
 # must fail loudly here so the bench cannot silently swallow it (defend r7)
@@ -89,6 +92,10 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         if self.path == "/health":
+            if os.environ.get("FAKE_NEVER_HEALTHY"):
+                # process stays alive but never returns 200: the bench must
+                # exhaust the health loop and say "not healthy" (defend r8 block 2)
+                self.send_response(503); self.end_headers(); return
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.end_headers(); self.wfile.write(b'{"status":"ok"}')
             if os.environ.get("FAKE_DIE_AFTER_HEALTH"):
@@ -132,7 +139,7 @@ run_bench() { # run_bench <td> <file> [extra env assignments...]
       CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
       CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
       FAKE_HF_LOG="$td/hf-args.log" \
-      FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
+      FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
       "$@" bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$file"
 }
 
@@ -200,7 +207,7 @@ check "df-fail: reason is not insufficient disk" "$(verdict_field "$td" reason |
 #    XL2 lookalike, not the mmproj sidecar, not README (defend r5 lookalike block)
 td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1
-check "files: both shards downloaded" "$(grep -c 'UD-Q4_K_XL/m-UD-Q4_K_XL-0000' "$td/hf-args.log")" "2"
+check "files: all 3 shards downloaded" "$(grep -c 'UD-Q4_K_XL/m-UD-Q4_K_XL-0000' "$td/hf-args.log")" "3"
 check "files: lookalike label excluded" "$(grep -c 'UD-Q4_K_XL2' "$td/hf-args.log")" "0"
 check "files: mmproj sidecar excluded" "$(grep -c 'mmproj' "$td/hf-args.log")" "0"
 check "files: non-gguf excluded" "$(grep -c 'README' "$td/hf-args.log")" "0"
@@ -255,6 +262,16 @@ check "listing fail: reason names listing failure" "$(verdict_field "$td" reason
 check "listing fail: stub stderr in reason" "$(verdict_field "$td" reason | grep -c 'stub hub: simulated listing failure')" "1"
 check "listing fail: not misreported as not-found" "$(verdict_field "$td" reason | grep -c 'not found')" "0"
 check "listing fail: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 6c. non-numeric df Available fails CLOSED as "df failed", never fails open
+#     into a download (defend r8 block 6)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB='N/A' >/dev/null 2>&1; rc=$?
+check "df-nonnumeric: exit 4" "$rc" "4"
+check "df-nonnumeric: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "df-nonnumeric: reason names df failure" "$(verdict_field "$td" reason | grep -c 'df failed')" "1"
+check "df-nonnumeric: reason is not insufficient disk" "$(verdict_field "$td" reason | grep -c 'insufficient disk')" "0"
+check "df-nonnumeric: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
 
 # 9. mid-way download failure: trap (installed before the download loop) removes
 #    the partial download dir
@@ -318,6 +335,43 @@ check "unhealthy: note verdict" "$(verdict_field "$td" verdict)" "note"
 # is reported as died, not waited on for 7.5 min and called "not healthy"
 check "unhealthy: died-immediately names died branch" "$(verdict_field "$td" reason | grep -c 'died during load')" "1"
 check "unhealthy: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 14b. server stays alive but /health never returns 200 -> the "not healthy"
+#      branch itself (shortened health loop via CHALLENGER_HEALTH_TRIES)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEVER_HEALTHY=1 CHALLENGER_HEALTH_TRIES=3 >/dev/null 2>&1; rc=$?
+check "never-healthy: exit 4" "$rc" "4"
+check "never-healthy: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "never-healthy: reason names not-healthy branch" "$(verdict_field "$td" reason | grep -c 'server not healthy')" "1"
+check "never-healthy: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 22. incomplete shard set: planner file is -00001-of-00003 but only 2 shards
+#     exist -> note "incomplete shard set", no bench (defend r8 block 5)
+td=$(sandbox)
+rc=$(run_quant "$td" UD-Q4_K_XL UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf')
+check "incomplete shards: exit 4" "$rc" "4"
+check "incomplete shards: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "incomplete shards: reason names branch" "$(verdict_field "$td" reason | grep -c 'incomplete shard set')" "1"
+
+# 23. killed job (SIGTERM mid-download) still files a note verdict naming the
+#     signal, instead of dying verdict-less (defend r8 block 1a)
+td=$(sandbox)
+set -m  # background jobs get their own process group, so the kill below
+        # hits the whole job (bench + hung hf) like a real preemption does
+env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+    CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+    CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+    FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_HANG=1 \
+    FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
+    bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1 &
+BP=$!
+for _ in $(seq 50); do [ -s "$td/hf-args.log" ] && break; /bin/sleep 0.1; done
+kill -TERM -$BP 2>/dev/null; wait "$BP"; rc=$?
+set +m
+check "killed: exit 143" "$rc" "143"
+check "killed: note verdict filed" "$(verdict_field "$td" verdict)" "note"
+check "killed: reason names signal" "$(verdict_field "$td" reason | grep -c 'killed: TERM')" "1"
+check "killed: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
 
 # 15. server passes health then the process dies -> named note verdict, cleanup
 #     (the died-during-load branch)

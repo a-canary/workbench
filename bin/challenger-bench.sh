@@ -93,6 +93,12 @@ cleanup() {
   rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
 }
 trap cleanup EXIT
+# a killed job (gpujob preemption, OOM, operator kill) must still file a
+# verdict instead of dying verdict-less (defend r8 block 1a). fail_note exits,
+# so the EXIT trap still cleans up the download dir.
+on_signal() { fail_note "killed: $1" 143; }
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
 
 # exact quant file set: download ONLY the planner's chosen file (+ its shards in the
 # same -NNNNN-of-MMMMM series). Using the exact file -- not a quant-label glob --
@@ -136,7 +142,11 @@ if [ "$DF_RC" -ne 0 ]; then
   fail_note "df failed (rc=$DF_RC) checking free space on $DL"
 fi
 AVAIL_KB=$(printf '%s\n' "$DF_OUT" | awk 'NR==2{print $4}')
-if [ -z "$AVAIL_KB" ] || [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
+# non-numeric Available (e.g. "N/A") must fail CLOSED as df failure: the old
+# `[ -z ... ] || [ ... -lt ... ]` errored on non-numeric input (rc 2) and fell
+# through, downloading anyway (defend r8 block 6)
+case "$AVAIL_KB" in ''|*[!0-9]*) fail_note "df failed: non-numeric Available '$AVAIL_KB' on $DL" ;; esac
+if [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
   fail_note "insufficient disk: need ~${SIZE_GB}GB+2GiB headroom, have $(( ${AVAIL_KB:-0} / 1048576 ))GB free"
 fi
 
@@ -151,8 +161,19 @@ while IFS= read -r f; do
     || fail_note "hf download failed for $REPO $f: $(head -c 300 "$HF_ERR" | tr '\n' ' ')"
   rm -f "$HF_ERR"
 done <<< "$FILES"
+# shard completeness: a -NNNNN-of-MMMMM series must land with all M shards,
+# else the bench would serve a truncated model and report a bogus number
+# (defend r8 block 5). Count from the first selected file, not the planner's
+# $FILE (case-insensitive match may pick a differently-cased repo name).
 GGUF=$(find "$DL" -name '*.gguf' | sort | head -1)
 [ -n "$GGUF" ] || fail_note "no GGUF matched quant $QUANT in $REPO"
+FIRST=$(printf '%s\n' "$FILES" | head -1)
+SHARD_M=$(printf '%s' "$FIRST" | sed -n 's/.*-of-\([0-9][0-9]*\)\.gguf$/\1/p')
+[ -n "$SHARD_M" ] && SHARD_M=$((10#$SHARD_M))  # 00003 -> 3 (leading zeros)
+if [ -n "$SHARD_M" ]; then
+  SHARD_CNT=$(find "$DL" -name '*.gguf' | grep -Ec -- "-of-0*$SHARD_M\.gguf$" || true)  # 0* absorbs zero-padding (00003)
+  [ "$SHARD_CNT" = "$SHARD_M" ] || fail_note "incomplete shard set: got $SHARD_CNT of $SHARD_M shards for $FIRST"
+fi
 
 # 2. serve (bench-only port; the serving lane owns :8092 and laneproxy)
 if [ -n "${LLAMA_SERVER_BIN:-}" ]; then
@@ -170,12 +191,14 @@ fi
   > "$LOGD/challenger-$SLUG.log" 2>&1 &
 echo $! > "$PIDFILE"
 ok=0
-for i in $(seq 90); do  # 7.5 min load ceiling
+HEALTH_TRIES=${CHALLENGER_HEALTH_TRIES:-90}   # env overrides so tests do not pay 7.5 min
+HEALTH_WAIT=${CHALLENGER_HEALTH_SLEEP:-5}
+for i in $(seq "$HEALTH_TRIES"); do  # 7.5 min load ceiling
   # liveness first: a server that dies immediately must be reported as died,
   # not waited on for 7.5 min and called "not healthy" (defend r6)
   kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server process died during load"; }
   if curl -s -m3 -o /dev/null -f "http://127.0.0.1:$PORT/health"; then ok=1; break; fi
-  sleep 5
+  sleep "$HEALTH_WAIT"
 done
 [ "$ok" = 1 ] || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
 # still alive after health? (it may die between the probe and the alias check)
