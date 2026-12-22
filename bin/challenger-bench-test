@@ -110,6 +110,8 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(body)
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        if any(s and s in body for s in os.environ.get("FAKE_FAIL_PROMPT_SUBSTRS", "").split(",")):
+            self.send_response(500); self.end_headers(); return
         if os.environ.get("FAKE_FAIL_PROMPT_SUBSTR") and os.environ.get("FAKE_FAIL_PROMPT_SUBSTR") in body:
             # one prompt 500s: the bench must skip it, not lose the whole battery
             self.send_response(500); self.end_headers(); return
@@ -138,6 +140,16 @@ run_bench() { # run_bench <td> <file> [extra env assignments...]
   env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
       CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
       CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" \
+      FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
+      "$@" bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$file"
+}
+
+run_bench_nobin() { # like run_bench but LLAMA_SERVER_BIN UNSET (binary resolution tests)
+  local td=$1 file=$2; shift 2
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" \
       FAKE_HF_LOG="$td/hf-args.log" \
       FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
       "$@" bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$file"
@@ -322,7 +334,7 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 LLAMA_SERVER_BIN="$td/no-llama" >/dev/null 2>&1; rc=$?
 check "nollama: exit 4" "$rc" "4"
 check "nollama: note verdict" "$(verdict_field "$td" verdict)" "note"
-check "nollama: note names branch" "$(verdict_field "$td" reason | grep -c 'no llama-server')" "1"
+check "nollama: note names branch" "$(verdict_field "$td" reason | grep -c 'llama-server not found')" "1"
 check "nollama: download cleaned" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
 
 # 14. server never becomes healthy -> named note verdict, cleanup
@@ -449,6 +461,44 @@ echo "$FAKEBIN" > "$td/logs/challenger-$SLUG.pid"
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
 check "stale-pid: llama-server-named foreign process survived" "$(kill -0 "$FAKEBIN" 2>/dev/null && echo alive || echo dead)" "alive"
 kill "$FAKEBIN" 2>/dev/null || true
+
+# 22. defend r10 block 1: prompt failures are reported (index + error on
+#     stderr) and counted as prompts_ok; >= half ok still promotes.
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_FAIL_PROMPT_SUBSTRS='Romeo' >"$td/out.log" 2>"$td/err.log"; rc=$?
+check "prompt-fail 1/5: exit 0" "$rc" "0"
+check "prompt-fail 1/5: still promote" "$(verdict_field "$td" verdict)" "promote"
+check "prompt-fail 1/5: prompts_ok recorded" "$(verdict_field "$td" prompts_ok)" "4/5"
+check "prompt-fail 1/5: index + error on stderr" "$(grep -c 'prompt 2 failed' "$td/err.log")" "1"
+# fewer than half ok -> note "decode measurement unreliable", never promote
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_FAIL_PROMPT_SUBSTRS='Romeo,shader,apology' >"$td/out.log" 2>"$td/err.log"; rc=$?
+check "prompt-fail 3/5: exit 0" "$rc" "0"
+check "prompt-fail 3/5: note, not promote" "$(verdict_field "$td" verdict)" "note"
+check "prompt-fail 3/5: prompts_ok recorded" "$(verdict_field "$td" prompts_ok)" "2/5"
+check "prompt-fail 3/5: unreliable reason" "$(verdict_field "$td" reason)" "decode measurement unreliable: 2/5 prompts ok"
+check "prompt-fail 3/5: each failure on stderr" "$(grep -c 'prompt .* failed' "$td/err.log")" "3"
+
+# 23. defend r10 block 2: binary resolution without LLAMA_SERVER_BIN
+# (a) PATH stub named llama-server is found
+td=$(sandbox)
+run_bench_nobin "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1; rc=$?
+check "bin-resolution (a): PATH llama-server exit 0" "$rc" "0"
+check "bin-resolution (a): PATH llama-server promote" "$(verdict_field "$td" verdict)" "promote"
+# (b) only the master fallback exists -> it is used
+td=$(sandbox)
+mkdir -p "$td/fakemaster"; cp "$td/stubs/llama-server" "$td/fakemaster/llama-server"; chmod +x "$td/fakemaster/llama-server"
+rm -f "$td/stubs/llama-server"
+run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/fakemaster/llama-server" LLAMA_GLIMMER_BIN="$td/no-glimmer" >/dev/null 2>&1; rc=$?
+check "bin-resolution (b): master fallback exit 0" "$rc" "0"
+check "bin-resolution (b): master fallback promote" "$(verdict_field "$td" verdict)" "promote"
+# (c) none exist -> distinct "llama-server not found" note
+td=$(sandbox)
+rm -f "$td/stubs/llama-server"
+run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/no-master" LLAMA_GLIMMER_BIN="$td/no-glimmer" >/dev/null 2>&1; rc=$?
+check "bin-resolution (c): no binary exit 4" "$rc" "4"
+check "bin-resolution (c): note verdict" "$(verdict_field "$td" verdict)" "note"
+check "bin-resolution (c): distinct reason" "$(verdict_field "$td" reason)" "llama-server not found"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails
