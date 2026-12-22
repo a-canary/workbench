@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# model-scan-test -- vramladder challenger: fixture -> candidate list, challenger
+# diff (new or moved-up only, champion excluded), and the 480-GPU-minute nightly
+# budget. Fixture is real vramladder data saved under bin/testdata/.
+# Run: bin/model-scan-test   (exit 0 = all pass)
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+python3 - "$here" <<'PY'
+import importlib.util, json, os, sys, tempfile
+from importlib.machinery import SourceFileLoader
+
+here = sys.argv[1]
+loader = SourceFileLoader("ms", os.path.join(here, "model-scan"))
+spec = importlib.util.spec_from_loader("ms", loader)
+ms = importlib.util.module_from_spec(spec)
+loader.exec_module(ms)
+
+fails = 0
+def check(name, got, want):
+    global fails
+    if got == want:
+        print(f"PASS  {name}")
+    else:
+        print(f"FAIL  {name}: got {got!r} want {want!r}")
+        fails = 1
+
+fx = json.load(open(os.path.join(here, "testdata", "vramladder-fixture.json")))
+
+# --- parse: fixture -> ranked candidate list ----------------------------------
+cands = ms.parse_vramladder(fx["gpus"], fx["models"], fx["runs"])
+check("parse row count", len(cands), 2)
+c1, c2 = cands
+# rank 1: agent-use model, largest fitting GGUF quant (72.12 <= 32+64), no matching run
+check("parse[0] id", c1["id"], "deepseek-v4-1-flash")
+check("parse[0] quant", c1["quant"], "ISTA-Coder-IQ2_XXS (pruned)")
+check("parse[0] size_gb", c1["size_gb"], 72.12)
+check("parse[0] quality", c1["quality_score"], 90)
+check("parse[0] tps", c1["tps"], None)
+check("parse[0] proven", c1["proven_on_gpu"], False)
+check("parse[0] rank", c1["rank"], 1)
+# rank 2: champion -- proven on the V100 by a UD-Q4_K_XL run; tok/s only from that
+# quant's runs ([170,200] -> 185.0), not from the model's FP8 run
+check("parse[1] id", c2["id"], "qwen4-35b-a3b")
+check("parse[1] quant", c2["quant"], "UD-Q4_K_XL")
+check("parse[1] proven", c2["proven_on_gpu"], True)
+check("parse[1] tps", c2["tps"], 185.0)
+check("parse[1] rank", c2["rank"], 2)
+
+# --- parse: filters ------------------------------------------------------------
+synth_gpus = [{"id": "tesla-v100-32gb", "vram_gb": 32}]
+synth_models = [
+    {"id": "too-big", "name": "Too Big", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "Q4_K_M", "size_gb": 120.0, "repo": "x/y-GGUF", "format": "gguf"}]},
+    {"id": "chat-only", "name": "Chat Only", "use_cases": ["chat"], "quality_score": 99,
+     "quants": [{"label": "Q4_K_M", "size_gb": 5.0, "repo": "x/z-GGUF", "format": "gguf"}]},
+    {"id": "no-gguf", "name": "No GGUF", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "FP8", "size_gb": 5.0, "repo": "x/w", "format": "fp8"}]},
+]
+check("filter: non-fitting / chat-only / no-gguf excluded",
+      [c["id"] for c in ms.parse_vramladder(synth_gpus, synth_models, [])], [])
+try:
+    ms.parse_vramladder([{"id": "other", "vram_gb": 8}], synth_models, [])
+    check("parse: unknown gpu raises", "no-raise", "ValueError")
+except ValueError:
+    check("parse: unknown gpu raises", "ValueError", "ValueError")
+
+# --- diff: only new or moved-up entries; champion never a challenger ------------
+check("diff fresh: champion excluded", [c["id"] for c in ms.diff_challengers(cands, [])],
+      ["deepseek-v4-1-flash"])
+check("diff unchanged: none", [c["id"] for c in ms.diff_challengers(cands, cands)], [])
+prev_moved = [{"id": "qwen4-35b-a3b", "rank": 1}, {"id": "deepseek-v4-1-flash", "rank": 2}]
+check("diff moved-up: champion drops, risen model stays",
+      [c["id"] for c in ms.diff_challengers(cands, prev_moved)], ["deepseek-v4-1-flash"])
+check("diff dropped: model that fell in rank is not a challenger",
+      [c["id"] for c in ms.diff_challengers(cands, [{"id": "deepseek-v4-1-flash", "rank": 1}])], [])
+
+# --- budget: stop at the 480-minute nightly cap ---------------------------------
+jobs5 = [{"id": f"j{i}", "est_minutes": 120} for i in range(5)]
+acc, rej = ms.plan_budget(jobs5, 0)
+check("budget from 0: 4 accepted", len(acc), 4)
+check("budget from 0: 1 rejected", len(rej), 1)
+check("budget from 0: spent at cap", sum(j["est_minutes"] for j in acc), 480)
+acc, rej = ms.plan_budget(jobs5, 360)  # 360+120=480 fits exactly; next does not
+check("budget from 360: 1 accepted (inclusive)", len(acc), 1)
+check("budget from 360: 4 rejected", len(rej), 4)
+acc, rej = ms.plan_budget(jobs5, 480)  # cap already reached
+check("budget from 480: none accepted", len(acc), 0)
+
+# --- fail loud on 0 rows ---------------------------------------------------------
+with tempfile.TemporaryDirectory() as td:
+    ms.REPORT_DIR = td
+    try:
+        ms.require_rows([])
+        check("require_rows: 0 rows exits 1", "no-exit", "SystemExit(1)")
+    except SystemExit as e:
+        check("require_rows: 0 rows exits 1", e.code, 1)
+
+print("model-scan-test:", "FAIL" if fails else "all pass")
+sys.exit(fails)
+PY
