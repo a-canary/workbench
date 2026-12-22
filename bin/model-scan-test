@@ -633,9 +633,76 @@ check("collect fresh job: no synthesized verdict (still in window)", cl["verdict
 cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
                          {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
                                              "verdict": "promote", "decode_tps_median": 200.0,
-                                             "gate_tps": 70.0, "reason": "above gate"}})
+                                             "gate_tps": 70.0, "reason": "above gate",
+                                             "ts": ago(190)}})  # filed after submit (ago(200))
 check("collect stale job with verdict file: no duplicate synthesis", len(cl["verdicts"]), 1)
 check("collect stale job with verdict file: real verdict kept", cl["verdicts"][0]["verdict"], "promote")
+
+# --- defend r9 block 1: a verdict only matches a job when filed at/after
+#     its submit -- an older night's verdict must not mask a killed re-bench --
+night1_verdict = {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
+                  "verdict": "promote", "decode_tps_median": 200.0,
+                  "gate_tps": 70.0, "reason": "above gate", "ts": ago(300)}  # night 1
+night2_job = dict(stale_job, submitted=ago(200))  # re-bench submitted later, then killed
+td2 = tempfile.mkdtemp()
+cl = collect_with_ledger(td2, [night2_job], {"alpha-mod.json": night1_verdict})
+check("collect two-night: killed re-bench still gets synthesized note", len(cl["verdicts"]), 2)
+check("collect two-night: synthesized note is killed-or-lost",
+      sorted(v["reason"] for v in cl["verdicts"] if v["verdict"] == "note"),
+      ["no verdict: job killed or lost"])
+rep2 = open(os.path.join(td2, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("collect two-night: report lines show verdict dates", ago(300)[:10] in rep2, True)
+# (the synthesized note is stamped now, so its date is today's)
+check("collect two-night: synthesized note dated today",
+      any(v["reason"] == "no verdict: job killed or lost" and v.get("ts", "")[:10] == time.strftime("%Y-%m-%d")
+          for v in cl["verdicts"]), True)
+
+# --- defend r9 block 2a: api_page parses a real-format Link header ---
+# Fresh module copy: earlier tests replace ms.api_page with lambdas.
+import importlib.machinery as _ilm, importlib.util as _ilu
+_loader = _ilm.SourceFileLoader("ms_fresh", os.path.join(here, "model-scan"))
+_msf = _ilu.module_from_spec(_ilu.spec_from_loader("ms_fresh", _loader))
+_loader.exec_module(_msf)
+class _FakeResp:
+    def __init__(self, payload, link):
+        self._payload = payload; self.headers = {"Link": link}
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps(self._payload).encode()
+_old_urlopen = _msf.urllib.request.urlopen
+_msf.urllib.request.urlopen = lambda req, timeout=30: _FakeResp(
+    [{"id": "org/x"}],
+    '<https://huggingface.co/api/models?cursor=abc&limit=100>; rel="next", '
+    '<https://huggingface.co/api/models?cursor=0&limit=100>; rel="prev"')
+try:
+    _page, _nxt = _msf.api_page("https://huggingface.co/api/models?limit=100")
+finally:
+    _msf.urllib.request.urlopen = _old_urlopen
+check("api_page: returns payload", _page, [{"id": "org/x"}])
+check("api_page: Link next cursor URL", _nxt,
+      "https://huggingface.co/api/models?cursor=abc&limit=100")
+_msf.urllib.request.urlopen = lambda req, timeout=30: _FakeResp([{"id": "org/y"}], "")
+try:
+    _page, _nxt = _msf.api_page("https://huggingface.co/api/models?limit=100")
+finally:
+    _msf.urllib.request.urlopen = _old_urlopen
+check("api_page: no Link header -> next is None", _nxt, None)
+
+# --- defend r9 block 2b: pagination ending before the watermark = truncated ---
+ms.api_page = lambda url: ([{"id": "org/new", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "safetensors": {},
+                             "downloads": 1, "likes": 2}], None)  # no next: never hit watermark
+_got, _newest, _hit_cap, _oldest = ms.collect_models("2026-01-01T00:00:00Z")
+check("collect_models: exhausted before watermark flagged truncated", _hit_cap, True)
+check("collect_models: exhausted run still returns collected rows", [m["id"] for m in _got], ["org/new"])
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: {"id": "org/new", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("main exhausted before watermark: report states truncated window",
+      "truncated: older models between 2026-01-01T00:00:00Z and 2026-03-01T00:00:00Z skipped" in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
 
 # --- defend r8 block 3: state/ledger branches that had no test (each was
 #     verified by deleting the branch's line and watching a test go red) -----
