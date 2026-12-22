@@ -294,13 +294,20 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
         if gpu_id in (r.get("gpu_ids") or []):
             runs_by_model.setdefault(r.get("model_id"), []).append(r)
     cands = []
+    skipped = 0  # malformed rows: counted and reported, never fatal (defend r16)
     for m in models:
+        if m.get("quality_score") is not None and not isinstance(m.get("quality_score"), (int, float)):
+            skipped += 1  # non-numeric quality_score would break the sort
+            continue
         if use and use not in (m.get("use_cases") or []):
             continue
         # GGUF quants only: box2 serves llama.cpp, and the site also lists FP8/MLX/
         # safetensors entries that are not llama-server-runnable.
         quants = [q for q in (m.get("quants") or [])
-                  if q.get("size_gb") and str(q.get("format", "")).startswith("gguf")]
+                  if isinstance(q.get("size_gb"), (int, float)) and isinstance(q.get("label"), str)
+                  and str(q.get("format", "")).startswith("gguf")]
+        if (m.get("quants") or []) and not quants:
+            skipped += 1  # quants present but none well-formed (bad size_gb / no label)
         if not quants:
             continue
         mruns = runs_by_model.get(m.get("id"), [])
@@ -328,6 +335,8 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
     cands.sort(key=lambda c: (-(c["quality_score"] or 0), -(c["tps"] or 0)))
     for i, c in enumerate(cands):
         c["rank"] = i + 1
+    if skipped:
+        print(f"skipped {skipped} malformed ladder rows")
     return cands
 
 # Strict shape checks before any vramladder-supplied string reaches gpujob,

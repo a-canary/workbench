@@ -10,7 +10,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 python3 - "$here" <<'PY'
-import importlib.util, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse
+import contextlib, io, importlib.util, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse
 from importlib.machinery import SourceFileLoader
 
 here = sys.argv[1]
@@ -736,6 +736,46 @@ check("collect failed-status stale job: no killed-or-lost synthesis", cl["verdic
 bad_stamp_job = dict(stale_job, submitted="not-a-timestamp")
 cl = collect_with_ledger(tempfile.mkdtemp(), [bad_stamp_job])
 check("collect unparseable submit stamp: no killed-or-lost synthesis", cl["verdicts"], [])
+
+# --- defend r16 block 1: parse skips malformed rows, one bad row is not fatal ---
+_good = {"id": "good", "use_cases": ["agent"], "quality_score": 9.0,
+         "quants": [{"label": "UD-Q4_K_XL", "size_gb": 12.0, "format": "gguf", "repo": "o/good-GGUF", "file": "q/1.gguf"}]}
+_bad_size = dict(_good, id="bad-size", quants=[dict(_good["quants"][0], size_gb="12GB")])
+_bad_qs = dict(_good, id="bad-qs", quality_score="high")
+_bad_label = dict(_good, id="bad-label", quants=[{k: v for k, v in _good["quants"][0].items() if k != "label"}])
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    _c = ms.parse_vramladder(synth_gpus, [_bad_size, _good, _bad_qs, _bad_label], [])
+check("parse malformed: only the good row survives", [c["id"] for c in _c], ["good"])
+check("parse malformed: counted note printed", _buf.getvalue().strip(), "skipped 3 malformed ladder rows")
+
+# --- defend r16 block 3a: unparseable verdict ts never matches a stale job ---
+cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
+                         {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
+                                             "verdict": "promote", "decode_tps_median": 200.0,
+                                             "gate_tps": 70.0, "reason": "above gate",
+                                             "ts": "garbage-stamp"}})
+check("collect verdict with unparseable ts: killed-or-lost still synthesized", len(cl["verdicts"]), 2)
+check("collect verdict with unparseable ts: synthesis reason kept",
+      sorted(v["reason"] for v in cl["verdicts"]), ["above gate", "no verdict: job killed or lost"])
+
+# --- defend r16 block 3b: main() page-capped report line ---
+_old_max_pages_main = ms.MAX_PAGES; ms.MAX_PAGES = 1
+_old_api_page_main = ms.api_page
+ms.api_page = lambda url: ([{"id": "org/pc", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "safetensors": {},
+                             "downloads": 1, "likes": 2}], "https://huggingface.co/api/models?cursor=1")
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: {"id": "org/pc", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+try:
+    ms.main()
+finally:
+    ms.MAX_PAGES = _old_max_pages_main
+    ms.api_page = _old_api_page_main
+check("main page-capped: report states the cap",
+      "pagination capped at 1 pages" in open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
 
 # --- defend r11 block 4: select_challengers cap (was untested) ---
 cap_cands = [{"id": f"m{i}", "rank": i + 1, "quant": "UD-Q4_K_XL", "repo": f"o/m{i}-GGUF", "file": "q/m-1.gguf"} for i in range(5)]
