@@ -96,6 +96,8 @@ def scan_log(msg):
     with open(os.path.join(REPORT_DIR, "scan.log"), "a") as f:
         f.write(f"{stamp} model-scan: {msg}\n")
 
+MAX_PAGES = 50  # page-count cap on collect_models (defend r15): a Link chain
+                # with no terminating watermark must not page forever
 COLLECT_CAP = 2000  # row cap on collect_models (defend r7): newest-first
                     # paging reaches recent models first, so a cap hit only
                     # ever drops OLD rows, never the new ones
@@ -109,13 +111,18 @@ def collect_models(since):
     fixed the inverted stop but kept that flaw). At most COLLECT_CAP rows; if
     the cap is hit before reaching `since`, the caller still advances `since`
     to the newest row and reports the skipped window loudly in the report.
-    Returns (models, newest_created_at, hit_cap, oldest_seen)."""
-    out, newest, hit_cap, oldest_seen = [], None, False, None
+    Returns (models, newest_created_at, hit_cap, oldest_seen, page_capped)."""
+    out, newest, hit_cap, oldest_seen, page_capped = [], None, False, None, False
     seen_ids = set()  # cursor pages can overlap; collect each model once
     qs = urllib.parse.urlencode({"pipeline_tag": "text-generation", "sort": "createdAt",
                                  "direction": "-1", "limit": 100})
     url = f"https://huggingface.co/api/models?{qs}"
+    pages = 0
     while url:
+        pages += 1
+        if pages > MAX_PAGES:
+            page_capped = True  # Link chain outlived the cap: stop, do not page forever
+            break
         page, url = api_page(url)
         if not page:
             break
@@ -127,7 +134,7 @@ def collect_models(since):
                 if oldest_seen is None or created < oldest_seen:
                     oldest_seen = created
             if since and created and created <= since:
-                return out, newest, hit_cap, oldest_seen  # watermark: rest is older
+                return out, newest, hit_cap, oldest_seen, page_capped  # watermark: rest is older
             mid = m.get("id")
             if mid in seen_ids:
                 continue  # overlapping cursor page: already collected
@@ -135,13 +142,15 @@ def collect_models(since):
             out.append(m)
             if len(out) >= COLLECT_CAP:
                 hit_cap = True
-                return out, newest, hit_cap, oldest_seen
+                return out, newest, hit_cap, oldest_seen, page_capped
     # Pages exhausted without ever hitting the `since` watermark: treat as
     # truncation (the caller reports the skipped window loudly) rather than
     # silently claiming the window was fully scanned (defend r9 block 2b).
     if since and oldest_seen and oldest_seen > since:
         hit_cap = True
-    return out, newest, hit_cap, oldest_seen
+    if page_capped:
+        hit_cap = True
+    return out, newest, hit_cap, oldest_seen, page_capped
 
 def main():
     if not gate():
@@ -149,7 +158,7 @@ def main():
     os.makedirs(REPORT_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     since = json.load(open(STATE)).get("since") if os.path.exists(STATE) else None
-    models, newest, hit_cap, oldest_seen = collect_models(since)
+    models, newest, hit_cap, oldest_seen, page_capped = collect_models(since)
 
     rows = []
     failed = []  # repos whose detail fetch failed: keep retryable, do not advance `since`
@@ -195,7 +204,10 @@ def main():
         for r in fits[:MAX_CANDIDATES]:
             f.write(f"| [{r['id']}]({r['url']}) | {r['created'][:10] if r['created'] else '?'} "
                     f"| {r['params_b'] or '?'} | {r['gguf_files_gb']} | {r['downloads']} | {r['likes']} |\n")
-        if hit_cap:
+        if page_capped:
+            f.write(f"\npagination capped at {MAX_PAGES} pages: older models "
+                    f"between {since or '(start)'} and {oldest_seen} skipped\n")
+        elif hit_cap:
             f.write(f"\ntruncated: older models between {since or '(start)'} and "
                     f"{oldest_seen} skipped\n")
         f.write("\nPick candidates, then run the standing workflow: snapshot + delta -> "
