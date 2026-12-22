@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# model-scan-test -- vramladder challenger: fixture -> candidate list, challenger
-# diff (new or moved-up only, champion excluded), and the 480-GPU-minute nightly
-# budget. Fixture is real vramladder data saved under bin/testdata/.
+# model-scan-test -- vramladder challenger: fixture -> candidate list, strict
+# validation, challenger selection (new or moved-up only, champion excluded),
+# gguf size reporting (no clamp), and cmd_vramladder's submit / failure / capped
+# / dry-run branches against a stubbed gpujob. Fixture is real vramladder data
+# saved under bin/testdata/; the cmd branches use a synthetic fixture.
 # Run: bin/model-scan-test   (exit 0 = all pass)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 python3 - "$here" <<'PY'
-import importlib.util, json, os, sys, tempfile
+import importlib.util, json, os, stat, sys, tempfile
 from importlib.machinery import SourceFileLoader
 
 here = sys.argv[1]
@@ -38,6 +40,7 @@ check("parse[0] quality", c1["quality_score"], 90)
 check("parse[0] tps", c1["tps"], None)
 check("parse[0] proven", c1["proven_on_gpu"], False)
 check("parse[0] rank", c1["rank"], 1)
+check("parse[0] file carried", bool(c1["file"]), True)
 # rank 2: champion -- proven on the V100 by a UD-Q4_K_XL run; tok/s only from that
 # quant's runs ([170,200] -> 185.0), not from the model's FP8 run
 check("parse[1] id", c2["id"], "qwen4-35b-a3b")
@@ -64,27 +67,41 @@ try:
 except ValueError:
     check("parse: unknown gpu raises", "ValueError", "ValueError")
 
-# --- diff: only new or moved-up entries; champion never a challenger ------------
-check("diff fresh: champion excluded", [c["id"] for c in ms.diff_challengers(cands, [])],
-      ["deepseek-v4-1-flash"])
-check("diff unchanged: none", [c["id"] for c in ms.diff_challengers(cands, cands)], [])
-prev_moved = [{"id": "qwen4-35b-a3b", "rank": 1}, {"id": "deepseek-v4-1-flash", "rank": 2}]
-check("diff moved-up: champion drops, risen model stays",
-      [c["id"] for c in ms.diff_challengers(cands, prev_moved)], ["deepseek-v4-1-flash"])
-check("diff dropped: model that fell in rank is not a challenger",
-      [c["id"] for c in ms.diff_challengers(cands, [{"id": "deepseek-v4-1-flash", "rank": 1}])], [])
+# --- gguf size: real sizes, the 40 GB clamp that made the <=60 GB filter a no-op is gone
+check("gguf_size_gb: no clamp", ms.gguf_size_gb([{"size": 70e9}, {"size": 5e9}]), 75.0)
+check("gguf_size_gb: empty", ms.gguf_size_gb([]), 0.0)
 
-# --- budget: stop at the 480-minute nightly cap ---------------------------------
-jobs5 = [{"id": f"j{i}", "est_minutes": 120} for i in range(5)]
-acc, rej = ms.plan_budget(jobs5, 0)
-check("budget from 0: 4 accepted", len(acc), 4)
-check("budget from 0: 1 rejected", len(rej), 1)
-check("budget from 0: spent at cap", sum(j["est_minutes"] for j in acc), 480)
-acc, rej = ms.plan_budget(jobs5, 360)  # 360+120=480 fits exactly; next does not
-check("budget from 360: 1 accepted (inclusive)", len(acc), 1)
-check("budget from 360: 4 rejected", len(rej), 4)
-acc, rej = ms.plan_budget(jobs5, 480)  # cap already reached
-check("budget from 480: none accepted", len(acc), 0)
+# --- validation: strict shapes before anything reaches gpujob/hf/llama-server ----
+good = {"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+        "file": "UD-Q4_K_XL/alpha-UD-Q4_K_XL-00001-of-00002.gguf"}
+check("validate: good candidate", ms.validate_challenger(good), True)
+for field, bad_val in (("quant", "ISTA-Coder-IQ2_XXS (pruned)"), ("quant", "BF16/F16"),
+                       ("repo", "noslash"), ("id", "has space"), ("file", "has space.gguf")):
+    c = dict(good); c[field] = bad_val
+    check(f"validate: bad {field}={bad_val!r}", ms.validate_challenger(c), False)
+
+# --- selection: only new or moved-up; champion never; invalid shape skipped ------
+# (valid shapes: the fixture's rank-1 label carries spaces/parens and is
+#  deliberately skipped by validation -- see the validate checks above)
+sc = [{"id": "m1", "rank": 1, "quant": "UD-Q4_K_XL", "repo": "o/m-GGUF", "file": "q/m-1.gguf"},
+      {"id": ms.CHAMPION_ID, "rank": 2, "quant": "UD-Q4_K_XL", "repo": "o/c-GGUF",
+       "file": "q/c-1.gguf"},
+      {"id": "bad-one", "rank": 3, "quant": "Bad Label (x)", "repo": "o/b-GGUF",
+       "file": "b.gguf"}]
+check("select fresh: champion excluded, invalid skipped",
+      [c["id"] for c in ms.select_challengers(sc, {"seen": {}, "skipped": {}})], ["m1"])
+check("select: champion never a challenger",
+      [c["id"] for c in ms.select_challengers(sc, {"seen": {ms.CHAMPION_ID: 9},
+                                                   "skipped": {}})], ["m1"])
+latest = {"seen": {}, "skipped": {}}
+ms.select_challengers(sc, latest)
+check("select: invalid shape recorded in skipped", "bad-one" in latest["skipped"], True)
+check("select: seen at rank -> not a challenger",
+      ms.select_challengers(sc, {"seen": {"m1": 1}, "skipped": {}}), [])
+check("select: moved-up -> challenger again",
+      [c["id"] for c in ms.select_challengers(sc, {"seen": {"m1": 5}, "skipped": {}})], ["m1"])
+check("select: dropped in rank -> not a challenger",
+      ms.select_challengers(sc, {"seen": {"m1": 1}, "skipped": {}}), [])
 
 # --- fail loud on 0 rows ---------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -94,6 +111,96 @@ with tempfile.TemporaryDirectory() as td:
         check("require_rows: 0 rows exits 1", "no-exit", "SystemExit(1)")
     except SystemExit as e:
         check("require_rows: 0 rows exits 1", e.code, 1)
+
+# --- cmd_vramladder: submit / failure / capped / dry-run against a stub gpujob ---
+def synth_fixture():
+    def m(mid, quant, repo, fname):
+        return {"id": mid, "name": mid, "use_cases": ["agent"], "quality_score": 90,
+                "quants": [{"label": quant, "size_gb": 10.0, "repo": repo,
+                            "format": "gguf", "file": fname}]}
+    models = [
+        m("alpha-mod", "UD-Q4_K_XL", "org/alpha-GGUF", "UD-Q4_K_XL/alpha-UD-Q4_K_XL-00001-of-00002.gguf"),
+        m("beta-mod", "UD-Q4_K_XL", "org/beta-GGUF", "UD-Q4_K_XL/beta-UD-Q4_K_XL-00001-of-00001.gguf"),
+        m("gamma-mod", "UD-Q4_K_XL", "org/gamma-GGUF", "UD-Q4_K_XL/gamma-UD-Q4_K_XL-00001-of-00001.gguf"),
+        m(ms.CHAMPION_ID, "UD-Q4_K_XL", "org/champ-GGUF", "UD-Q4_K_XL/champ-UD-Q4_K_XL-00001-of-00001.gguf"),
+        m("delta-bad", "Bad Label (x)", "org/delta-GGUF", "delta.gguf"),  # invalid quant -> skipped
+    ]
+    return ({"gpus": synth_gpus, "models": models, "reported_runs": []})
+
+def run_cmd(td, gpujob_rc=0, cap=None, argv=None):
+    """Run cmd_vramladder in a sandbox; returns (ledger, latest, gpujob log lines)."""
+    stub = os.path.join(td, "gpujob-stub")
+    log = os.path.join(td, "gpujob-args.log")
+    with open(stub, "w") as f:
+        f.write("#!/usr/bin/env bash\n"
+                f'printf \'%s\\n\' "$*" >> "{log}"\n'
+                f'[ "${{FAKE_GPUJOB_RC:-{gpujob_rc}}}" = 0 ] && {{ echo "20261222-fake-job-1"; exit 0; }} || exit 1\n')
+    os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    fx2 = synth_fixture()
+    ms.REPORT_DIR = td
+    ms.VL_CACHE = os.path.join(td, "cache")
+    ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+    ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+    ms.GPUJOB = stub
+    ms.NIGHT_CAP_MIN = cap if cap is not None else 480
+    ms.vl_fetch = lambda name: fx2[{"gpus": "gpus", "models": "models",
+                                    "reported_runs": "reported_runs"}[name]]
+    os.environ["FAKE_GPUJOB_RC"] = str(gpujob_rc)
+    os.environ["FAKE_GPUJOB_LOG"] = log
+    try:
+        ms.cmd_vramladder(argv or [])
+        exit_code = 0
+    except SystemExit as e:
+        exit_code = e.code
+    led = json.load(open(ms.VL_LEDGER)) if os.path.exists(ms.VL_LEDGER) else None
+    latest = json.load(open(ms.VL_LATEST)) if os.path.exists(ms.VL_LATEST) else None
+    lines = open(log).read().splitlines() if os.path.exists(log) else []
+    return exit_code, led, latest, lines
+
+# submit branch: 3 valid challengers submitted, ledger + baseline advance
+code, led, latest, lines = run_cmd(tempfile.mkdtemp())
+check("cmd submit: exit 0", code, 0)
+check("cmd submit: 3 gpujob calls", len(lines), 3)
+check("cmd submit: '--' before positional args",
+      all(" -- " in ln and "nightly-challenger-" in ln for ln in lines), True)
+check("cmd submit: model ids passed",
+      sorted(ln.split()[2].split("nightly-challenger-")[1].split()[0] for ln in lines) if lines else [],
+      ["alpha-mod", "beta-mod", "gamma-mod"])
+check("cmd submit: ledger spent 360", led["spent_min"], 360)
+check("cmd submit: 3 ledger jobs submitted",
+      [j["status"] for j in led["jobs"]], ["submitted"] * 3)
+check("cmd submit: baseline seen advanced",
+      sorted(latest["seen"]), ["alpha-mod", "beta-mod", "gamma-mod"])
+check("cmd submit: invalid shape skipped", "delta-bad" in latest["skipped"], True)
+check("cmd submit: champion not submitted",
+      any(ms.CHAMPION_ID in ln for ln in lines), False)
+
+# failure branch: non-zero exit, refund, nothing marked seen (retried next run)
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), gpujob_rc=1)
+check("cmd failure: exit 1", code, 1)
+check("cmd failure: all jobs recorded failed",
+      [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("cmd failure: spent refunded to 0", led["spent_min"], 0)
+check("cmd failure: nothing marked seen (retryable)", latest["seen"], {})
+
+# capped branch: cap 240 -> only 2 of 3 submitted; the capped one stays retryable
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), cap=240)
+check("cmd capped: exit 0", code, 0)
+check("cmd capped: 2 gpujob calls", len(lines), 2)
+check("cmd capped: ledger spent at cap", led["spent_min"], 240)
+check("cmd capped: capped model not marked seen",
+      "gamma-mod" not in latest["seen"], True)
+
+# dry-run baseline rule: no baseline, no ledger, report still written
+td = tempfile.mkdtemp()
+code, led, latest, lines = run_cmd(td, argv=["--dry-run"])
+check("cmd dry-run: exit 0", code, 0)
+check("cmd dry-run: no gpujob calls", lines, [])
+check("cmd dry-run: baseline NOT advanced", os.path.exists(ms.VL_LATEST), False)
+check("cmd dry-run: ledger NOT written", os.path.exists(ms.VL_LEDGER), False)
+check("cmd dry-run: report written",
+      any("DRY RUN" in open(os.path.join(td, f)).read()
+          for f in os.listdir(td) if f.endswith("-vramladder.md")), True)
 
 print("model-scan-test:", "FAIL" if fails else "all pass")
 sys.exit(fails)

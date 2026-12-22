@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# challenger-bench-test -- gate tests for bin/challenger-bench.sh with the externals
+# stubbed: hostname, hf, df via PATH; huggingface_hub.list_repo_files via PYTHONPATH;
+# llama-server via LLAMA_SERVER_BIN (a fake SSE server whose decode rate is FAKE_TPS).
+# Covers: promote/note gate, hostname guard, trust-boundary rejects, hf failure,
+# insufficient disk, exact quant file match (multi-shard, no lookalike labels),
+# and download deletion after the bench.
+# Run: bin/challenger-bench-test   (exit 0 = all pass)
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+BENCH="$here/challenger-bench.sh"
+fails=0
+
+check() { # check <name> <got> <want>
+  if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got [$2] want [$3]"; fails=1; fi
+}
+
+verdict_field() { # verdict_field <td> <json-key>
+  python3 -c "import json,glob,sys; fs=glob.glob(sys.argv[1]+'/report/verdicts/*.json'); print(json.load(open(fs[0]))[sys.argv[2]] if fs else 'NO-VERDICT')" "$1" "$2"
+}
+
+sandbox() { # fresh stub tree; echoes dir
+  local td; td=$(mktemp -d)
+  mkdir -p "$td/stubs" "$td/fakehub" "$td/report" "$td/logs" "$td/models"
+  cat > "$td/stubs/hostname" <<'EOF'
+#!/usr/bin/env bash
+echo "${FAKE_HOSTNAME:-ai-trainer-box}"
+EOF
+  cat > "$td/stubs/hf" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_HF_LOG"
+[ "${FAKE_HF_RC:-0}" = 0 ] || exit 1
+dl="${@: -1}"; f=$3
+mkdir -p "$dl/$(dirname "$f")"; : > "$dl/$f"
+EOF
+  cat > "$td/stubs/df" <<'EOF'
+#!/usr/bin/env bash
+printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\nstub 999999999 0 %s 0%% /\n' "${FAKE_DF_AVAIL_KB:-999999999}"
+EOF
+  cat > "$td/fakehub/huggingface_hub.py" <<'EOF'
+import os
+def list_repo_files(repo):
+    return [f for f in os.environ.get("FAKE_HF_FILES", "").splitlines() if f]
+EOF
+  cat > "$td/stubs/llama-server" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+tps = float(os.environ.get("FAKE_TPS", "100"))
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        n = 8; dt = 1.0 / tps if tps > 0 else 0  # one chunk per 1/tps s -> measured rate ~= tps
+        for i in range(n):
+            self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {"content": f"tok{i} "}}]}) + "\n\n").encode())
+            self.wfile.flush(); time.sleep(dt)
+        self.wfile.write(b"data: [DONE]\n\n")
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+  chmod +x "$td/stubs/hostname" "$td/stubs/hf" "$td/stubs/df" "$td/stubs/llama-server"
+  echo "$td"
+}
+
+run_bench() { # run_bench <td> [extra env assignments...]
+  local td=$1; shift
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" \
+      FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
+      "$@" bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10
+}
+
+# 1. promote: fake server decodes above the gate
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 >/dev/null 2>&1; rc=$?
+check "gate: promote exit 0" "$rc" "0"
+check "gate: promote verdict" "$(verdict_field "$td" verdict)" "promote"
+
+# 2. note: fake server decodes below the gate
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=50 >/dev/null 2>&1; rc=$?
+check "gate: note exit 0" "$rc" "0"
+check "gate: note verdict" "$(verdict_field "$td" verdict)" "note"
+
+# 2b. download deleted after the bench (trap)
+check "cleanup: download removed" "$(ls "$td"/models 2>/dev/null | wc -l)" "0"
+
+# 3. hostname guard: refuses home-lab-1, writes no verdict
+td=$(sandbox)
+run_bench "$td" FAKE_HOSTNAME=home-lab-1 >/dev/null 2>&1; rc=$?
+check "guard: home-lab-1 exit 3" "$rc" "3"
+check "guard: no verdict written" "$(verdict_field "$td" verdict)" "NO-VERDICT"
+
+# 4. trust boundary: bad quant rejected before anything downloads
+td=$(sandbox)
+env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+    CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+    CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+    bash "$BENCH" -- alpha-mod "Bad Label" org/alpha-GGUF 70 10 >/dev/null 2>&1; rc=$?
+check "boundary: bad quant exit 2" "$rc" "2"
+
+# 5. hf download failure -> note verdict, exit 4
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
+check "hf fail: exit 4" "$rc" "4"
+check "hf fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+
+# 6. insufficient disk -> refuse before download, note verdict
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1; rc=$?
+check "disk: exit 4" "$rc" "4"
+check "disk: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "disk: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 7. exact quant file match: both shards of UD-Q4_K_XL, not the XL2 lookalike, not README
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 >/dev/null 2>&1
+check "files: both shards downloaded" "$(grep -c 'UD-Q4_K_XL/m-UD-Q4_K_XL-0000' "$td/hf-args.log")" "2"
+check "files: lookalike label excluded" "$(grep -c 'UD-Q4_K_XL2' "$td/hf-args.log")" "0"
+check "files: non-gguf excluded" "$(grep -c 'README' "$td/hf-args.log")" "0"
+check "files: exact positional paths (no glob)" "$(grep -c '\*' "$td/hf-args.log")" "0"
+
+echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
+exit $fails
