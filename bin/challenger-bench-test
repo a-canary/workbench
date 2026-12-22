@@ -92,7 +92,10 @@ class H(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.end_headers(); self.wfile.write(body)
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        if os.environ.get("FAKE_FAIL_PROMPT_SUBSTR") and os.environ.get("FAKE_FAIL_PROMPT_SUBSTR") in body:
+            # one prompt 500s: the bench must skip it, not lose the whole battery
+            self.send_response(500); self.end_headers(); return
         self.send_response(200); self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if os.environ.get("FAKE_NO_TOKENS"):
@@ -159,6 +162,9 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
 check "hf fail: exit 4" "$rc" "4"
 check "hf fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+# defend r6 note: HF_ERR must not leak on the failure path (was an mktemp file
+# left behind when fail_note exited before the loop's rm)
+check "hf fail: no leaked hf-err temp file" "$([ -e "$td/logs/hf-err-"* 2>/dev/null ] && echo present || echo gone)" "gone"
 
 # 6. insufficient disk -> refuse before download, note verdict
 td=$(sandbox)
@@ -214,6 +220,12 @@ check "exact-file: absent planner file -> exit 4" "$rc" "4"
 check "exact-file: absent file note verdict" "$(verdict_field "$td" verdict)" "note"
 check "exact-file: absent file names branch" "$(verdict_field "$td" reason | grep -c 'not found')" "1"
 check "exact-file: absent file nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+# defend r6 note: exact-case match wins over a case-only variant in the repo
+td=$(sandbox)
+rc=$(run_quant "$td" Q6_K Q6_K/m-Q6_K-00001.gguf $'Q6_K/m-Q6_K-00001.gguf\nq6_k/M-Q6_K-00001.gguf')
+check "exact-case: exit 0" "$rc" "0"
+check "exact-case: exact-cased file downloaded" "$(grep -c 'Q6_K/m-Q6_K-00001.gguf' "$td/hf-args.log")" "1"
+check "exact-case: case variant NOT downloaded" "$(grep -c 'q6_k/M-Q6_K-00001.gguf' "$td/hf-args.log")" "0"
 # case-insensitive match: planner passes a differently-cased path, repo has another case
 td=$(sandbox)
 rc=$(run_quant "$td" Qwen3 "qwen3/m-qwen3-00001.gguf" $'Qwen3/m-Qwen3-00001.gguf\nQwen3/m-Qwen3-00002.gguf')
@@ -278,7 +290,9 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_DIE_NOW=1 >/dev/null 2>&1; rc=$?
 check "unhealthy: exit 4" "$rc" "4"
 check "unhealthy: note verdict" "$(verdict_field "$td" verdict)" "note"
-check "unhealthy: note names branch" "$(verdict_field "$td" reason | grep -c 'not healthy')" "1"
+# defend r6 note: health loop checks liveness -- a server that dies immediately
+# is reported as died, not waited on for 7.5 min and called "not healthy"
+check "unhealthy: died-immediately names died branch" "$(verdict_field "$td" reason | grep -c 'died during load')" "1"
 check "unhealthy: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
 
 # 15. server passes health then the process dies -> named note verdict, cleanup
@@ -321,6 +335,42 @@ run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
 check "stale-pid: foreign pid survived cleanup" "$(kill -0 "$FOREIGN" 2>/dev/null && echo alive || echo dead)" "alive"
 check "stale-pid: pidfile removed" "$([ -e "$td/logs/challenger-$SLUG.pid" ] && echo present || echo gone)" "gone"
 kill "$FOREIGN" 2>/dev/null || true
+
+# 19. one prompt 500s: per-prompt try keeps the battery alive (defend r6 note)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_FAIL_PROMPT_SUBSTR=Romeo >/dev/null 2>&1; rc=$?
+check "one-prompt-fail: exit 0" "$rc" "0"
+check "one-prompt-fail: promote from remaining prompts" "$(verdict_field "$td" verdict)" "promote"
+
+# 20. defend r6 block 3: a stale pidfile pointing at a REAL llama-server on a
+#     DIFFERENT port must survive cleanup (match on --port 8093 / this run's
+#     $DL, never the binary name); a server on :8093 must be killed.
+td=$(sandbox)
+"$td/stubs/llama-server" -m /nonexistent.gguf -c 1 --parallel 1 -ngl 999 -fa on \
+    --alias other --port 9999 --no-webui --metrics >/dev/null 2>&1 &
+OTHER=$!
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"
+SLUG="$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)"
+echo "$OTHER" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: llama-server on other port survived" "$(kill -0 "$OTHER" 2>/dev/null && echo alive || echo dead)" "alive"
+kill "$OTHER" 2>/dev/null || true
+"$td/stubs/llama-server" -m /nonexistent.gguf -c 1 --parallel 1 -ngl 999 -fa on \
+    --alias alpha-mod --port 8093 --no-webui --metrics >/dev/null 2>&1 &
+OURS=$!
+echo "$OURS" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: server on :8093 killed" "$(kill -0 "$OURS" 2>/dev/null && echo alive || echo dead)" "dead"
+
+# 21. a process whose cmdline mentions llama-server but is neither on :8093 nor
+#     under this run's $DL must survive (binary-name matching is the bug)
+td=$(sandbox)
+bash -c 'exec -a llama-server sleep 300' &
+FAKEBIN=$!
+echo "$FAKEBIN" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: llama-server-named foreign process survived" "$(kill -0 "$FAKEBIN" 2>/dev/null && echo alive || echo dead)" "alive"
+kill "$FAKEBIN" 2>/dev/null || true
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails

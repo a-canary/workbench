@@ -10,7 +10,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 python3 - "$here" <<'PY'
-import importlib.util, json, os, re, stat, sys, tempfile, time, urllib.error, urllib.parse
+import importlib.util, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse
 from importlib.machinery import SourceFileLoader
 
 here = sys.argv[1]
@@ -113,6 +113,14 @@ check("gguf_size_gb: nothing fitting -> over cap (filter rejects)",
       ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
                        {"rfilename": "m-00002-of-00002.gguf", "size": 35e9}]), 70.0)
 check("gguf_size_gb: empty", ms.gguf_size_gb([]), 0.0)
+# defend r6 note: mmproj sidecars are NOT quants -- a small mmproj inside an
+# over-cap repo must not make the repo look fittable
+check("gguf_size_gb: mmproj excluded (over-cap shards still reject)",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "mmproj-m.gguf", "size": 5e9}]), 70.0)
+check("gguf_size_gb: only an mmproj -> 0.0", ms.gguf_size_gb([
+      {"rfilename": "mmproj-m.gguf", "size": 5e9}]), 0.0)
 
 # --- validation: strict shapes before anything reaches gpujob/hf/llama-server ----
 good = {"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
@@ -240,10 +248,12 @@ def synth_fixture():
     ]
     return ({"gpus": synth_gpus, "models": models, "reported_runs": []})
 
-def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False):
+def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False, exc=None):
     """Run cmd_vramladder in a sandbox; returns (exit, ledger, latest, gpujob log lines).
     seed_ledger pre-seeds the budget ledger (dedup tests); empty_stdout makes the
-    stub exit 0 without printing a job id (gpujob-accepted-but-silent test)."""
+    stub exit 0 without printing a job id (gpujob-accepted-but-silent test).
+    exc='timeout'|'oserror' makes subprocess.run raise instead of calling the
+    stub (defend r6 block 2: those branches mutate ledger status + refund)."""
     stub = os.path.join(td, "gpujob-stub")
     log = os.path.join(td, "gpujob-args.log")
     with open(stub, "w") as f:
@@ -266,11 +276,20 @@ def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout
     os.environ["FAKE_GPUJOB_LOG"] = log
     if seed_ledger is not None:
         json.dump(seed_ledger, open(ms.VL_LEDGER, "w"))
+    _orig_run = subprocess.run
+    def _raising_run(*a, **k):
+        if exc == "timeout":
+            raise subprocess.TimeoutExpired(cmd=a[0] if a else [], timeout=7200)
+        raise OSError(2, "No such file or directory", "gpujob")
     try:
+        if exc:
+            subprocess.run = _raising_run
         ms.cmd_vramladder(argv or [])
         exit_code = 0
     except SystemExit as e:
         exit_code = e.code
+    finally:
+        subprocess.run = _orig_run
     led = json.load(open(ms.VL_LEDGER)) if os.path.exists(ms.VL_LEDGER) else None
     latest = json.load(open(ms.VL_LATEST)) if os.path.exists(ms.VL_LATEST) else None
     lines = open(log).read().splitlines() if os.path.exists(log) else []
@@ -338,6 +357,23 @@ check("cmd empty-stdout: job id placeholder recorded",
       "no job id" in led["jobs"][0].get("job", ""), True)
 check("cmd empty-stdout: baseline seen advanced", len(latest["seen"]), 3)
 
+# defend r6 block 2: TimeoutExpired / OSError from gpujob submit mutate the
+# ledger (status=failed + spent refund) and keep models retryable -- both were
+# untested. Each must carry its OWN reason, not the generic submit failure.
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), exc="timeout")
+check("cmd timeout: exit 1", code, 1)
+check("cmd timeout: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("cmd timeout: spent refunded to 0", led["spent_min"], 0)
+check("cmd timeout: reason names timeout", "timed out" in led["jobs"][0].get("error", ""), True)
+check("cmd timeout: nothing marked seen", latest["seen"], {})
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), exc="oserror")
+check("cmd oserror: exit 1", code, 1)
+check("cmd oserror: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("cmd oserror: spent refunded to 0", led["spent_min"], 0)
+check("cmd oserror: reason names dependency (not timeout)",
+      "dependency unavailable" in led["jobs"][0].get("error", ""), True)
+check("cmd oserror: nothing marked seen", latest["seen"], {})
+
 # dry-run baseline rule: no baseline, no ledger, report still written
 td = tempfile.mkdtemp()
 code, led, latest, lines = run_cmd(td, argv=["--dry-run"])
@@ -379,6 +415,32 @@ check("main: HF failure logged with repo id",
       if os.path.exists(os.path.join(mtd, "scan.log")) else False, True)
 st = run_main(tempfile.mkdtemp(), set())
 check("main: clean run -> since advanced to newest", st["since"], "2026-02-02T00:00:00Z")
+
+# --- defend r6 block 1: oldest-first watermark stop was INVERTED ---
+# collect_models pages ascending (direction=1). The old code returned on the
+# first row <= since -- i.e. on the first row of page 1, always -- collecting
+# nothing. 3-page fixture (limit=100): page 1 all older than the watermark,
+# page 2 mixed, page 3 all newer. All > since must be collected, none <= since.
+from datetime import date as _d6, timedelta as _td6
+listing250 = [{"id": f"org/p{i}",
+               "createdAt": (_d6(2026, 1, 1) + _td6(days=i)).isoformat() + "T00:00:00Z"}
+              for i in range(250)]
+def page250_api(url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
+    assert q.get("direction", [None])[0] == "1", "must page oldest-first"
+    return listing250[off:off + lim]
+_old_api = ms.api
+ms.api = page250_api
+try:
+    got, newest, hit_cap = ms.collect_models("2026-02-19T00:00:00Z")  # watermark = day 49
+finally:
+    ms.api = _old_api
+check("collect_models: 3 pages, collects all > since (200)", len(got), 200)
+check("collect_models: no row <= since collected",
+      all(m["createdAt"] > "2026-02-19T00:00:00Z" for m in got), True)
+check("collect_models: newest = last row (2026-09-07)", newest, "2026-09-07T00:00:00Z")
+check("collect_models: no cap hit on 3 pages", hit_cap, False)
 
 # --- main(): `since` pagination -- oldest-first paging, no permanent tail skip
 # (defend r5 block 2). The OLD code queried newest-first and capped at 25, so a

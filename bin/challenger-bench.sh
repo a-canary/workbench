@@ -71,28 +71,24 @@ fail_note() { write_verdict note - "$1"; echo "challenger-bench: $1" >&2; exit "
 #    Append (not prepend) so a test PATH stub still wins; box2's hf lives in .local/bin.
 export PATH="$PATH:/home/aaron/.local/bin"
 DL="$MODELS/$SLUG"
+HF_ERR=""  # set in the download loop; cleanup() removes it on every exit path
 mkdir -p "$DL"
 # cleanup is installed BEFORE the download loop: a partial download dir is removed
 # on any exit path (mid-way hf failure included), not just after the bench
 cleanup() {
-  # only kill the pid if it is STILL our llama-server: a prior run SIGKILLed/OOM-killed
-  # leaves a stale pidfile, and the PID may have been recycled by an unrelated process
-  # (e.g. the serving llama-server after a reboot). Check /proc/<pid>/cmdline before
-  # killing; otherwise just drop the stale pidfile.
+  # only kill the pid if it is STILL THIS RUN's llama-server: a prior run
+  # SIGKILLed/OOM-killed leaves a stale pidfile, and the PID may have been
+  # recycled by an unrelated process. Match on this run's identity -- our port
+  # or our download dir -- never on the binary name (a foreign llama-server on
+  # another port, or any process merely named llama-server, must survive).
   pid=$(cat "$PIDFILE" 2>/dev/null || true)
   if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
     cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
     case "$cmd" in
-      *llama-server*) kill "$pid" 2>/dev/null || true ;;
+      *"--port $PORT"*|*"$DL"*) kill "$pid" 2>/dev/null || true ;;
     esac
-    # also match our GGUF path (once set); an empty GGUF must not match everything
-    if [ -n "${GGUF:-}" ]; then
-      case "$cmd" in
-        *"$GGUF"*) kill "$pid" 2>/dev/null || true ;;
-      esac
-    fi
   fi
-  rm -f "$PIDFILE"
+  rm -f "$PIDFILE" "${HF_ERR:-}"
   rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
 }
 trap cleanup EXIT
@@ -107,11 +103,13 @@ import re, sys
 from huggingface_hub import list_repo_files
 repo, want = sys.argv[1], sys.argv[2]
 files = sorted(list_repo_files(repo))
-low = {f.lower(): f for f in files}
-key = want.lower()
-if key not in low:  # the planner's file is not in the repo: nothing to download
-    sys.exit(0)
-target = low[key]
+if want in files:  # exact-case match wins (defend r6: a case-only variant must
+    target = want  # never shadow the file the planner actually selected)
+else:
+    low = {f.lower(): f for f in files}
+    if want.lower() not in low:  # the planner's file is not in the repo: nothing
+        sys.exit(0)             # to download
+    target = low[want.lower()]
 m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", target)
 if m:  # sharded: match every file with the same stem and shard count
     stem = target[:m.start()]
@@ -142,7 +140,8 @@ while IFS= read -r f; do
   # '--local-dir' first, then '--' before the filename: a path starting with '-'
   # is never parsed as an option. Capture hf's error: a swallowed failure is
   # reported under the wrong reason (defend r5 dependency-failures block).
-  HF_ERR=$(mktemp)
+  # Fixed path (not mktemp) so cleanup() can always remove it on the failure path.
+  HF_ERR="$LOGD/hf-err-$SLUG"
   hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2"$HF_ERR" \
     || fail_note "hf download failed for $REPO $f: $(head -c 300 "$HF_ERR" | tr '\n' ' ')"
   rm -f "$HF_ERR"
@@ -167,11 +166,15 @@ fi
 echo $! > "$PIDFILE"
 ok=0
 for i in $(seq 90); do  # 7.5 min load ceiling
+  # liveness first: a server that dies immediately must be reported as died,
+  # not waited on for 7.5 min and called "not healthy" (defend r6)
+  kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server process died during load"; }
   if curl -s -m3 -o /dev/null -f "http://127.0.0.1:$PORT/health"; then ok=1; break; fi
   sleep 5
 done
 [ "$ok" = 1 ] || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
-kill -0 "$(cat "$PIDFILE")" 2>/dev/null || fail_note "server process died during load"
+# still alive after health? (it may die between the probe and the alias check)
+kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || fail_note "server process died during load"
 # the served alias must be the model we meant to bench (a stale server on the port
 # would otherwise bench the wrong model)
 ALIAS=$(curl -s -m5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | python3 -c '
@@ -227,7 +230,15 @@ def decode_tps(prompt):
     if n < 2 or not t_first or not t_last or t_last <= t_first:
         return None
     return (n - 1) / (t_last - t_first)
-vals = [v for v in (decode_tps(p) for p in PROMPTS) if v]
+# one prompt erroring (HTTP 500, timeout) must not abort the whole battery
+vals = []
+for p in PROMPTS:
+    try:
+        v = decode_tps(p)
+    except Exception:
+        v = None
+    if v:
+        vals.append(v)
 if not vals:
     print("")
     sys.exit(0)
