@@ -181,11 +181,11 @@ if [ -n "${LLAMA_SERVER_BIN:-}" ]; then
 else
   LLAMA=$(command -v llama-server 2>/dev/null || true)
   if [ -z "$LLAMA" ]; then
-    LLAMA=/home/aaron/llama-master-sm70/llama-server
-    [ -x "$LLAMA" ] || LLAMA=/home/aaron/llama-glimmer-sm70/llama-server
+    LLAMA=${LLAMA_MASTER_BIN:-/home/aaron/llama-master-sm70/llama-server}
+    [ -x "$LLAMA" ] || LLAMA=${LLAMA_GLIMMER_BIN:-/home/aaron/llama-glimmer-sm70/llama-server}
   fi
 fi
-[ -x "$LLAMA" ] || fail_note "no llama-server build on box2"
+[ -x "$LLAMA" ] || fail_note "llama-server not found"
 "$LLAMA" -m "$GGUF" -c 16384 --parallel 1 -ngl 999 -fa on \
   --alias "$MODEL_ID" --port $PORT --no-webui --metrics \
   > "$LOGD/challenger-$SLUG.log" 2>&1 &
@@ -258,33 +258,49 @@ def decode_tps(prompt):
     if n < 2 or not t_first or not t_last or t_last <= t_first:
         return None
     return (n - 1) / (t_last - t_first)
-# one prompt erroring (HTTP 500, timeout) must not abort the whole battery
+# one prompt erroring (HTTP 500, timeout) must not abort the whole battery;
+# report each failure (index + error) on stderr and count successes (defend r10)
 vals = []
-for p in PROMPTS:
+n_ok = 0
+for i, p in enumerate(PROMPTS):
     try:
         v = decode_tps(p)
-    except Exception:
+    except Exception as e:
+        print(f"prompt {i} failed: {e}", file=sys.stderr)
         v = None
     if v:
         vals.append(v)
+        n_ok += 1
 if not vals:
     print("")
     sys.exit(0)
 vals.sort()
-print(f"{vals[len(vals) // 2]:.1f}")
+print(f"{vals[len(vals) // 2]:.1f}\t{n_ok}/{len(PROMPTS)}")
 PY
 )
+BENCH_OUT=$TPS
+TPS=${BENCH_OUT%%$'\t'*}
+PROMPTS_OK=${BENCH_OUT##*$'\t'}
 [ -n "$TPS" ] || fail_note "bench produced no decode measurement"
 
 # 4. verdict vs the pre-registered gate
-python3 - "$TPS" "$GATE" "$MODEL_ID" "$QUANT" "$REPO" "$VERDICTS/$DATE-$SLUG.json" <<'PY'
+python3 - "$TPS" "$GATE" "$MODEL_ID" "$QUANT" "$REPO" "$PROMPTS_OK" "$VERDICTS/$DATE-$SLUG.json" <<'PY'
 import json, sys, time
-tps, gate, model, quant, repo, out = (float(sys.argv[1]), float(sys.argv[2]),
-                                      sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])
-verdict = "promote" if tps >= gate else "note"
+tps, gate, model, quant, repo, prompts_ok, out = (float(sys.argv[1]), float(sys.argv[2]),
+                                                  sys.argv[3], sys.argv[4], sys.argv[5],
+                                                  sys.argv[6], sys.argv[7])
+try:
+    n_ok, n_tot = (int(x) for x in prompts_ok.split("/"))
+except Exception:
+    n_ok, n_tot = 0, 0
+if n_tot and n_ok * 2 < n_tot:  # fewer than half the prompts measured: unreliable
+    verdict, reason = "note", f"decode measurement unreliable: {prompts_ok} prompts ok"
+else:
+    verdict = "promote" if tps >= gate else "note"
+    reason = f"decode {tps} tok/s vs gate {gate} tok/s"
 json.dump({"model_id": model, "quant": quant, "repo": repo, "gpu_id": "tesla-v100-32gb",
            "gate_tps": gate, "decode_tps_median": tps, "verdict": verdict,
-           "reason": f"decode {tps} tok/s vs gate {gate} tok/s",
+           "prompts_ok": prompts_ok, "reason": reason,
            "harness": "challenger-bench short x5", "champion": "qwen4-35b-a3b",
            "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(out, "w"), indent=1)
