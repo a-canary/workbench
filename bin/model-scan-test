@@ -447,7 +447,7 @@ _old_api_page = ms.api_page
 _old_cap = ms.COLLECT_CAP
 ms.api_page = page250_api
 try:
-    got, newest, hit_cap, oldest = ms.collect_models("2026-05-30T00:00:00Z")  # watermark = day 149
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models("2026-05-30T00:00:00Z")  # watermark = day 149
 finally:
     ms.api_page = _old_api_page
 check("collect_models: watermark on page 2 collects page 1 only (100)", len(got), 100)
@@ -459,7 +459,7 @@ check("collect_models: no cap hit on 2 pages", hit_cap, False)
 ms.api_page = page250_api
 try:
     ms.COLLECT_CAP = 150
-    got, newest, hit_cap, oldest = ms.collect_models(None)
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
 finally:
     ms.api_page = _old_api_page
     ms.COLLECT_CAP = _old_cap
@@ -477,10 +477,33 @@ def dedup_api_page(url):
              {"id": "c", "createdAt": "2026-02-01T00:00:00Z"}], None)
 ms.api_page = dedup_api_page
 try:
-    got, newest, hit_cap, oldest = ms.collect_models(None)
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
 finally:
     ms.api_page = _old_api_page
 check("collect_models: cursor-page overlap deduped by id", [m["id"] for m in got], ["a", "b", "c"])
+
+# defend r15: an endless Link next chain must stop at MAX_PAGES and say so
+_endless_calls = {"n": 0}
+def endless_api_page(url):
+    _endless_calls["n"] += 1
+    if _endless_calls["n"] > 20:  # self-limit so a missing cap fails, not hangs
+        return ([], None)
+    n = _endless_calls["n"]
+    return ([{"id": f"e{n}a", "createdAt": f"2026-09-{20-n:02d}T00:00:00Z"},
+             {"id": f"e{n}b", "createdAt": f"2026-09-{19-n:02d}T00:00:00Z"}],
+            f"https://huggingface.co/api/models?cursor={n}")
+ms.api_page = endless_api_page
+_old_max_pages = ms.MAX_PAGES
+ms.MAX_PAGES = 3
+try:
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+    ms.MAX_PAGES = _old_max_pages
+check("collect_models: endless Link chain stops at MAX_PAGES (3 calls)", _endless_calls["n"], 3)
+check("collect_models: page cap collects 2 rows x 3 pages", len(got), 6)
+check("collect_models: page cap flagged", page_capped, True)
+check("collect_models: page cap sets hit_cap", hit_cap, True)
 
 # --- main(): `since` pagination -- newest-first paging, no permanent tail skip
 # (defend r5 block 2 / r7 block 3). Newest-first (sort=createdAt, direction=-1),
@@ -755,7 +778,7 @@ check("api_page: no Link header -> next is None", _nxt, None)
 ms.api_page = lambda url: ([{"id": "org/new", "createdAt": "2026-03-01T00:00:00Z",
                              "tags": ["gguf"], "library_name": "", "safetensors": {},
                              "downloads": 1, "likes": 2}], None)  # no next: never hit watermark
-_got, _newest, _hit_cap, _oldest = ms.collect_models("2026-01-01T00:00:00Z")
+_got, _newest, _hit_cap, _oldest, _page_capped = ms.collect_models("2026-01-01T00:00:00Z")
 check("collect_models: exhausted before watermark flagged truncated", _hit_cap, True)
 check("collect_models: exhausted run still returns collected rows", [m["id"] for m in _got], ["org/new"])
 td = tempfile.mkdtemp()
