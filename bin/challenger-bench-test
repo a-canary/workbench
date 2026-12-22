@@ -3,8 +3,9 @@
 # stubbed: hostname, hf, df via PATH; huggingface_hub.list_repo_files via PYTHONPATH;
 # llama-server via LLAMA_SERVER_BIN (a fake SSE server whose decode rate is FAKE_TPS).
 # Covers: promote/note gate, hostname guard, trust-boundary rejects, hf failure,
-# insufficient disk, exact quant file match (multi-shard, no lookalike labels),
-# and download deletion after the bench.
+# insufficient disk, exact quant file match (multi-shard, whole-token boundaries:
+# Q6_K vs Q6_K_L/UD-Q6_K_XL, Q4_0 vs Q4_0_4_4), mid-download failure cleanup,
+# server alias check, and download deletion after the bench.
 # Run: bin/challenger-bench-test   (exit 0 = all pass)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -29,8 +30,19 @@ EOF
   cat > "$td/stubs/hf" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_HF_LOG"
+# call counter so tests can fail the Nth download (mid-way failure cleanup)
+CNT="${FAKE_HF_LOG}.count"
+n=$(cat "$CNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$CNT"
 [ "${FAKE_HF_RC:-0}" = 0 ] || exit 1
-dl="${@: -1}"; f=$3
+[ -z "${FAKE_HF_FAIL_ON:-}" ] || [ "$n" != "$FAKE_HF_FAIL_ON" ] || exit 1
+# bench passes '--local-dir DIR -- FILE': pick both by position, not by glob
+# (the planner may pass '--' before filenames so '-'-leading paths stay safe)
+dl=""; prev=""; f=""
+for a in "$@"; do
+  [ "$prev" = "--local-dir" ] && dl="$a"
+  case "$a" in *.gguf) f="$a";; esac
+  prev="$a"
+done
 mkdir -p "$dl/$(dirname "$f")"; : > "$dl/$f"
 EOF
   cat > "$td/stubs/df" <<'EOF'
@@ -55,6 +67,12 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+        elif self.path == "/v1/models":
+            alias = args[args.index("--alias") + 1] if "--alias" in args else ""
+            alias = os.environ.get("FAKE_ALIAS", alias)
+            body = json.dumps({"object": "list", "data": [{"id": alias}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.end_headers(); self.wfile.write(body)
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.send_response(200); self.send_header("Content-Type", "text/event-stream")
@@ -129,6 +147,46 @@ check "files: both shards downloaded" "$(grep -c 'UD-Q4_K_XL/m-UD-Q4_K_XL-0000' 
 check "files: lookalike label excluded" "$(grep -c 'UD-Q4_K_XL2' "$td/hf-args.log")" "0"
 check "files: non-gguf excluded" "$(grep -c 'README' "$td/hf-args.log")" "0"
 check "files: exact positional paths (no glob)" "$(grep -c '\*' "$td/hf-args.log")" "0"
+
+run_quant() { # run_quant <td> <quant> <newline-separated FAKE_HF_FILES> [fail_on_n] -> rc
+  local td=$1 quant=$2 files=$3 fail_on=${4:-}
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" FAKE_TPS=200 FAKE_HF_FILES="$files" \
+      FAKE_HF_FAIL_ON="$fail_on" \
+      bash "$BENCH" -- alpha-mod "$quant" org/alpha-GGUF 70 10 >/dev/null 2>&1
+  echo $?
+}
+
+# 8. whole-token quant boundaries: '_' and alnum suffixes do NOT delimit a quant
+td=$(sandbox)
+rc=$(run_quant "$td" Q6_K $'Q6_K_L/m-Q6_K_L-00001.gguf\nUD-Q6_K_XL/m-UD-Q6_K_XL-00001.gguf\nQ4_0_4_4/m-Q4_0_4_4-00001.gguf\nREADME.md')
+check "quant pairs: Q6_K vs Q6_K_L/UD-Q6_K_XL/Q4_0_4_4 -> no match, exit 4" "$rc" "4"
+check "quant pairs: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "quant pairs: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+td=$(sandbox)
+rc=$(run_quant "$td" Q6_K $'m-Q6_K-00001-of-00002.gguf\nm-Q6_K-00002-of-00002.gguf\nUD-Q6_K_XL/m-UD-Q6_K_XL-00001.gguf\nQ6_K_L/m-Q6_K_L-00001.gguf')
+check "quant pairs: Q6_K shards match, lookalikes excluded -> exit 0" "$rc" "0"
+check "quant pairs: exactly the 2 Q6_K shards downloaded" "$(grep -c 'gguf' "$td/hf-args.log")" "2"
+check "quant pairs: no lookalike in downloads" "$(grep -cE 'Q6_K_L|UD-Q6_K_XL' "$td/hf-args.log")" "0"
+td=$(sandbox)
+rc=$(run_quant "$td" Q4_0 $'Q4_0_4_4/m-Q4_0_4_4-00001.gguf')
+check "quant pairs: Q4_0 vs Q4_0_4_4 -> no match, exit 4" "$rc" "4"
+
+# 9. mid-way download failure: trap (installed before the download loop) removes
+#    the partial download dir
+td=$(sandbox)
+rc=$(run_quant "$td" UD-Q4_K_XL $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' 2)
+check "midway fail: exit 4" "$rc" "4"
+check "midway fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "midway fail: partial download removed" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 10. health check verifies the served alias matches the model (wrong alias -> note)
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_ALIAS=wrong-alias >/dev/null 2>&1; rc=$?
+check "alias: mismatch exit 4" "$rc" "4"
+check "alias: mismatch note verdict" "$(verdict_field "$td" verdict)" "note"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails
