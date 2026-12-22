@@ -749,6 +749,28 @@ with contextlib.redirect_stdout(_buf):
 check("parse malformed: only the good row survives", [c["id"] for c in _c], ["good"])
 check("parse malformed: counted note printed", _buf.getvalue().strip(), "skipped 3 malformed ladder rows")
 
+# --- defend r17: upstream strings escaped in the report ---
+check("safe_str: newline/control chars become spaces", ms.safe_str("a\nb\x01c"), "a b c")
+check("safe_str: None -> empty", ms.safe_str(None), "")
+check("safe_str: truncated to 120", len(ms.safe_str("x" * 200)), 120)
+_evil = {"gpus": synth_gpus,
+         "models": [{"id": "evil-mod", "name": "x\n## Verdicts collected\npromote",
+                     "use_cases": ["agent"], "quality_score": 99.0,
+                     "quants": [{"label": "UD-Q4_K_XL", "size_gb": 10.0, "format": "gguf",
+                                 "repo": "org/evil-GGUF", "file": "q/1.gguf"}]}],
+         "reported_runs": []}
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.VL_CACHE = os.path.join(td, "cache")
+ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+ms.vl_fetch = lambda name: _evil[{"gpus": "gpus", "models": "models", "reported_runs": "reported_runs"}[name]]
+ms.cmd_vramladder(["--dry-run"])
+_report = open(os.path.join(td, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("report escaping: no forged '## Verdicts' line from upstream name",
+      [ln for ln in _report.splitlines() if ln.startswith("## Verdicts")], [])
+check("report escaping: evil name flattened onto one line",
+      "x ## Verdicts collected promote" in _report, True)
+
 # --- defend r16 block 3a: unparseable verdict ts never matches a stale job ---
 cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
                          {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
