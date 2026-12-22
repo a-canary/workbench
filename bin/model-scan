@@ -125,6 +125,11 @@ def collect_models(since):
             if len(out) >= COLLECT_CAP:
                 hit_cap = True
                 return out, newest, hit_cap, oldest_seen
+    # Pages exhausted without ever hitting the `since` watermark: treat as
+    # truncation (the caller reports the skipped window loudly) rather than
+    # silently claiming the window was fully scanned (defend r9 block 2b).
+    if since and oldest_seen and oldest_seen > since:
+        hit_cap = True
     return out, newest, hit_cap, oldest_seen
 
 def main():
@@ -516,7 +521,11 @@ def vl_collect(date):
     # when stale jobs hide. Synthesized in-memory only (no verdict file), so
     # re-collecting stays idempotent.
     led = json.load(open(VL_LEDGER)) if os.path.exists(VL_LEDGER) else {"jobs": []}
-    have = {v.get("model_id") for v in verdicts}
+    def _ts_epoch(s):
+        try:
+            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            return None
     for j in led.get("jobs", []):
         if j.get("status") not in ("submitted", "submitting"):
             continue
@@ -527,7 +536,11 @@ def vl_collect(date):
             continue  # unparseable submit stamp: cannot judge staleness
         if time.time() - sub <= (BENCH_TIMEOUT_MIN + 30) * 60:
             continue  # still within its window: the job may yet file a verdict
-        if j.get("model") in have:
+        # Match only a verdict filed at/after THIS job's submit: an older
+        # night's verdict for the same model must not mask a killed re-bench
+        # (defend r9 block 1). Unparseable verdict ts never matches.
+        if any(v.get("model_id") == j.get("model")
+               and (_ts_epoch(v.get("ts")) or 0) >= sub for v in verdicts):
             continue  # its verdict arrived
         verdicts.append({"model_id": j["model"], "quant": j.get("quant", "-"),
                          "repo": j.get("repo", "-"), "gpu_id": "tesla-v100-32gb",
@@ -545,7 +558,8 @@ def vl_collect(date):
         if not verdicts:
             f.write("None yet -- bench jobs still running or not submitted.\n")
         for v in verdicts:
-            f.write(f"- **{v.get('verdict')}** {v.get('model_id')} {v.get('quant')}: "
+            f.write(f"- **{v.get('verdict')}** {v.get('model_id')} {v.get('quant')} "
+                    f"({(v.get('ts') or '?')[:10]}): "
                     f"{v.get('decode_tps_median')} tok/s vs gate {v.get('gate_tps')} "
                     f"({v.get('reason', '')}). Promotion path: operator RUNBOOK model swap "
                     f"(inference/RUNBOOK.md) -- this process does not switch the champion.\n")
