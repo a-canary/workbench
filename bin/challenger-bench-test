@@ -113,6 +113,9 @@ class H(BaseHTTPRequestHandler):
                 # next liveness check sees a reaped pid (died-during-load branch)
                 self.wfile.flush(); os._exit(0)
         elif self.path == "/v1/models":
+            if os.environ.get("FAKE_BAD_MODELS"):
+                self.send_response(200); self.end_headers()
+                self.wfile.write(b"not json at all"); return
             alias = args[args.index("--alias") + 1] if "--alias" in args else ""
             alias = os.environ.get("FAKE_ALIAS", alias)
             body = json.dumps({"object": "list", "data": [{"id": alias}]}).encode()
@@ -575,6 +578,12 @@ run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_TRACEBACK=1 >/dev/null 2>&1; rc=$?
 case "$(verdict_field "$td" reason)" in *MARKER_R14_TAIL*) NOTE_TAIL=kept;; *) NOTE_TAIL=lost;; esac
 check "stderr tail: hf failure exit 4" "$rc" "4"
 check "stderr tail: final exception line in note" "$NOTE_TAIL" "kept"
+# /v1/models returns 200 but non-JSON: distinct "model list check failed"
+# reason, not "served alias '' != model"
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_MODELS=1 >/dev/null 2>&1; rc=$?
+check "alias check: bad JSON exit 4" "$rc" "4"
+check "alias check: distinct reason" "$(verdict_field "$td" reason)" "model list check failed: not json at all"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails

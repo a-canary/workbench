@@ -101,7 +101,7 @@ cleanup() {
       esac
     fi
   fi
-  rm -f "$PIDFILE" "${HF_ERR:-}" "${LIST_ERR:-}"
+  rm -f "$PIDFILE" "${HF_ERR:-}" "${LIST_ERR:-}" "${ALIAS_ERR:-}" "${ALIAS_BODY:-}"
   rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
 }
 trap cleanup EXIT
@@ -218,12 +218,18 @@ done
 kill -0 "$SERVER_PID" 2>/dev/null || fail_note "server process died during load"
 # the served alias must be the model we meant to bench (a stale server on the port
 # would otherwise bench the wrong model)
-ALIAS=$(curl -s -m5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | python3 -c '
+ALIAS_BODY="$LOGD/alias-$SLUG.json"; ALIAS_ERR="$LOGD/alias-err-$SLUG"
+if ! curl -s -m5 -f "http://127.0.0.1:$PORT/v1/models" -o "$ALIAS_BODY" 2>"$ALIAS_ERR"; then
+  fail_note "model list check failed: $(tail -c 600 "$ALIAS_ERR" | tr '\n' ' ')"
+fi
+ALIAS=$(python3 -c '
 import json, sys
 try:
-    print((json.load(sys.stdin).get("data") or [{}])[0].get("id", ""))
+    print((json.load(open(sys.argv[1])).get("data") or [{}])[0].get("id", ""))
 except Exception:
-    print("")')
+    sys.exit(1)
+' "$ALIAS_BODY"); ALIAS_RC=$?
+[ "$ALIAS_RC" -eq 0 ] || fail_note "model list check failed: $(tail -c 600 "$ALIAS_BODY" | tr '\n' ' ')"
 [ "$ALIAS" = "$MODEL_ID" ] || fail_note "served alias '$ALIAS' != model '$MODEL_ID'"
 
 # 3. bench: fixed short-prompt battery, decode tok/s from the SSE stream
