@@ -30,7 +30,8 @@ echo "${FAKE_HOSTNAME:-ai-trainer-box}"
 EOF
   cat > "$td/stubs/hf" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FAKE_HF_LOG"
+trap '' XFSZ  # survive ulimit -f 0 verdict-write tests: log write fails, stub continues
+printf '%s\n' "$*" >> "$FAKE_HF_LOG" || true
 # FAKE_HF_HANG: block (in 1s slices so a SIGTERM trap can fire promptly) so
 # the kill test can signal the bench mid-download (defend r8 block 1)
 if [ -n "${FAKE_HF_HANG:-}" ]; then while :; do /bin/sleep 1; done; fi
@@ -317,6 +318,8 @@ check "boundary: bad repo exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL noslash 
 check "boundary: bad gate exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF abc 10 "$F")" "2"
 check "boundary: bad size_gb exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10GB "$F")" "2"
 check "boundary: bad file exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 '../escape.gguf')" "2"
+check "boundary: regex-only bad file (no ..) exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 'bad file.gguf')" "2"
+check "boundary: regex-only bad file no verdict" "$(verdict_field "$td" verdict)" "NO-VERDICT"
 check "boundary: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
 
 # 12. download "succeeds" but no .gguf on disk -> named note verdict, cleanup
@@ -461,6 +464,30 @@ echo "$FAKEBIN" > "$td/logs/challenger-$SLUG.pid"
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
 check "stale-pid: llama-server-named foreign process survived" "$(kill -0 "$FAKEBIN" 2>/dev/null && echo alive || echo dead)" "alive"
 kill "$FAKEBIN" 2>/dev/null || true
+
+# 24. defend r11 block 1: verdict write errors must exit non-zero (ulimit -f 0
+#     makes every flush fail; without `with open`, the error surfaces only as a
+#     GC "Exception ignored" and the script exits 0 with no verdict on disk.
+#     Output is captured via a pipe: RLIMIT_FSIZE exempts pipes, log files do not)
+td=$(sandbox)
+_ul_out=$(bash -c 'ulimit -f 0; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_REPORT="$1/report" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$4"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$F" 2>&1); rc=$?
+# pidfile write failed under ulimit -f 0, so cleanup() could not kill the
+# stub server; kill it here so it does not poison later tests on port 8093
+pkill -f "$td/stubs/llama-server" 2>/dev/null; sleep 0.2
+check "verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
+check "verdict-write-fails: traceback on stderr" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
+check "verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
+
+# 25. defend r11 block 1 (final-verdict writer): ulimit -f 1 (1024 bytes) with a
+#     700-char model id -- the pidfile write fits, the final verdict does not.
+#     Reverting only the final writer to bare open() must turn this red.
+td=$(sandbox)
+_long_id=$(printf 'a%.0s' $(seq 700))
+_ul_out=$(bash -c 'ulimit -f 1; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_REPORT="$1/report" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- "$4" UD-Q4_K_XL org/alpha-GGUF 70 10 "$5"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$_long_id" "$F" 2>&1); rc=$?
+pkill -f "$td/stubs/llama-server" 2>/dev/null; sleep 0.2
+check "final-verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
+check "final-verdict-write-fails: traceback" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
+check "final-verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
 
 # 22. defend r10 block 1: prompt failures are reported (index + error on
 #     stderr) and counted as prompts_ok; >= half ok still promotes.
