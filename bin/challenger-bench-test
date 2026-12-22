@@ -489,6 +489,20 @@ check "final-verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes ||
 check "final-verdict-write-fails: traceback" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
 check "final-verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
 
+# 26. defend r12 block 1: pidfile write failure is a distinct note, and the
+#     server is still killed on exit via the in-memory SERVER_PID (pidfile
+#     as a directory makes the write fail while LOGD stays writable)
+td=$(sandbox)
+_key='alpha-mod|UD-Q4_K_XL|org/alpha-GGUF'
+_slug=$(printf '%s' "$_key" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$_key" | sha256sum | cut -c1-8)
+mkdir -p "$td/logs/challenger-$_slug.pid"
+run_bench "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1; rc=$?
+sleep 0.3
+check "pidfile-write-fails: exit 4" "$rc" "4"
+check "pidfile-write-fails: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "pidfile-write-fails: distinct reason" "$(verdict_field "$td" reason | grep -c 'pidfile write failed')" "1"
+check "pidfile-write-fails: server killed on exit" "$(pgrep -f "$td/stubs/llama-server" | wc -l)" "0"
+
 # 22. defend r10 block 1: prompt failures are reported (index + error on
 #     stderr) and counted as prompts_ok; >= half ok still promotes.
 td=$(sandbox)

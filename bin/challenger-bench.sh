@@ -85,17 +85,21 @@ mkdir -p "$DL"
 # cleanup is installed BEFORE the download loop: a partial download dir is removed
 # on any exit path (mid-way hf failure included), not just after the bench
 cleanup() {
-  # only kill the pid if it is STILL THIS RUN's llama-server: a prior run
-  # SIGKILLed/OOM-killed leaves a stale pidfile, and the PID may have been
-  # recycled by an unrelated process. Match on this run's identity -- our port
-  # or our download dir -- never on the binary name (a foreign llama-server on
-  # another port, or any process merely named llama-server, must survive).
-  pid=$(cat "$PIDFILE" 2>/dev/null || true)
-  if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-    case "$cmd" in
-      *"--port $PORT"*|*"$DL"*) kill "$pid" 2>/dev/null || true ;;
-    esac
+  # Prefer the in-memory SERVER_PID: it is unambiguously this run's server,
+  # even if the pidfile write failed. Only when no server was launched in
+  # this run fall back to the pidfile, guarded by identity -- a stale pid
+  # from a SIGKILLed/OOM-killed run may have been recycled by an unrelated
+  # process, and a foreign llama-server must survive (defend r12).
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+  else
+    pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+      cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+      case "$cmd" in
+        *"--port $PORT"*|*"$DL"*) kill "$pid" 2>/dev/null || true ;;
+      esac
+    fi
   fi
   rm -f "$PIDFILE" "${HF_ERR:-}" "${LIST_ERR:-}"
   rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
@@ -197,20 +201,21 @@ fi
 "$LLAMA" -m "$GGUF" -c 16384 --parallel 1 -ngl 999 -fa on \
   --alias "$MODEL_ID" --port $PORT --no-webui --metrics \
   > "$LOGD/challenger-$SLUG.log" 2>&1 &
-echo $! > "$PIDFILE"
+SERVER_PID=$!
+echo "$SERVER_PID" > "$PIDFILE" || fail_note "pidfile write failed"
 ok=0
 HEALTH_TRIES=${CHALLENGER_HEALTH_TRIES:-90}   # env overrides so tests do not pay 7.5 min
 HEALTH_WAIT=${CHALLENGER_HEALTH_SLEEP:-5}
 for i in $(seq "$HEALTH_TRIES"); do  # 7.5 min load ceiling
   # liveness first: a server that dies immediately must be reported as died,
   # not waited on for 7.5 min and called "not healthy" (defend r6)
-  kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server process died during load"; }
+  kill -0 "$SERVER_PID" 2>/dev/null || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server process died during load"; }
   if curl -s -m3 -o /dev/null -f "http://127.0.0.1:$PORT/health"; then ok=1; break; fi
   sleep "$HEALTH_WAIT"
 done
 [ "$ok" = 1 ] || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
 # still alive after health? (it may die between the probe and the alias check)
-kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || fail_note "server process died during load"
+kill -0 "$SERVER_PID" 2>/dev/null || fail_note "server process died during load"
 # the served alias must be the model we meant to bench (a stale server on the port
 # would otherwise bench the wrong model)
 ALIAS=$(curl -s -m5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | python3 -c '

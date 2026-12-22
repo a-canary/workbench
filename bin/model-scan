@@ -31,6 +31,16 @@ REPORT_DIR = "/mnt/fast/studios/workbench/repos/workbench/results/model-scan"
 INTERVAL_S = 4 * 86400
 MAX_CANDIDATES = 12
 
+def dump_json(path, obj, indent=None):
+    """Write JSON atomically: temp file with `with`, then os.replace. A flush
+    failure raises (non-zero exit) and leaves the old file intact, instead
+    of bare json.dump(open(...)) truncating the old file and swallowing the
+    error at GC (defend r12)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=indent)
+    os.replace(tmp, path)
+
 def gguf_size_gb(siblings, cap_gb=60):
     """Size in GB of the largest single GGUF quant that fits `cap_gb`, else the
     largest quant overall (still over cap, so the fit filter rejects it).
@@ -197,9 +207,9 @@ def main():
         # no GGUF repo in the window: keep `since` (never reset to None -- that
         # would restart the scan from scratch every run) and advance ts so the
         # 4-day gate still applies
-        json.dump({"ts": time.time(), "since": since}, open(STATE, "w"))
+        dump_json(STATE, {"ts": time.time(), "since": since})
     else:
-        json.dump({"ts": time.time(), "since": newest}, open(STATE, "w"))
+        dump_json(STATE, {"ts": time.time(), "since": newest})
     print(f"model-scan: wrote {path} ({len(fits)} candidates with size info)")
 
 # --- vramladder nightly challenger -------------------------------------------
@@ -452,7 +462,7 @@ def cmd_vramladder(argv):
                  "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         led["jobs"].append(entry)
         led["spent_min"] += j["est_minutes"]
-        json.dump(led, open(VL_LEDGER, "w"), indent=1)
+        dump_json(VL_LEDGER, led, indent=1)
         # pass the planner's EXACT file (6th arg): the bench downloads only that file
         # (+ its shards), which kills the mmproj/UD-/case-sensitive lookalike problem
         # at the root and uses the `file` field the review notes was otherwise unused
@@ -469,7 +479,7 @@ def cmd_vramladder(argv):
             entry["status"] = "failed"
             entry["error"] = "gpujob submit timed out (hung dependency)"
             led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
-            json.dump(led, open(VL_LEDGER, "w"), indent=1)
+            dump_json(VL_LEDGER, led, indent=1)
             vl_log(f"gpujob submit TIMED OUT for {c['id']} (retried next run)")
             failures += 1
             continue
@@ -478,7 +488,7 @@ def cmd_vramladder(argv):
             entry["status"] = "failed"
             entry["error"] = f"gpujob dependency unavailable: {e}"
             led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
-            json.dump(led, open(VL_LEDGER, "w"), indent=1)
+            dump_json(VL_LEDGER, led, indent=1)
             vl_log(f"gpujob dependency FAILED for {c['id']}: {e} (retried next run)")
             failures += 1
             continue
@@ -486,18 +496,18 @@ def cmd_vramladder(argv):
             entry["status"] = "failed"
             entry["error"] = (r.stderr or r.stdout).strip()[:200]
             led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
-            json.dump(led, open(VL_LEDGER, "w"), indent=1)
+            dump_json(VL_LEDGER, led, indent=1)
             vl_log(f"gpujob submit FAILED for {c['id']}: {entry['error']} (retried next run)")
             failures += 1
             continue
         entry["status"] = "submitted"
         lines = r.stdout.strip().splitlines()
         entry["job"] = lines[-1] if lines else "(gpujob exit 0, no job id on stdout)"
-        json.dump(led, open(VL_LEDGER, "w"), indent=1)
+        dump_json(VL_LEDGER, led, indent=1)
         latest.setdefault("seen", {})[c["id"]] = c["rank"]  # baseline advances per success
-        json.dump(latest, open(VL_LATEST, "w"), indent=1)
+        dump_json(VL_LATEST, latest, indent=1)
         vl_log(f"submitted {entry['job']} for {c['id']} ({c['quant']})")
-    json.dump(latest, open(VL_LATEST, "w"), indent=1)
+    dump_json(VL_LATEST, latest, indent=1)
     print(f"model-scan vramladder: {len(cands)} candidates, {len(challengers)} challengers, "
           f"{led['spent_min']}/{NIGHT_CAP_MIN} GPU-min, {failures} submit failures")
     if failures:
@@ -551,7 +561,7 @@ def vl_collect(date):
                          "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     latest["verdicts"] = verdicts
     latest["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    json.dump(latest, open(VL_LATEST, "w"), indent=1)
+    dump_json(VL_LATEST, latest, indent=1)
     path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
     with open(path, "a") as f:
         f.write("\n## Verdicts collected\n\n")

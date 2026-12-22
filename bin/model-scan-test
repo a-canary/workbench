@@ -657,6 +657,55 @@ check("collect two-night: synthesized note dated today",
       any(v["reason"] == "no verdict: job killed or lost" and v.get("ts", "")[:10] == time.strftime("%Y-%m-%d")
           for v in cl["verdicts"]), True)
 
+# --- defend r12 block 2: dump_json writes temp + rename; a failed write
+#     raises (non-zero) and leaves the old file intact (bare json.dump(open())
+#     truncates the old file at open and swallows flush errors at GC) ---
+import resource as _res
+_td = tempfile.mkdtemp()
+_target = os.path.join(_td, "state.json")
+with open(_target, "w") as _f: _f.write('{"sentinel": 1}')
+_old = _res.getrlimit(_res.RLIMIT_FSIZE)
+try:
+    _res.setrlimit(_res.RLIMIT_FSIZE, (0, _old[1]))
+    try:
+        ms.dump_json(_target, {"new": 2}, indent=1)
+        _raised = False
+    except OSError:
+        _raised = True
+finally:
+    _res.setrlimit(_res.RLIMIT_FSIZE, _old)
+check("dump_json: flush failure raises", _raised, True)
+check("dump_json: old file intact after failed write", open(_target).read(), '{"sentinel": 1}')
+ms.dump_json(_target, {"new": 2}, indent=1)
+check("dump_json: successful write replaces", json.load(open(_target)), {"new": 2})
+
+# r12 block 2 (integration): unwritable state dir -> cmd exits non-zero,
+# old ledger/latest files intact
+_td = tempfile.mkdtemp()
+_stub = os.path.join(_td, "gpujob-stub")
+with open(_stub, "w") as _f:
+    _f.write("#!/usr/bin/env bash\necho fake-job-1\n")
+os.chmod(_stub, os.stat(_stub).st_mode | stat.S_IXUSR)
+ms.REPORT_DIR = _td; ms.VL_CACHE = os.path.join(_td, "cache")
+ms.VL_LATEST = os.path.join(_td, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_td, "gpu-budget.json"); ms.GPUJOB = _stub
+ms.NIGHT_CAP_MIN = 480
+ms.vl_fetch = lambda name: synth_fixture()[{"gpus": "gpus", "models": "models", "reported_runs": "reported_runs"}[name]]
+with open(ms.VL_LEDGER, "w") as _f: json.dump({"date": "2026-12-22", "spent_min": 0, "jobs": []}, _f)
+with open(ms.VL_LATEST, "w") as _f: json.dump({"date": "2026-12-22", "seen": {}, "skipped": {}}, _f)
+_ledger_before = open(ms.VL_LEDGER).read(); _latest_before = open(ms.VL_LATEST).read()
+os.chmod(ms.VL_LEDGER, 0o444); os.chmod(ms.VL_LATEST, 0o444); os.chmod(_td, 0o555)
+try:
+    try:
+        ms.cmd_vramladder([]); _code = 0
+    except (SystemExit, OSError) as _e:
+        _code = getattr(_e, "code", 1) or 1
+finally:
+    os.chmod(_td, 0o755); os.chmod(ms.VL_LEDGER, 0o644); os.chmod(ms.VL_LATEST, 0o644)
+check("unwritable state: cmd exits non-zero", _code != 0, True)
+check("unwritable state: old ledger intact", open(ms.VL_LEDGER).read(), _ledger_before)
+check("unwritable state: old latest intact", open(ms.VL_LATEST).read(), _latest_before)
+
 # --- defend r11 block 3: vl_collect status filter + unparseable stamp ---
 failed_job = dict(stale_job, status="failed", submitted=ago(200))  # stale, but not pending
 cl = collect_with_ledger(tempfile.mkdtemp(), [failed_job])
