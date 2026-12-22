@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # model-scan-test -- vramladder challenger: fixture -> candidate list, strict
-# validation, challenger selection (new or moved-up only, champion excluded),
-# per-quant gguf size reporting, cmd_vramladder's submit / failure / capped /
-# dedup / dry-run branches against a stubbed gpujob, and main()'s HF-failure
-# retry behavior. Fixture is real vramladder data saved under bin/testdata/;
-# the cmd branches use a synthetic fixture.
+# validation (incl. round-4 newline / non-string rejects), challenger selection
+# (new or moved-up only, champion excluded), per-quant gguf size reporting,
+# cmd_vramladder's submit / failure / capped / dedup / dry-run branches against
+# a stubbed gpujob, --collect verdict merge, and main()'s HF-failure retry and
+# `since` pagination behavior. Fixture is real vramladder data saved under
+# bin/testdata/; the cmd branches use a synthetic fixture.
 # Run: bin/model-scan-test   (exit 0 = all pass)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -93,6 +94,28 @@ for field, bad_val in (("quant", "ISTA-Coder-IQ2_XXS (pruned)"), ("quant", "BF16
                        ("repo", "noslash"), ("id", "has space"), ("file", "has space.gguf")):
     c = dict(good); c[field] = bad_val
     check(f"validate: bad {field}={bad_val!r}", ms.validate_challenger(c), False)
+
+# round 4: `re.match` with `$` accepts a trailing newline, and str(v)
+# stringifies non-strings -- both must be rejected as skips, never submitted
+check("validate: trailing-newline id rejected",
+      ms.validate_challenger({**good, "id": "alpha-mod\n"}), False)
+check("validate: trailing-newline file rejected",
+      ms.validate_challenger({**good, "file": good["file"] + "\n"}), False)
+check("validate: int id rejected (never stringified)",
+      ms.validate_challenger({**good, "id": 123}), False)
+check("validate: non-str quant rejected",
+      ms.validate_challenger({**good, "quant": 4.0}), False)
+# a newline id must land in `skipped` at its rank, never become a challenger
+nl_cands = ms.parse_vramladder(
+    synth_gpus,
+    [{"id": "m1\n", "name": "M1", "use_cases": ["agent"], "quality_score": 90,
+      "quants": [{"label": "UD-Q4_K_XL", "size_gb": 10.0, "repo": "o/m-GGUF",
+                  "format": "gguf", "file": "q/m-1.gguf"}]}],
+    [])
+lnl = {"seen": {}, "skipped": {}}
+check("validate: newline id -> skipped, never a challenger",
+      ms.select_challengers(nl_cands, lnl), [])
+check("validate: newline id recorded in skipped at its rank", lnl["skipped"].get("m1\n"), 1)
 
 # --- selection: only new or moved-up; champion never; invalid shape skipped ------
 # (valid shapes: the fixture's rank-1 label carries spaces/parens and is
@@ -295,6 +318,63 @@ check("main: HF failure logged with repo id",
       if os.path.exists(os.path.join(mtd, "scan.log")) else False, True)
 st = run_main(tempfile.mkdtemp(), set())
 check("main: clean run -> since advanced to newest", st["since"], "2026-02-02T00:00:00Z")
+
+# --- main(): `since` pagination -- the 25-row cap must not silently skip the
+# unprocessed tail: since advances only to the newest createdAt among rows
+# ACTUALLY processed, so the next run continues from line 26 -----------------
+# (listing oldest-first here: the cap truncates the NEWER end, which is exactly
+#  the case the old `max(whole listing)` got wrong)
+from datetime import date as _date, timedelta as _td
+listing40 = [{"id": f"org/m{i}",
+              "createdAt": (_date(2026, 3, 1) + _td(days=i)).isoformat() + "T00:00:00Z",
+              "tags": ["gguf"], "library_name": "", "safetensors": {},
+              "downloads": 1, "likes": 2} for i in range(40)]
+ptd = tempfile.mkdtemp()
+ms.REPORT_DIR = ptd
+ms.STATE = os.path.join(ptd, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: (listing40 if "/api/models?" in url else
+                      {"id": url.split("/api/models/", 1)[-1].split("?")[0],
+                       "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]})
+ms.main()
+st1 = json.load(open(ms.STATE))
+check("pagination: since = line 25's createdAt (newest PROCESSED, not whole listing)",
+      st1["since"], "2026-03-25T00:00:00Z")
+json.dump({"ts": 0, "since": st1["since"]}, open(ms.STATE, "w"))  # next night: gate open
+ms.main()  # run 2 must continue from line 26, not skip the tail
+st2 = json.load(open(ms.STATE))
+check("pagination: run 2 processed the tail to the end", st2["since"], "2026-04-09T00:00:00Z")
+rep = open(os.path.join(ptd, time.strftime("%Y-%m-%d") + "-model-scan.md")).read()
+check("pagination: run 2 scanned rows 26+, no re-scan of row 1",
+      ("org/m25]" in rep, "org/m0]" in rep), (True, False))
+
+# --- cmd_vramladder --collect: merge verdict JSONs into the ledger ------------
+ctd = tempfile.mkdtemp()
+os.makedirs(os.path.join(ctd, "verdicts"))
+json.dump({"model_id": "alpha-mod", "quant": "UD-Q4_K_XL", "verdict": "promote",
+           "decode_tps_median": 210.5, "gate_tps": 180, "reason": "above gate"},
+          open(os.path.join(ctd, "verdicts", "alpha-mod.json"), "w"))
+json.dump({"model_id": "beta-mod", "quant": "UD-Q4_K_XL", "verdict": "note",
+           "decode_tps_median": 90.0, "gate_tps": 180, "reason": "below gate"},
+          open(os.path.join(ctd, "verdicts", "beta-mod.json"), "w"))
+ms.REPORT_DIR = ctd
+ms.VL_LATEST = os.path.join(ctd, "vramladder-latest.json")
+ms.VL_VERDICTS = os.path.join(ctd, "verdicts")
+ccode = 0
+try:
+    ms.cmd_vramladder(["--collect"])
+except SystemExit as e:
+    ccode = e.code
+cl = json.load(open(ms.VL_LATEST))
+check("collect: exit 0", ccode, 0)
+check("collect: both verdicts merged", len(cl["verdicts"]), 2)
+check("collect: collected timestamp set", bool(cl.get("collected")), True)
+crep = open(os.path.join(ctd, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("collect: report lists verdicts", ("## Verdicts collected" in crep, "**promote**" in crep),
+      (True, True))
+check("collect: scan.log records the merge",
+      any("collected 2 verdicts, 1 promote" in ln
+          for ln in open(os.path.join(ctd, "scan.log")).read().splitlines()), True)
 
 print("model-scan-test:", "FAIL" if fails else "all pass")
 sys.exit(fails)
