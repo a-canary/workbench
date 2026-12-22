@@ -26,6 +26,11 @@ REPORT_DIR = os.path.expanduser("/mnt/fast/repos/workbench/results/model-scan")
 INTERVAL_S = 4 * 86400
 MAX_CANDIDATES = 12
 
+def gguf_size_gb(siblings):
+    """Total GGUF size in GB from HF sibling entries. Real size, no clamp: the
+    <=60GB fit filter below must see true sizes (a clamp makes it a no-op)."""
+    return sum(s.get("size", 0) for s in siblings) / 1e9
+
 def gate():
     if os.path.exists(STATE):
         last = json.load(open(STATE)).get("ts", 0)
@@ -68,11 +73,10 @@ def main():
             ggufs = [s for s in info.get("siblings", [])
                      if s.get("rfilename", "").endswith(".gguf")]
             if ggufs:
-                size_gb = sum(s.get("size", 0) for s in ggufs) / 1e9
-                size_gb = min(size_gb, 40)  # cap the sum; per-quant matters more, report raw
+                size_gb = gguf_size_gb(ggufs)
         except Exception:
             pass
-        params = m.get("safetensors", {}) or {}
+        params = m.get("safetensors", {}) or {}  # noqa: E501 (size handled below)
         total_p = sum((v or {}).get("parameters", 0) for v in params.values() if isinstance(v, dict))
         rows.append({"id": mid, "created": m.get("createdAt"), "downloads": m.get("downloads"),
                      "likes": m.get("likes"), "params_b": round(total_p / 1e9, 1) if total_p else None,
@@ -188,7 +192,7 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
         tvals = [t for t in (_tps_of(r) for r in mruns if r.get("quant_label") == quant)
                  if t is not None]
         cands.append({"id": m.get("id"), "name": m.get("name"), "quant": quant,
-                      "size_gb": q.get("size_gb"), "repo": q.get("repo"),
+                      "size_gb": q.get("size_gb"), "repo": q.get("repo"), "file": q.get("file"),
                       "quality_score": m.get("quality_score"),
                       "tps": round(sorted(tvals)[len(tvals) // 2], 1) if tvals else None,
                       "proven_on_gpu": proven})
@@ -197,30 +201,40 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
         c["rank"] = i + 1
     return cands
 
-def diff_challengers(cands, prev, top_n=MAX_CHALLENGERS):
-    """Only new or moved-up entries become challengers; the champion never does."""
-    prev_rank = {c["id"]: c["rank"] for c in prev}
+# Strict shape checks before any vramladder-supplied string reaches gpujob,
+# `hf download` or llama-server. Quant labels with spaces/parens (display labels)
+# are rejected here rather than shell-escaped downstream.
+RE_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+RE_QUANT = re.compile(r"^[A-Za-z0-9_.-]+$")
+RE_REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+RE_FILE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+def validate_challenger(c):
+    for v, rx in ((c.get("id"), RE_ID), (c.get("quant"), RE_QUANT),
+                  (c.get("repo"), RE_REPO), (c.get("file"), RE_FILE)):
+        if not v or not rx.match(str(v)):
+            return False
+    return True
+
+def select_challengers(cands, latest):
+    """Only new or moved-up entries become challengers; the champion never does.
+    `latest` is the diff baseline {seen: {id: rank}, skipped: {id: reason}} and is
+    mutated: invalid-shape candidates are recorded as skipped at their current rank.
+    Budget-capped and failed-submit candidates are deliberately NOT recorded, so the
+    next run retries them."""
+    handled = {**latest.get("seen", {}), **latest.get("skipped", {})}
     out = []
     for c in cands:
         if c["id"] == CHAMPION_ID:
             continue
-        pr = prev_rank.get(c.get("id"))
-        if pr is None or c["rank"] < pr:
-            out.append(c)
-    return out[:top_n]
-
-def plan_budget(jobs, spent_min=0, cap_min=NIGHT_CAP_MIN):
-    """Accept jobs while the next one would not exceed the nightly cap.
-    Pure; returns (accepted, rejected)."""
-    accepted, rejected = [], []
-    spent = spent_min
-    for j in jobs:
-        if spent + j["est_minutes"] > cap_min:
-            rejected.append(j)
-        else:
-            accepted.append(j)
-            spent += j["est_minutes"]
-    return accepted, rejected
+        if not validate_challenger(c):
+            latest.setdefault("skipped", {})[c["id"]] = "invalid shape"
+            continue
+        hr = handled.get(c["id"])
+        if hr is not None and c["rank"] >= hr:
+            continue  # already submitted or skipped, and not moved up
+        out.append(c)
+    return out[:MAX_CHALLENGERS]
 
 def require_rows(cands):
     if not cands:
@@ -241,16 +255,23 @@ def cmd_vramladder(argv):
     gpus, models, runs = vl_fetch("gpus"), vl_fetch("models"), vl_fetch("reported_runs")
     cands = parse_vramladder(gpus, models, runs)
     require_rows(cands)
-    prev = json.load(open(VL_LATEST)).get("candidates", []) if os.path.exists(VL_LATEST) else []
-    challengers = diff_challengers(cands, prev)
+    latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
+              else {"date": date, "candidates": [], "seen": {}, "skipped": {}})
+    latest["date"] = date
+    latest["candidates"] = cands
+    challengers = select_challengers(cands, latest)
     jobs = [{"id": c["id"], "est_minutes": BENCH_TIMEOUT_MIN,
              # 40 GiB cap: box2 has 64 GB RAM; a mostly-CPU-resident big quant still
              # needs size+overhead, but never more than the box can give
              "mem_gib": min(40, math.ceil(c["size_gb"] or 0) + 4), "cand": c}
             for c in challengers]
     led = vl_ledger(date)
-    accepted, rejected = plan_budget(jobs, led["spent_min"])
-    planned_min = led["spent_min"] + sum(j["est_minutes"] for j in accepted)
+    # dedup: models with a today job already submitted/submitting are handled
+    # (a leftover "submitting" means a crash mid-submit -- never double-submit)
+    rank_of = {c["id"]: c["rank"] for c in cands}
+    for j in led["jobs"]:
+        if j.get("status") in ("submitted", "submitting"):
+            latest.setdefault("seen", {})[j["model"]] = rank_of.get(j["model"], 0)
 
     path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
     with open(path, "w") as f:
@@ -270,55 +291,65 @@ def cmd_vramladder(argv):
         f.write("\n## Challengers tonight (new or moved-up only)\n\n")
         if not challengers:
             f.write("None -- no new or moved-up entries since the last fetch.\n")
-        for j in jobs:
-            c = j["cand"]
-            tag = "submit" if j in accepted else "budget-capped, skip"
-            f.write(f"- {c['name']} ({c['quant']}, {c['size_gb']} GB) est {j['est_minutes']} "
-                    f"GPU-min, mem {j['mem_gib']} GiB -- {tag}\n")
-        f.write(f"\nBudget: {led['spent_min']} GPU-min spent tonight of {NIGHT_CAP_MIN} cap; "
-                f"{planned_min} planned.\n")
+        for c in challengers:
+            f.write(f"- {c['name']} ({c['quant']}, {c['size_gb']} GB) -- submit attempt below\n")
+        for c in sorted(latest.get("skipped", {})):
+            f.write(f"- skipped: {c} ({latest['skipped'][c]})\n")
+        f.write(f"\nBudget: {led['spent_min']} GPU-min spent tonight of {NIGHT_CAP_MIN} cap.\n")
 
-    latest = {"date": date, "candidates": cands,
-              "challengers": [c["id"] for c in challengers]}
     if "--dry-run" in argv:
         print(f"model-scan vramladder: DRY RUN {date} -- {len(cands)} candidates, "
               f"{len(challengers)} challengers")
         for j in jobs:
             c = j["cand"]
-            tag = "would submit" if j in accepted else "budget-capped, skip"
-            print(f"  {tag}: {c['name']} {c['quant']} {c['size_gb']}GB "
+            print(f"  would submit: {c['name']} {c['quant']} {c['size_gb']}GB "
                   f"est {j['est_minutes']}min mem {j['mem_gib']}G")
-        print(f"  GPU-minute plan: {led['spent_min']} spent + "
-              f"{planned_min - led['spent_min']} planned = {planned_min} of {NIGHT_CAP_MIN} cap")
+        print(f"  GPU-minute plan: {led['spent_min']} spent tonight of {NIGHT_CAP_MIN} cap")
         vl_log(f"dry run: {len(cands)} candidates, {len(challengers)} challengers, plan in {path}")
-        # the dry run deliberately does NOT write the diff baseline (vramladder-latest.json):
-        # the first live night must still see these as new and bench the top entries
+        # the dry run deliberately does NOT advance the diff baseline
+        # (vramladder-latest.json) or the budget ledger: the first live night must
+        # still see these as new and bench the top entries
         return
 
-    submitted = []
-    for j in accepted:
+    failures = 0
+    for j in jobs:
         c = j["cand"]
+        if led["spent_min"] + j["est_minutes"] > NIGHT_CAP_MIN:
+            vl_log(f"budget cap {NIGHT_CAP_MIN} min reached ({led['spent_min']} spent); "
+                   f"{c['id']} not submitted tonight (retried next run)")
+            break
+        # ledger entry BEFORE submit: a crash mid-submit cannot double-submit
+        entry = {"model": c["id"], "est_minutes": j["est_minutes"], "status": "submitting",
+                 "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        led["jobs"].append(entry)
+        led["spent_min"] += j["est_minutes"]
+        json.dump(led, open(VL_LEDGER, "w"), indent=1)
         cmd = " ".join(shlex.quote(a) for a in
-                       [BENCH_SCRIPT, c["id"], c["quant"], c["repo"], str(CHAMPION_GATE_TPS)])
+                       [BENCH_SCRIPT, "--", c["id"], c["quant"], c["repo"],
+                        str(CHAMPION_GATE_TPS), str(c["size_gb"])])
         r = subprocess.run([GPUJOB, "submit", "--name", f"nightly-challenger-{c['id']}"[:48],
                             "--host", "trainer", "--lane", "bench", "--priority", "5",
                             "--timeout-min", str(BENCH_TIMEOUT_MIN), "--mem-gib", str(j["mem_gib"]),
                             "--cmd", cmd], capture_output=True, text=True)
         if r.returncode != 0:
-            vl_log(f"gpujob submit failed for {c['id']}: {(r.stderr or r.stdout).strip()}")
+            entry["status"] = "failed"
+            entry["error"] = (r.stderr or r.stdout).strip()[:200]
+            led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
+            json.dump(led, open(VL_LEDGER, "w"), indent=1)
+            vl_log(f"gpujob submit FAILED for {c['id']}: {entry['error']} (retried next run)")
+            failures += 1
             continue
-        jid = r.stdout.strip().splitlines()[-1]
-        submitted.append({"job": jid, "model": c["id"]})
-        led["spent_min"] += j["est_minutes"]
-        led["jobs"].append({"id": jid, "model": c["id"], "est_minutes": j["est_minutes"],
-                            "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-        vl_log(f"submitted {jid} for {c['id']} ({c['quant']})")
-    json.dump(led, open(VL_LEDGER, "w"), indent=1)
-    latest["submitted"] = submitted
-    latest["budget"] = led
+        entry["status"] = "submitted"
+        entry["job"] = r.stdout.strip().splitlines()[-1]
+        json.dump(led, open(VL_LEDGER, "w"), indent=1)
+        latest.setdefault("seen", {})[c["id"]] = c["rank"]  # baseline advances per success
+        json.dump(latest, open(VL_LATEST, "w"), indent=1)
+        vl_log(f"submitted {entry['job']} for {c['id']} ({c['quant']})")
     json.dump(latest, open(VL_LATEST, "w"), indent=1)
     print(f"model-scan vramladder: {len(cands)} candidates, {len(challengers)} challengers, "
-          f"{len(submitted)} submitted ({led['spent_min']}/{NIGHT_CAP_MIN} GPU-min)")
+          f"{led['spent_min']}/{NIGHT_CAP_MIN} GPU-min, {failures} submit failures")
+    if failures:
+        raise SystemExit(1)
 
 def vl_collect(date):
     """Merge verdict JSONs written by challenger-bench.sh gpu-jobs into the ledger.

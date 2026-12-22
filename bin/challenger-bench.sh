@@ -3,27 +3,50 @@
 # Submitted ONLY through the gpu-jobs queue by bin/model-scan vramladder; never run
 # on home-lab-1 (model downloads happen only inside gpu-jobs on the GPU boxes).
 #
-#   gpujob submit --name nightly-challenger-X --host trainer --lane bench \
-#     --timeout-min 120 --mem-gib G --cmd ".../bin/challenger-bench.sh <model_id> <quant> <hf_repo> <gate_tps>"
+#   gpujob submit ... --cmd ".../bin/challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb>"
 #
-# Downloads the quant's GGUF, serves it on :8093 (plain http, bench only -- never
-# laneproxy), benches a fixed short-prompt battery, and writes exactly one verdict
-# (promote|note) with the numbers to results/model-scan/verdicts/. A promote verdict
-# is a FILE, not a switch: moving the serving champion stays the operator's RUNBOOK
-# model swap. Inconclusive (download/serve/bench failure) is recorded as `note`.
+# The planner (bin/model-scan) validates every string against strict regexes before
+# submitting; this script re-checks them (trust boundary) before anything reaches
+# hf download or llama-server. Downloads the quant's GGUF files by exact match
+# (never a label substring glob), benches on :8093 (plain http, bench only -- never
+# laneproxy), writes exactly one verdict (promote|note) to results/model-scan/verdicts/,
+# and always deletes the download afterwards. A promote verdict is a FILE, not a
+# switch: moving the serving champion stays the operator's RUNBOOK model swap.
+# Inconclusive (download/serve/bench failure) is recorded as `note`.
 set -uo pipefail
-MODEL_ID=${1:?usage: challenger-bench.sh <model_id> <quant_label> <hf_repo> <gate_tps>}
+
+# hostname guard: this script downloads models and must never run on home-lab-1
+if [ "$(hostname)" = "home-lab-1" ]; then
+  echo "challenger-bench: refusing to run on home-lab-1 (GPU-box-only script)" >&2
+  exit 3
+fi
+
+[ "${1:-}" = "--" ] && shift  # planner passes '--' before positional args
+MODEL_ID=${1:?usage: challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb>}
 QUANT=${2:?}
 REPO=${3:?}
 GATE=${4:?}
-SLUG=$(echo "$MODEL_ID-$QUANT" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-40)
+SIZE_GB=${5:?}
+
+# trust boundary: re-validate planner-supplied strings (same regexes as the planner)
+[[ "$MODEL_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "challenger-bench: bad model_id" >&2; exit 2; }
+[[ "$QUANT" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "challenger-bench: bad quant" >&2; exit 2; }
+[[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "challenger-bench: bad repo" >&2; exit 2; }
+case "$GATE" in ''|*[!0-9.]*) echo "challenger-bench: bad gate" >&2; exit 2;; esac
+case "$SIZE_GB" in ''|*[!0-9.]*) echo "challenger-bench: bad size_gb" >&2; exit 2;; esac
+
 DATE=$(date -u +%F)
-REPORT=/mnt/fast/studios/workbench/repos/workbench/results/model-scan
+# SLUG is collision-free: readable prefix + hash of the full key
+KEY="$MODEL_ID|$QUANT|$REPO"
+SLUG=$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)
+# env overrides exist so bin/challenger-bench-test can run the gates in a sandbox
+REPORT=${CHALLENGER_REPORT:-/mnt/fast/studios/workbench/repos/workbench/results/model-scan}
 VERDICTS=$REPORT/verdicts
-LOGD=/home/aaron/gpujob-logs
+LOGD=${CHALLENGER_LOGD:-/home/aaron/gpujob-logs}
+MODELS=${CHALLENGER_MODELS_DIR:-/home/aaron/models/challengers}
 PORT=8093
 PIDFILE=$LOGD/challenger-$SLUG.pid
-mkdir -p "$VERDICTS" "$LOGD"
+mkdir -p "$VERDICTS" "$LOGD" "$MODELS"
 
 write_verdict() {  # write_verdict <verdict> <tps|-> <reason>
   python3 - "$1" "$MODEL_ID" "$QUANT" "$REPO" "$2" "$GATE" "$3" "$VERDICTS/$DATE-$SLUG.json" <<'PY'
@@ -41,24 +64,62 @@ PY
 
 fail_note() { write_verdict note - "$1"; echo "challenger-bench: $1" >&2; exit "${2:-4}"; }
 
-# 1. download -- only inside a gpu-job, on the GPU box (hard rule: never home-lab-1)
-export PATH="/home/aaron/.local/bin:$PATH"
-DL=/home/aaron/models/challengers/$SLUG
+# 1. download -- only inside a gpu-job, on the GPU box (hard rule: never home-lab-1).
+#    Append (not prepend) so a test PATH stub still wins; box2's hf lives in .local/bin.
+export PATH="$PATH:/home/aaron/.local/bin"
+DL="$MODELS/$SLUG"
 mkdir -p "$DL"
-hf download "$REPO" --include "*${QUANT}*" --local-dir "$DL" >/dev/null 2>&1 \
-  || fail_note "hf download failed for $REPO *${QUANT}*"
+
+# exact quant file match: list the repo, keep .gguf files whose name carries the quant
+# label as a whole dash/underscore-delimited token (catches every shard of a
+# multi-part quant, rejects lookalike labels). Never a "*LABEL*" substring glob.
+FILES=$(python3 - "$REPO" "$QUANT" <<'PY'
+import re, sys
+from huggingface_hub import list_repo_files
+repo, quant = sys.argv[1], sys.argv[2]
+pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(quant) + r"(?![A-Za-z0-9])")
+for f in sorted(list_repo_files(repo)):
+    if f.endswith(".gguf") and pat.search(f.rsplit("/", 1)[-1]):
+        print(f)
+PY
+)
+[ -n "$FILES" ] || fail_note "no GGUF file matched quant $QUANT in $REPO"
+
+# size ceiling that fits the target disk: refuse before downloading, not after
+NEED_KB=$(( $(printf '%.0f' "$SIZE_GB") * 1048576 + 2097152 ))  # model + 2 GiB headroom
+AVAIL_KB=$(df -Pk "$DL" 2>/dev/null | awk 'NR==2{print $4}')
+if [ -z "$AVAIL_KB" ] || [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
+  fail_note "insufficient disk: need ~${SIZE_GB}GB+2GiB headroom, have $(( ${AVAIL_KB:-0} / 1048576 ))GB free"
+fi
+
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  hf download "$REPO" "$f" --local-dir "$DL" >/dev/null 2>&1 \
+    || fail_note "hf download failed for $REPO $f"
+done <<< "$FILES"
 GGUF=$(find "$DL" -name '*.gguf' | sort | head -1)
 [ -n "$GGUF" ] || fail_note "no GGUF matched quant $QUANT in $REPO"
 
 # 2. serve (bench-only port; the serving lane owns :8092 and laneproxy)
-LLAMA=/home/aaron/llama-master-sm70/llama-server
-[ -x "$LLAMA" ] || LLAMA=/home/aaron/llama-glimmer-sm70/llama-server
+if [ -n "${LLAMA_SERVER_BIN:-}" ]; then
+  LLAMA=$LLAMA_SERVER_BIN
+else
+  LLAMA=$(command -v llama-server 2>/dev/null || true)
+  if [ -z "$LLAMA" ]; then
+    LLAMA=/home/aaron/llama-master-sm70/llama-server
+    [ -x "$LLAMA" ] || LLAMA=/home/aaron/llama-glimmer-sm70/llama-server
+  fi
+fi
 [ -x "$LLAMA" ] || fail_note "no llama-server build on box2"
 "$LLAMA" -m "$GGUF" -c 16384 --parallel 1 -ngl 999 -fa on \
   --alias "$MODEL_ID" --port $PORT --no-webui --metrics \
   > "$LOGD/challenger-$SLUG.log" 2>&1 &
 echo $! > "$PIDFILE"
-cleanup() { kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true; rm -f "$PIDFILE"; }
+cleanup() {
+  kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
+}
 trap cleanup EXIT
 ok=0
 for i in $(seq 90); do  # 7.5 min load ceiling
