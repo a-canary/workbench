@@ -657,6 +657,20 @@ check("collect two-night: synthesized note dated today",
       any(v["reason"] == "no verdict: job killed or lost" and v.get("ts", "")[:10] == time.strftime("%Y-%m-%d")
           for v in cl["verdicts"]), True)
 
+# --- defend r11 block 3: vl_collect status filter + unparseable stamp ---
+failed_job = dict(stale_job, status="failed", submitted=ago(200))  # stale, but not pending
+cl = collect_with_ledger(tempfile.mkdtemp(), [failed_job])
+check("collect failed-status stale job: no killed-or-lost synthesis", cl["verdicts"], [])
+bad_stamp_job = dict(stale_job, submitted="not-a-timestamp")
+cl = collect_with_ledger(tempfile.mkdtemp(), [bad_stamp_job])
+check("collect unparseable submit stamp: no killed-or-lost synthesis", cl["verdicts"], [])
+
+# --- defend r11 block 4: select_challengers cap (was untested) ---
+cap_cands = [{"id": f"m{i}", "rank": i + 1, "quant": "UD-Q4_K_XL", "repo": f"o/m{i}-GGUF", "file": "q/m-1.gguf"} for i in range(5)]
+check("select: capped at MAX_CHALLENGERS",
+      [c["id"] for c in ms.select_challengers(cap_cands, {"seen": {}, "skipped": {}})],
+      [f"m{i}" for i in range(ms.MAX_CHALLENGERS)])
+
 # --- defend r9 block 2a: api_page parses a real-format Link header ---
 # Fresh module copy: earlier tests replace ms.api_page with lambdas.
 import importlib.machinery as _ilm, importlib.util as _ilu

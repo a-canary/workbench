@@ -14,6 +14,8 @@
 # switch: moving the serving champion stays the operator's RUNBOOK model swap.
 # Inconclusive (download/serve/bench failure) is recorded as `note`.
 set -uo pipefail
+trap '' XFSZ  # a file-size limit must surface as a write error, not SIGKILL
+               # mid-verdict (the verdict `with open` blocks rely on it)
 
 # hostname guard: this script downloads models and must never run on home-lab-1
 if [ "$(hostname)" = "home-lab-1" ]; then
@@ -55,13 +57,19 @@ write_verdict() {  # write_verdict <verdict> <tps|-> <reason>
   python3 - "$1" "$MODEL_ID" "$QUANT" "$REPO" "$2" "$GATE" "$3" "$VERDICTS/$DATE-$SLUG.json" <<'PY'
 import json, sys, time
 v, model, quant, repo, tps, gate, reason, out = sys.argv[1:9]
-json.dump({"model_id": model, "quant": quant, "repo": repo, "gpu_id": "tesla-v100-32gb",
-           "gate_tps": float(gate),
-           "decode_tps_median": (float(tps) if tps != "-" else None),
-           "verdict": v, "reason": reason, "harness": "challenger-bench short x5",
-           "champion": "qwen4-35b-a3b",
-           "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
-           "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(out, "w"), indent=1)
+# `with` so a flush/close failure raises here (non-zero exit) instead of being
+# swallowed by GC as "Exception ignored" (defend r11 block 1); temp + rename so
+# a failed write never leaves a partial verdict file on disk
+import os
+with open(out + ".tmp", "w") as f:
+    json.dump({"model_id": model, "quant": quant, "repo": repo, "gpu_id": "tesla-v100-32gb",
+               "gate_tps": float(gate),
+               "decode_tps_median": (float(tps) if tps != "-" else None),
+               "verdict": v, "reason": reason, "harness": "challenger-bench short x5",
+               "champion": "qwen4-35b-a3b",
+               "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
+               "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f, indent=1)
+os.replace(out + ".tmp", out)
 PY
 }
 
@@ -298,11 +306,15 @@ if n_tot and n_ok * 2 < n_tot:  # fewer than half the prompts measured: unreliab
 else:
     verdict = "promote" if tps >= gate else "note"
     reason = f"decode {tps} tok/s vs gate {gate} tok/s"
-json.dump({"model_id": model, "quant": quant, "repo": repo, "gpu_id": "tesla-v100-32gb",
-           "gate_tps": gate, "decode_tps_median": tps, "verdict": verdict,
-           "prompts_ok": prompts_ok, "reason": reason,
-           "harness": "challenger-bench short x5", "champion": "qwen4-35b-a3b",
-           "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
-           "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(out, "w"), indent=1)
+# temp + rename: a failed write never leaves a partial verdict on disk
+import os
+with open(out + ".tmp", "w") as f:
+    json.dump({"model_id": model, "quant": quant, "repo": repo, "gpu_id": "tesla-v100-32gb",
+               "gate_tps": gate, "decode_tps_median": tps, "verdict": verdict,
+               "prompts_ok": prompts_ok, "reason": reason,
+               "harness": "challenger-bench short x5", "champion": "qwen4-35b-a3b",
+               "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
+               "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f, indent=1)
+os.replace(out + ".tmp", out)
 print(f"challenger-bench: {verdict} {model} {quant} {tps} tok/s (gate {gate})")
 PY
