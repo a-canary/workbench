@@ -33,6 +33,9 @@ printf '%s\n' "$*" >> "$FAKE_HF_LOG"
 # call counter so tests can fail the Nth download (mid-way failure cleanup)
 CNT="${FAKE_HF_LOG}.count"
 n=$(cat "$CNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$CNT"
+# FAKE_HF_NOFILE: the download "succeeds" but writes nothing, so the
+# post-download find matches no .gguf (the no-match branch)
+[ -z "${FAKE_HF_NOFILE:-}" ] || exit 0
 [ "${FAKE_HF_RC:-0}" = 0 ] || exit 1
 [ -z "${FAKE_HF_FAIL_ON:-}" ] || [ "$n" != "$FAKE_HF_FAIL_ON" ] || exit 1
 # bench passes '--local-dir DIR -- FILE': pick both by position, not by glob
@@ -49,6 +52,11 @@ EOF
 #!/usr/bin/env bash
 printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\nstub 999999999 0 %s 0%% /\n' "${FAKE_DF_AVAIL_KB:-999999999}"
 EOF
+  # the health loop waits 5s between 90 tries; tests must not pay 7.5min for it
+  cat > "$td/stubs/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
   cat > "$td/fakehub/huggingface_hub.py" <<'EOF'
 import os
 def list_repo_files(repo):
@@ -61,12 +69,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 tps = float(os.environ.get("FAKE_TPS", "100"))
+if os.environ.get("FAKE_DIE_NOW"):
+    sys.exit(0)  # serve nothing: the bench health loop must exhaust (unhealthy branch)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         if self.path == "/health":
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+            if os.environ.get("FAKE_DIE_AFTER_HEALTH"):
+                # answer the first health probe, then die outright: the bench's
+                # next liveness check sees a reaped pid (died-during-load branch)
+                self.wfile.flush(); os._exit(0)
         elif self.path == "/v1/models":
             alias = args[args.index("--alias") + 1] if "--alias" in args else ""
             alias = os.environ.get("FAKE_ALIAS", alias)
@@ -77,6 +91,10 @@ class H(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.send_response(200); self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if os.environ.get("FAKE_NO_TOKENS"):
+            # healthy server, correct alias, zero content deltas -> the bench
+            # gets no decode measurement out of this run (no-measurement branch)
+            self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush(); return
         n = 8; dt = 1.0 / tps if tps > 0 else 0  # one chunk per 1/tps s -> measured rate ~= tps
         for i in range(n):
             self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {"content": f"tok{i} "}}]}) + "\n\n").encode())
@@ -84,7 +102,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
-  chmod +x "$td/stubs/hostname" "$td/stubs/hf" "$td/stubs/df" "$td/stubs/llama-server"
+  chmod +x "$td/stubs/hostname" "$td/stubs/hf" "$td/stubs/df" "$td/stubs/sleep" "$td/stubs/llama-server"
   echo "$td"
 }
 
@@ -187,6 +205,70 @@ td=$(sandbox)
 run_bench "$td" FAKE_TPS=200 FAKE_ALIAS=wrong-alias >/dev/null 2>&1; rc=$?
 check "alias: mismatch exit 4" "$rc" "4"
 check "alias: mismatch note verdict" "$(verdict_field "$td" verdict)" "note"
+
+# 11. trust boundary, every field: each invalid positional exits 2 with no
+#     verdict written and nothing downloaded (the four reject branches)
+run_bad() { # run_bad <td> <model> <quant> <repo> <gate> <size>
+  local td=$1; shift
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" \
+      bash "$BENCH" -- "$@" >/dev/null 2>&1
+  echo $?
+}
+td=$(sandbox)
+check "boundary: bad model_id exit 2" "$(run_bad "$td" 'bad id' UD-Q4_K_XL org/alpha-GGUF 70 10)" "2"
+check "boundary: bad model_id no verdict" "$(verdict_field "$td" verdict)" "NO-VERDICT"
+check "boundary: bad repo exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL noslash 70 10)" "2"
+check "boundary: bad gate exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF abc 10)" "2"
+check "boundary: bad size_gb exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10GB)" "2"
+check "boundary: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 12. download "succeeds" but no .gguf on disk -> named note verdict, cleanup
+#     (the no-GGUF-matched branch)
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_HF_NOFILE=1 >/dev/null 2>&1; rc=$?
+check "nofile: exit 4" "$rc" "4"
+check "nofile: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "nofile: note names branch" "$(verdict_field "$td" reason | grep -c 'no GGUF matched')" "1"
+check "nofile: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 13. no llama-server binary on the box -> named note verdict, download removed
+#     (the missing-server branch)
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 LLAMA_SERVER_BIN="$td/no-llama" >/dev/null 2>&1; rc=$?
+check "nollama: exit 4" "$rc" "4"
+check "nollama: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "nollama: note names branch" "$(verdict_field "$td" reason | grep -c 'no llama-server')" "1"
+check "nollama: download cleaned" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 14. server never becomes healthy -> named note verdict, cleanup
+#     (the not-healthy branch)
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_DIE_NOW=1 >/dev/null 2>&1; rc=$?
+check "unhealthy: exit 4" "$rc" "4"
+check "unhealthy: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "unhealthy: note names branch" "$(verdict_field "$td" reason | grep -c 'not healthy')" "1"
+check "unhealthy: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 15. server passes health then the process dies -> named note verdict, cleanup
+#     (the died-during-load branch)
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_DIE_AFTER_HEALTH=1 >/dev/null 2>&1; rc=$?
+check "server-died: exit 4" "$rc" "4"
+check "server-died: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "server-died: note names branch" "$(verdict_field "$td" reason | grep -c 'died during load')" "1"
+check "server-died: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 16. healthy server, right alias, zero content deltas -> the bench gets no
+#     decode measurement and must say so (the no-measurement branch)
+td=$(sandbox)
+run_bench "$td" FAKE_TPS=200 FAKE_NO_TOKENS=1 >/dev/null 2>&1; rc=$?
+check "no-decode: exit 4" "$rc" "4"
+check "no-decode: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "no-decode: note names branch" "$(verdict_field "$td" reason | grep -c 'no decode measurement')" "1"
+check "no-decode: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails

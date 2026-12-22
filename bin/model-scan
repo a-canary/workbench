@@ -72,7 +72,6 @@ def main():
     models = api(f"https://huggingface.co/api/models?{qs}")
     if since:
         models = [m for m in models if m.get("createdAt", "") > since]
-    newest = max((m.get("createdAt", "") for m in models), default=None)
 
     rows = []
     failed = []  # repos whose detail fetch failed: keep retryable, do not advance `since`
@@ -103,6 +102,12 @@ def main():
                      "url": f"https://huggingface.co/{mid}"})
         if len(rows) >= 25:
             break
+
+    # `since` advances only to the newest createdAt among rows ACTUALLY
+    # processed -- never the whole listing. When the 25-row cap truncates the
+    # window, the next run continues where this one stopped instead of
+    # silently skipping the unprocessed tail.
+    newest = max((r["created"] for r in rows if r["created"]), default=None)
 
     fits = [r for r in rows if r["gguf_files_gb"] is not None and r["gguf_files_gb"] <= 60]
     date = time.strftime("%Y-%m-%d")
@@ -236,7 +241,9 @@ RE_FILE = re.compile(r"^[A-Za-z0-9._/-]+$")
 def validate_challenger(c):
     for v, rx in ((c.get("id"), RE_ID), (c.get("quant"), RE_QUANT),
                   (c.get("repo"), RE_REPO), (c.get("file"), RE_FILE)):
-        if not v or not rx.match(str(v)):
+        # fullmatch, not match: `$` would accept a trailing newline; no str()
+        # coercion: an int or None field must fail, not be stringified
+        if not isinstance(v, str) or not rx.fullmatch(v):
             return False
     return True
 
