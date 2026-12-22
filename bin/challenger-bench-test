@@ -540,6 +540,25 @@ run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/no-master" LLAMA_G
 check "bin-resolution (c): no binary exit 4" "$rc" "4"
 check "bin-resolution (c): note verdict" "$(verdict_field "$td" verdict)" "note"
 check "bin-resolution (c): distinct reason" "$(verdict_field "$td" reason)" "llama-server not found"
+# (d) master nonexistent, only the glimmer fallback exists -> it is used
+td=$(sandbox)
+mkdir -p "$td/fakeglimmer"; cp "$td/stubs/llama-server" "$td/fakeglimmer/llama-server"; chmod +x "$td/fakeglimmer/llama-server"
+rm -f "$td/stubs/llama-server"
+run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/no-master" LLAMA_GLIMMER_BIN="$td/fakeglimmer/llama-server" >/dev/null 2>&1; rc=$?
+check "bin-resolution (d): glimmer fallback exit 0" "$rc" "0"
+check "bin-resolution (d): glimmer fallback promote" "$(verdict_field "$td" verdict)" "promote"
+# stale pidfile whose cmdline contains this run's $DL but NOT --port $PORT:
+# the *"$DL"* identity arm must kill it (hf failure exits before any server
+# launch, so cleanup takes the pidfile fallback path)
+td=$(sandbox)
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"; SLUG=$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)
+DL="$td/models/$SLUG"
+python3 -c 'import time,sys; time.sleep(300)' "$DL" & STALE=$!
+echo "$STALE" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
+if kill -0 "$STALE" 2>/dev/null; then STALE_ALIVE=alive; kill "$STALE" 2>/dev/null; else STALE_ALIVE=dead; fi
+check "stale-pidfile \$DL arm: hf failure exit 4" "$rc" "4"
+check "stale-pidfile \$DL arm: stale process killed" "$STALE_ALIVE" "dead"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails

@@ -4,9 +4,10 @@
 Every 4 days, find new HuggingFace text-generation models worth benching for workbench.
 Envelope: ai-trainer-box PG500 = V100 32GB VRAM (sm70) + 64GB RAM + 80GB NVMe.
 Filters: GGUF repos (llama.cpp-runnable), file <= 60GB (NVMe), text-generation pipeline.
-Writes a markdown report; never queues GPU work itself. What to run and how is the
-studio's decision -- it submits via the shared gpu-jobs utility (~/services/gpu-jobs),
-spending its budget of ~1-2 low-priority GPU slots per day.
+Writes a markdown report; it never serves the model itself. What to run and how is
+the studio's decision: in vramladder mode the planner hands it a candidate and
+it benches that one file on the bench-only port, spending its budget of
+~1-2 low-priority GPU slots per day.
 
 Cron: daily 05:00; skips unless >= 4 days since last scan (state in ~/.local/state/model-scan/).
 
