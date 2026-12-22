@@ -416,39 +416,50 @@ check("main: HF failure logged with repo id",
 st = run_main(tempfile.mkdtemp(), set())
 check("main: clean run -> since advanced to newest", st["since"], "2026-02-02T00:00:00Z")
 
-# --- defend r6 block 1: oldest-first watermark stop was INVERTED ---
-# collect_models pages ascending (direction=1). The old code returned on the
-# first row <= since -- i.e. on the first row of page 1, always -- collecting
-# nothing. 3-page fixture (limit=100): page 1 all older than the watermark,
-# page 2 mixed, page 3 all newer. All > since must be collected, none <= since.
+# --- defend r7 block 3: newest-first watermark stop, row cap ---
+# Ascending from offset 0 with a cap never reaches recent models once the
+# corpus outgrows the cap. Newest-first (direction=-1): stop at the first row
+# <= since (every later row is older). Watermark on page 2 => only page 1.
 from datetime import date as _d6, timedelta as _td6
 listing250 = [{"id": f"org/p{i}",
-               "createdAt": (_d6(2026, 1, 1) + _td6(days=i)).isoformat() + "T00:00:00Z"}
-              for i in range(250)]
+               "createdAt": (_d6(2026, 1, 1) + _td6(days=i)).isoformat() + "T00:00:00Z",
+               "tags": ["gguf"], "library_name": "", "safetensors": {},
+               "downloads": 1, "likes": 2} for i in range(250)]
 def page250_api(url):
     q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
     off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
-    assert q.get("direction", [None])[0] == "1", "must page oldest-first"
-    return listing250[off:off + lim]
+    assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+    return listing250[::-1][off:off + lim]
 _old_api = ms.api
+_old_cap = ms.COLLECT_CAP
 ms.api = page250_api
 try:
-    got, newest, hit_cap = ms.collect_models("2026-02-19T00:00:00Z")  # watermark = day 49
+    got, newest, hit_cap, oldest = ms.collect_models("2026-05-30T00:00:00Z")  # watermark = day 149
 finally:
     ms.api = _old_api
-check("collect_models: 3 pages, collects all > since (200)", len(got), 200)
+check("collect_models: watermark on page 2 collects page 1 only (100)", len(got), 100)
 check("collect_models: no row <= since collected",
-      all(m["createdAt"] > "2026-02-19T00:00:00Z" for m in got), True)
-check("collect_models: newest = last row (2026-09-07)", newest, "2026-09-07T00:00:00Z")
-check("collect_models: no cap hit on 3 pages", hit_cap, False)
+      all(m["createdAt"] > "2026-05-30T00:00:00Z" for m in got), True)
+check("collect_models: newest = first row (2026-09-07)", newest, "2026-09-07T00:00:00Z")
+check("collect_models: oldest seen includes watermark row (day 149)", oldest, listing250[149]["createdAt"])
+check("collect_models: no cap hit on 2 pages", hit_cap, False)
+ms.api = page250_api
+try:
+    ms.COLLECT_CAP = 150
+    got, newest, hit_cap, oldest = ms.collect_models(None)
+finally:
+    ms.api = _old_api
+    ms.COLLECT_CAP = _old_cap
+check("collect_models: cap hit stops at 150", len(got), 150)
+check("collect_models: cap hit flagged", hit_cap, True)
+check("collect_models: cap oldest seen = day 100", oldest, listing250[100]["createdAt"])
+check("collect_models: cap still reports newest", newest, "2026-09-07T00:00:00Z")
 
-# --- main(): `since` pagination -- oldest-first paging, no permanent tail skip
-# (defend r5 block 2). The OLD code queried newest-first and capped at 25, so a
-# `since` watermark past the N newest skipped the unprocessed tail FOREVER. The
-# new code pages oldest-first (sort=createdAt, direction=1), respects limit/offset,
-# stops at the watermark, and processes EVERYTHING at/after it (only the report is
-# capped at MAX_CANDIDATES). The mock below mimics the real API: oldest-first,
-# honoring limit & offset, so the test exercises the paging logic itself.
+# --- main(): `since` pagination -- newest-first paging, no permanent tail skip
+# (defend r5 block 2 / r7 block 3). Newest-first (sort=createdAt, direction=-1),
+# stop at the first row <= since; processing is uncapped up to COLLECT_CAP (only
+# the report is capped at MAX_CANDIDATES). The mock mimics the real API: newest-
+# first, honoring limit & offset, so the test exercises the paging logic itself.
 from datetime import date as _date, timedelta as _td
 listing40 = [{"id": f"org/m{i}",
               "createdAt": (_date(2026, 3, 1) + _td(days=i)).isoformat() + "T00:00:00Z",
@@ -458,8 +469,8 @@ def paging_api(url):
     if "/api/models?" in url:
         q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
-        assert q.get("direction", [None])[0] == "1", "must page oldest-first"
-        return listing40[off:off + lim]  # listing is already oldest-first
+        assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+        return listing40[::-1][off:off + lim]  # listing is oldest-first; API is newest-first
     return {"id": url.split("/api/models/", 1)[-1].split("?")[0],
             "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
 ptd = tempfile.mkdtemp()
@@ -484,6 +495,32 @@ ms.main()
 st2 = json.load(open(ms.STATE))
 check("pagination: no-newer run preserves `since` (not reset to None)",
       st2["since"], "2026-04-09T00:00:00Z")
+
+# defend r7 block 3: cap hit before reaching `since` -- `since` still advances
+# to the newest row, but the report says LOUDLY which window was skipped
+ctd2 = tempfile.mkdtemp()
+ms.REPORT_DIR = ctd2
+ms.STATE = os.path.join(ctd2, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+def cap_api(url):
+    if "/api/models?" in url:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
+        assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+        return listing250[::-1][off:off + lim]
+    return {"id": url.split("/api/models/", 1)[-1].split("?")[0],
+            "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.api = cap_api
+ms.COLLECT_CAP = 150
+try:
+    ms.main()
+finally:
+    ms.COLLECT_CAP = _old_cap
+st_cap = json.load(open(ms.STATE))
+check("cap: `since` still advances to newest", st_cap["since"], "2026-09-07T00:00:00Z")
+crep = open(os.path.join(ctd2, time.strftime("%Y-%m-%d") + "-model-scan.md")).read()
+check("cap: report states truncated window loudly",
+      f"truncated: older models between 2026-01-01T00:00:00Z and {listing250[100]['createdAt']} skipped" in crep, True)
 
 # --- main(): empty GGUF window must NOT reset `since` to None (defend r5 note) ----
 edt = tempfile.mkdtemp()

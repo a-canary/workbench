@@ -71,7 +71,8 @@ fail_note() { write_verdict note - "$1"; echo "challenger-bench: $1" >&2; exit "
 #    Append (not prepend) so a test PATH stub still wins; box2's hf lives in .local/bin.
 export PATH="$PATH:/home/aaron/.local/bin"
 DL="$MODELS/$SLUG"
-HF_ERR=""  # set in the download loop; cleanup() removes it on every exit path
+HF_ERR=""   # set in the download loop; cleanup() removes it on every exit path
+LIST_ERR=""  # set for the file-listing call; same cleanup
 mkdir -p "$DL"
 # cleanup is installed BEFORE the download loop: a partial download dir is removed
 # on any exit path (mid-way hf failure included), not just after the bench
@@ -88,7 +89,7 @@ cleanup() {
       *"--port $PORT"*|*"$DL"*) kill "$pid" 2>/dev/null || true ;;
     esac
   fi
-  rm -f "$PIDFILE" "${HF_ERR:-}"
+  rm -f "$PIDFILE" "${HF_ERR:-}" "${LIST_ERR:-}"
   rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
 }
 trap cleanup EXIT
@@ -98,7 +99,10 @@ trap cleanup EXIT
 # kills the lookalike problem at the root: mmproj-*, UD-<other-quant>, and case
 # variants are never matched, because we match the file the planner selected and its
 # shard siblings by stem+shard-count, case-insensitively.
-FILES=$(python3 - "$REPO" "$FILE" <<'PY'
+# a listing failure (offline hub, missing repo) must NOT be misreported as
+# "planner file not found" -- check the python exit status (defend r7 block 2)
+LIST_ERR="$LOGD/hf-list-err-$SLUG"
+FILES=$(python3 - "$REPO" "$FILE" 2>"$LIST_ERR" <<'PY'
 import re, sys
 from huggingface_hub import list_repo_files
 repo, want = sys.argv[1], sys.argv[2]
@@ -120,7 +124,8 @@ if m:  # sharded: match every file with the same stem and shard count
 else:  # unsharded: the exact file only
     print(target)
 PY
-)
+) || fail_note "hf file listing failed for $REPO: $(head -c 300 "$LIST_ERR" | tr '\n' ' ')"
+rm -f "$LIST_ERR"; LIST_ERR=""
 [ -n "$FILES" ] || fail_note "planner file '$FILE' not found in $REPO"
 
 # size ceiling that fits the target disk: refuse before downloading, not after.
@@ -142,7 +147,7 @@ while IFS= read -r f; do
   # reported under the wrong reason (defend r5 dependency-failures block).
   # Fixed path (not mktemp) so cleanup() can always remove it on the failure path.
   HF_ERR="$LOGD/hf-err-$SLUG"
-  hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2"$HF_ERR" \
+  hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2>"$HF_ERR" \
     || fail_note "hf download failed for $REPO $f: $(head -c 300 "$HF_ERR" | tr '\n' ' ')"
   rm -f "$HF_ERR"
 done <<< "$FILES"

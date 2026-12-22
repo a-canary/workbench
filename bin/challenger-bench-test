@@ -31,13 +31,20 @@ EOF
   cat > "$td/stubs/hf" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_HF_LOG"
+# strict argv: exactly `download <repo> --local-dir <dir> -- <file>`. Any stray
+# argument (e.g. a `2"$HF_ERR"` glued into the word instead of a redirect)
+# must fail loudly here so the bench cannot silently swallow it (defend r7)
+if [ "$#" -ne 6 ] || [ "$1" != "download" ] || [ "$3" != "--local-dir" ] || [ "$5" != "--" ]; then
+  echo "stub hf: unexpected arguments: $*" >&2; exit 2
+fi
+case "$6" in *.gguf) ;; *) echo "stub hf: unexpected file argument: $6" >&2; exit 2;; esac
 # call counter so tests can fail the Nth download (mid-way failure cleanup)
 CNT="${FAKE_HF_LOG}.count"
 n=$(cat "$CNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$CNT"
 # FAKE_HF_NOFILE: the download "succeeds" but writes nothing, so the
 # post-download find matches no .gguf (the no-match branch)
 [ -z "${FAKE_HF_NOFILE:-}" ] || exit 0
-[ "${FAKE_HF_RC:-0}" = 0 ] || exit 1
+if [ "${FAKE_HF_RC:-0}" != 0 ]; then echo "stub hf: simulated download failure" >&2; exit 1; fi
 [ -z "${FAKE_HF_FAIL_ON:-}" ] || [ "$n" != "$FAKE_HF_FAIL_ON" ] || exit 1
 # bench passes '--local-dir DIR -- FILE': pick both by position, not by glob
 # (the planner may pass '--' before filenames so '-'-leading paths stay safe)
@@ -62,8 +69,11 @@ EOF
 exit 0
 EOF
   cat > "$td/fakehub/huggingface_hub.py" <<'EOF'
-import os
+import os, sys
 def list_repo_files(repo):
+    if os.environ.get("FAKE_HF_LIST_RC"):
+        print("stub hub: simulated listing failure", file=sys.stderr)
+        sys.exit(1)  # the bench must report this, not "planner file not found"
     return [f for f in os.environ.get("FAKE_HF_FILES", "").splitlines() if f]
 EOF
   cat > "$td/stubs/llama-server" <<'EOF'
@@ -162,6 +172,9 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
 check "hf fail: exit 4" "$rc" "4"
 check "hf fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+# defend r7 block 1: hf's stderr must reach the verdict reason -- the old
+# `2"$HF_ERR"` glued the `2` into an argument and captured nothing
+check "hf fail: stub error text in verdict reason" "$(verdict_field "$td" reason | grep -c 'stub hf: simulated download failure')" "1"
 # defend r6 note: HF_ERR must not leak on the failure path (was an mktemp file
 # left behind when fail_note exited before the loop's rm)
 check "hf fail: no leaked hf-err temp file" "$([ -e "$td/logs/hf-err-"* 2>/dev/null ] && echo present || echo gone)" "gone"
@@ -231,6 +244,17 @@ td=$(sandbox)
 rc=$(run_quant "$td" Qwen3 "qwen3/m-qwen3-00001.gguf" $'Qwen3/m-Qwen3-00001.gguf\nQwen3/m-Qwen3-00002.gguf')
 check "exact-file: case-insensitive match -> exit 0" "$rc" "0"
 check "exact-file: case-insensitive downloads repo-cased file" "$(grep -c 'Qwen3/m-Qwen3-00001.gguf' "$td/hf-args.log")" "1"
+
+# 8b. defend r7 block 2: list_repo_files exiting non-zero is its OWN reason
+#     ("hf file listing failed"), distinct from "planner file not found"
+td=$(sandbox)
+rc=$(FAKE_HF_LIST_RC=1 run_quant "$td" Q6_K Q6_K/m-Q6_K-00001-of-00002.gguf $'Q6_K/m-Q6_K-00001-of-00002.gguf\nQ6_K/m-Q6_K-00002-of-00002.gguf')
+check "listing fail: exit 4" "$rc" "4"
+check "listing fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "listing fail: reason names listing failure" "$(verdict_field "$td" reason | grep -c 'hf file listing failed')" "1"
+check "listing fail: stub stderr in reason" "$(verdict_field "$td" reason | grep -c 'stub hub: simulated listing failure')" "1"
+check "listing fail: not misreported as not-found" "$(verdict_field "$td" reason | grep -c 'not found')" "0"
+check "listing fail: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
 
 # 9. mid-way download failure: trap (installed before the download loop) removes
 #    the partial download dir
