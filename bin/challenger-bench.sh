@@ -142,7 +142,7 @@ if m:  # sharded: match every file with the same stem and shard count
 else:  # unsharded: the exact file only
     print(target)
 PY
-) || fail_note "hf file listing failed for $REPO: $(head -c 300 "$LIST_ERR" | tr '\n' ' ')"
+) || fail_note "hf file listing failed for $REPO: $(tail -c 600 "$LIST_ERR" | tr '\n' ' ')"
 rm -f "$LIST_ERR"; LIST_ERR=""
 [ -n "$FILES" ] || fail_note "planner file '$FILE' not found in $REPO"
 
@@ -170,7 +170,7 @@ while IFS= read -r f; do
   # Fixed path (not mktemp) so cleanup() can always remove it on the failure path.
   HF_ERR="$LOGD/hf-err-$SLUG"
   hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2>"$HF_ERR" \
-    || fail_note "hf download failed for $REPO $f: $(head -c 300 "$HF_ERR" | tr '\n' ' ')"
+    || fail_note "hf download failed for $REPO $f: $(tail -c 600 "$HF_ERR" | tr '\n' ' ')"
   rm -f "$HF_ERR"
 done <<< "$FILES"
 # shard completeness: a -NNNNN-of-MMMMM series must land with all M shards,

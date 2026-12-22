@@ -48,6 +48,15 @@ n=$(cat "$CNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$CNT"
 # FAKE_HF_NOFILE: the download "succeeds" but writes nothing, so the
 # post-download find matches no .gguf (the no-match branch)
 [ -z "${FAKE_HF_NOFILE:-}" ] || exit 0
+if [ -n "${FAKE_HF_TRACEBACK:-}" ]; then
+  { echo "Traceback (most recent call last):"
+    echo "  File \"/x/hf/download.py\", line 42, in download"; echo "    _download()"
+    echo "  File \"/x/hf/_download.py\", line 7, in _download"; echo "    _fetch()"
+    echo "  File \"/x/hf/_fetch.py\", line 9, in _fetch"; echo "    return _retry_with_backoff(attempt=3, jitter=0.25, timeout=30.0, verify_tls=True)"
+    echo "  File \"/x/hf/_retry.py\", line 88, in _retry_with_backoff"; echo "    return _attempt_once(payload=payload, headers=headers, cookies=cookies, stream=True)"
+    echo "  File \"/x/hf/_attempt.py\", line 12, in _attempt_once"; echo "    raise RuntimeError('MARKER_R14_TAIL')"
+    echo "RuntimeError: MARKER_R14_TAIL"; } >&2; exit 1
+fi
 if [ "${FAKE_HF_RC:-0}" != 0 ]; then echo "stub hf: simulated download failure" >&2; exit 1; fi
 [ -z "${FAKE_HF_FAIL_ON:-}" ] || [ "$n" != "$FAKE_HF_FAIL_ON" ] || exit 1
 # bench passes '--local-dir DIR -- FILE': pick both by position, not by glob
@@ -559,6 +568,13 @@ run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
 if kill -0 "$STALE" 2>/dev/null; then STALE_ALIVE=alive; kill "$STALE" 2>/dev/null; else STALE_ALIVE=dead; fi
 check "stale-pidfile \$DL arm: hf failure exit 4" "$rc" "4"
 check "stale-pidfile \$DL arm: stale process killed" "$STALE_ALIVE" "dead"
+# hf failure with a multi-frame traceback: the verdict note must keep the
+# END of stderr (the final exception line), not the first 300 bytes
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_TRACEBACK=1 >/dev/null 2>&1; rc=$?
+case "$(verdict_field "$td" reason)" in *MARKER_R14_TAIL*) NOTE_TAIL=kept;; *) NOTE_TAIL=lost;; esac
+check "stderr tail: hf failure exit 4" "$rc" "4"
+check "stderr tail: final exception line in note" "$NOTE_TAIL" "kept"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails
