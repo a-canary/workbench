@@ -248,7 +248,7 @@ def synth_fixture():
     ]
     return ({"gpus": synth_gpus, "models": models, "reported_runs": []})
 
-def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False, exc=None):
+def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False, exc=None, seed_latest=None):
     """Run cmd_vramladder in a sandbox; returns (exit, ledger, latest, gpujob log lines).
     seed_ledger pre-seeds the budget ledger (dedup tests); empty_stdout makes the
     stub exit 0 without printing a job id (gpujob-accepted-but-silent test).
@@ -276,6 +276,8 @@ def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout
     os.environ["FAKE_GPUJOB_LOG"] = log
     if seed_ledger is not None:
         json.dump(seed_ledger, open(ms.VL_LEDGER, "w"))
+    if seed_latest is not None:
+        json.dump(seed_latest, open(ms.VL_LATEST, "w"))
     _orig_run = subprocess.run
     def _raising_run(*a, **k):
         if exc == "timeout":
@@ -395,13 +397,12 @@ def run_main(td, fail_ids):
                 "tags": ["gguf"], "library_name": "", "safetensors": {},
                 "downloads": 1, "likes": 2} for i in range(2)]
     def fake_api(url):
-        if "/api/models?" in url:
-            return listing
         mid = url.split("/api/models/", 1)[-1].split("?")[0]
         if mid in fail_ids:
             raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
         return {"id": mid, "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
     ms.api = fake_api
+    ms.api_page = lambda url: (listing, None)  # one cursor page, no Link next
     ms.main()
     return json.load(open(ms.STATE))
 
@@ -426,34 +427,60 @@ listing250 = [{"id": f"org/p{i}",
                "tags": ["gguf"], "library_name": "", "safetensors": {},
                "downloads": 1, "likes": 2} for i in range(250)]
 def page250_api(url):
+    # HF cursor pagination: the mock serves Link-style cursor pages and IGNORES
+    # offset -- an offset-based loop would re-fetch page 0 forever (defend r8
+    # block 4), so the client must follow the cursor, never send offset.
+    # The next URL preserves the original query params (as real HF Link URLs do).
     q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-    off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
+    assert "offset" not in q, "must page by Link cursor, not offset"
     assert q.get("direction", [None])[0] == "-1", "must page newest-first"
-    return listing250[::-1][off:off + lim]
+    idx = int(q.get("cursor", ["0"])[0])
+    page = listing250[::-1][idx * 100:(idx + 1) * 100]
+    if (idx + 1) * 100 < 250:
+        q2 = dict(q); q2["cursor"] = [str(idx + 1)]
+        nxt = "https://huggingface.co/api/models?" + urllib.parse.urlencode(q2, doseq=True)
+    else:
+        nxt = None
+    return page, nxt
 _old_api = ms.api
+_old_api_page = ms.api_page
 _old_cap = ms.COLLECT_CAP
-ms.api = page250_api
+ms.api_page = page250_api
 try:
     got, newest, hit_cap, oldest = ms.collect_models("2026-05-30T00:00:00Z")  # watermark = day 149
 finally:
-    ms.api = _old_api
+    ms.api_page = _old_api_page
 check("collect_models: watermark on page 2 collects page 1 only (100)", len(got), 100)
 check("collect_models: no row <= since collected",
       all(m["createdAt"] > "2026-05-30T00:00:00Z" for m in got), True)
 check("collect_models: newest = first row (2026-09-07)", newest, "2026-09-07T00:00:00Z")
 check("collect_models: oldest seen includes watermark row (day 149)", oldest, listing250[149]["createdAt"])
 check("collect_models: no cap hit on 2 pages", hit_cap, False)
-ms.api = page250_api
+ms.api_page = page250_api
 try:
     ms.COLLECT_CAP = 150
     got, newest, hit_cap, oldest = ms.collect_models(None)
 finally:
-    ms.api = _old_api
+    ms.api_page = _old_api_page
     ms.COLLECT_CAP = _old_cap
 check("collect_models: cap hit stops at 150", len(got), 150)
 check("collect_models: cap hit flagged", hit_cap, True)
 check("collect_models: cap oldest seen = day 100", oldest, listing250[100]["createdAt"])
 check("collect_models: cap still reports newest", newest, "2026-09-07T00:00:00Z")
+# defend r8 block 4: overlapping cursor pages must dedup by model id
+def dedup_api_page(url):
+    if "cursor" not in url:
+        return ([{"id": "a", "createdAt": "2026-02-03T00:00:00Z"},
+                 {"id": "b", "createdAt": "2026-02-02T00:00:00Z"}],
+                "https://huggingface.co/api/models?cursor=1")
+    return ([{"id": "b", "createdAt": "2026-02-02T00:00:00Z"},  # repeated from page 1
+             {"id": "c", "createdAt": "2026-02-01T00:00:00Z"}], None)
+ms.api_page = dedup_api_page
+try:
+    got, newest, hit_cap, oldest = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+check("collect_models: cursor-page overlap deduped by id", [m["id"] for m in got], ["a", "b", "c"])
 
 # --- main(): `since` pagination -- newest-first paging, no permanent tail skip
 # (defend r5 block 2 / r7 block 3). Newest-first (sort=createdAt, direction=-1),
@@ -465,12 +492,12 @@ listing40 = [{"id": f"org/m{i}",
               "createdAt": (_date(2026, 3, 1) + _td(days=i)).isoformat() + "T00:00:00Z",
               "tags": ["gguf"], "library_name": "", "safetensors": {},
               "downloads": 1, "likes": 2} for i in range(40)]
+def paging_api_page(url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "offset" not in q, "must page by Link cursor, not offset"
+    assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+    return listing40[::-1], None  # oldest-first listing; API is newest-first, one page
 def paging_api(url):
-    if "/api/models?" in url:
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-        off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
-        assert q.get("direction", [None])[0] == "-1", "must page newest-first"
-        return listing40[::-1][off:off + lim]  # listing is oldest-first; API is newest-first
     return {"id": url.split("/api/models/", 1)[-1].split("?")[0],
             "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
 ptd = tempfile.mkdtemp()
@@ -478,6 +505,7 @@ ms.REPORT_DIR = ptd
 ms.STATE = os.path.join(ptd, "last-scan.json")
 json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
 ms.api = paging_api
+ms.api_page = paging_api_page
 ms.main()
 st1 = json.load(open(ms.STATE))
 # processing is uncapped: ALL 40 models since the watermark are processed, so `since`
@@ -502,15 +530,23 @@ ctd2 = tempfile.mkdtemp()
 ms.REPORT_DIR = ctd2
 ms.STATE = os.path.join(ctd2, "last-scan.json")
 json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+def cap_api_page(url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "offset" not in q, "must page by Link cursor, not offset"
+    assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+    idx = int(q.get("cursor", ["0"])[0])
+    page = listing250[::-1][idx * 100:(idx + 1) * 100]
+    if (idx + 1) * 100 < 250:
+        q2 = dict(q); q2["cursor"] = [str(idx + 1)]
+        nxt = "https://huggingface.co/api/models?" + urllib.parse.urlencode(q2, doseq=True)
+    else:
+        nxt = None
+    return page, nxt
 def cap_api(url):
-    if "/api/models?" in url:
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-        off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100"])[0])
-        assert q.get("direction", [None])[0] == "-1", "must page newest-first"
-        return listing250[::-1][off:off + lim]
     return {"id": url.split("/api/models/", 1)[-1].split("?")[0],
             "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
 ms.api = cap_api
+ms.api_page = cap_api_page
 ms.COLLECT_CAP = 150
 try:
     ms.main()
@@ -528,13 +564,14 @@ ms.REPORT_DIR = edt
 ms.STATE = os.path.join(edt, "last-scan.json")
 json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
 # every repo in the window is chat-only -> no GGUF row, but `since` must survive
-ms.api = lambda url: ([{"id": "org/c0", "createdAt": "2026-02-01T00:00:00Z",
+ms.api_page = lambda url: ([{"id": "org/c0", "createdAt": "2026-02-01T00:00:00Z",
                         "tags": ["chat"], "library_name": "", "safetensors": {},
-                        "downloads": 1, "likes": 2}] if "/api/models?" in url else
-                      {"id": "org/c0", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]})
+                        "downloads": 1, "likes": 2}], None)
+ms.api = lambda url: {"id": "org/c0", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
 ms.main()
 st3 = json.load(open(ms.STATE))
 check("empty window: `since` preserved, not reset to None", st3["since"], "2026-01-01T00:00:00Z")
+check("empty window: ts advanced so the 4-day gate still applies", st3["ts"] != 0, True)
 
 # --- cmd_vramladder --collect: merge verdict JSONs into the ledger ------------
 ctd = tempfile.mkdtemp()
@@ -563,6 +600,101 @@ check("collect: report lists verdicts", ("## Verdicts collected" in crep, "**pro
 check("collect: scan.log records the merge",
       any("collected 2 verdicts, 1 promote" in ln
           for ln in open(os.path.join(ctd, "scan.log")).read().splitlines()), True)
+
+# --- defend r8 block 1b: a stale submitted job with no verdict gets a
+#     synthesized "no verdict: job killed or lost" note verdict on --collect --
+def collect_with_ledger(td, jobs, verdict_files=None):
+    os.makedirs(os.path.join(td, "verdicts"), exist_ok=True)
+    for fn, v in (verdict_files or {}).items():
+        json.dump(v, open(os.path.join(td, "verdicts", fn), "w"))
+    json.dump({"date": today, "spent_min": 120, "jobs": jobs}, open(os.path.join(td, "gpu-budget.json"), "w"))
+    ms.REPORT_DIR = td
+    ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+    ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+    ms.VL_VERDICTS = os.path.join(td, "verdicts")
+    ms.cmd_vramladder(["--collect"])
+    return json.load(open(ms.VL_LATEST))
+
+def ago(minutes):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+
+stale_job = {"model": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+             "est_minutes": 120, "status": "submitted", "submitted": ago(200)}  # > 120 + 30
+cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job])
+check("collect stale job: one synthesized verdict", len(cl["verdicts"]), 1)
+check("collect stale job: note verdict", cl["verdicts"][0]["verdict"], "note")
+check("collect stale job: killed-or-lost reason",
+      cl["verdicts"][0]["reason"], "no verdict: job killed or lost")
+check("collect stale job: model + quant carried",
+      (cl["verdicts"][0]["model_id"], cl["verdicts"][0]["quant"]), ("alpha-mod", "UD-Q4_K_XL"))
+fresh_job = dict(stale_job, submitted=ago(10))
+cl = collect_with_ledger(tempfile.mkdtemp(), [fresh_job])
+check("collect fresh job: no synthesized verdict (still in window)", cl["verdicts"], [])
+cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
+                         {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
+                                             "verdict": "promote", "decode_tps_median": 200.0,
+                                             "gate_tps": 70.0, "reason": "above gate"}})
+check("collect stale job with verdict file: no duplicate synthesis", len(cl["verdicts"]), 1)
+check("collect stale job with verdict file: real verdict kept", cl["verdicts"][0]["verdict"], "promote")
+
+# --- defend r8 block 3: state/ledger branches that had no test (each was
+#     verified by deleting the branch's line and watching a test go red) -----
+# (a) gate(): a fresh STATE makes main() skip entirely -- no report, no write
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": time.time(), "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.main()
+check("gate skip: no report written", [f for f in os.listdir(td) if f.endswith(".md")], [])
+_st = json.load(open(ms.STATE))
+check("gate skip: STATE untouched", (_st["ts"] != 0, _st["since"]), (True, "2026-01-01T00:00:00Z"))
+# (b) vl_ledger(): a stale-date ledger resets (spent/jobs do not leak nightly)
+yday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_ledger={"date": yday, "spent_min": 480,
+                 "jobs": [{"model": "old-mod", "status": "submitted"}]})
+check("ledger stale date: reset to today", led["date"], today)
+check("ledger stale date: spent counts only today's submits", led["spent_min"], 360)
+check("ledger stale date: yesterday's job dropped", [j["model"] for j in led["jobs"]],
+      ["alpha-mod", "beta-mod", "gamma-mod"])
+# (c) cmd_vramladder reloads VL_LATEST: every challenger seen -> None tonight
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_latest={"date": today, "candidates": [], "seen": {"alpha-mod": 1, "beta-mod": 2, "gamma-mod": 3}, "skipped": {}})
+check("baseline reload: all seen -> no gpujob calls", lines, [])
+check("baseline reload: report says None tonight",
+      "None -- no new or moved-up entries since the last fetch." in
+      open(os.path.join(ms.REPORT_DIR, time.strftime("%Y-%m-%d") + "-vramladder.md")).read(), True)
+# (d) vl_collect with no verdicts dir: "None yet", empty verdicts
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+ms.VL_VERDICTS = os.path.join(td, "verdicts")  # never created
+ms.cmd_vramladder(["--collect"])
+check("collect no verdicts dir: verdicts empty", json.load(open(ms.VL_LATEST))["verdicts"], [])
+check("collect no verdicts dir: report says None yet",
+      "None yet -- bench jobs still running or not submitted." in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-vramladder.md")).read(), True)
+# (e) main() with NO STATE file: since starts None, STATE created with newest
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+ms.api_page = lambda url: ([{"id": "org/fresh", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "safetensors": {},
+                             "downloads": 1, "likes": 2}], None)
+ms.api = lambda url: {"id": "org/fresh", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("main no STATE: created with since=newest", json.load(open(ms.STATE))["since"], "2026-03-01T00:00:00Z")
+# (f) library_name as a list (HF returns list on some repos) still GGUF-matches
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api_page = lambda url: ([{"id": "org/liblist", "createdAt": "2026-02-01T00:00:00Z",
+                             "tags": [], "library_name": ["gguf"], "safetensors": {},
+                             "downloads": 1, "likes": 2}], None)
+ms.api = lambda url: {"id": "org/liblist", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("main library_name list: GGUF row processed (since advanced)",
+      json.load(open(ms.STATE))["since"], "2026-02-01T00:00:00Z")
 
 print("model-scan-test:", "FAIL" if fails else "all pass")
 sys.exit(fails)

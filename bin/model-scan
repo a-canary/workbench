@@ -19,6 +19,7 @@ gpu-jobs queue; a promote verdict is filed here and never switches the serving
 champion -- that stays the operator's RUNBOOK model swap (workbench/inference/RUNBOOK.md).
 """
 import json, math, os, re, shlex, subprocess, sys, time, urllib.request, urllib.parse
+from datetime import datetime, timezone
 
 ROOT = os.path.expanduser("~/.local/state/model-scan")
 STATE = os.path.join(ROOT, "last-scan.json")
@@ -62,6 +63,22 @@ def api(url):
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
 
+def api_page(url):
+    """One HF API page: (data, next_url). HF paginates the /api/models list
+    with a cursor in the Link response header (rel="next"), NOT with offset
+    (defend r8 block 4) -- the offset loop re-fetched the same page once the
+    API stopped honoring offset."""
+    req = urllib.request.Request(url, headers={"User-Agent": "gpu-jobs-model-discovery"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+        link = r.headers.get("Link", "")
+    nxt = None
+    for part in link.split(","):
+        m = re.match(r'\s*<([^>]+)>\s*;\s*rel="([^"]+)"', part)
+        if m and m.group(2) == "next":
+            nxt = m.group(1)
+    return data, nxt
+
 def scan_log(msg):
     os.makedirs(REPORT_DIR, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -83,11 +100,12 @@ def collect_models(since):
     to the newest row and reports the skipped window loudly in the report.
     Returns (models, newest_created_at, hit_cap, oldest_seen)."""
     out, newest, hit_cap, oldest_seen = [], None, False, None
-    offset = 0
-    while True:
-        qs = urllib.parse.urlencode({"pipeline_tag": "text-generation", "sort": "createdAt",
-                                     "direction": "-1", "limit": 100, "offset": offset})
-        page = api(f"https://huggingface.co/api/models?{qs}")
+    seen_ids = set()  # cursor pages can overlap; collect each model once
+    qs = urllib.parse.urlencode({"pipeline_tag": "text-generation", "sort": "createdAt",
+                                 "direction": "-1", "limit": 100})
+    url = f"https://huggingface.co/api/models?{qs}"
+    while url:
+        page, url = api_page(url)
         if not page:
             break
         for m in page:
@@ -99,13 +117,14 @@ def collect_models(since):
                     oldest_seen = created
             if since and created and created <= since:
                 return out, newest, hit_cap, oldest_seen  # watermark: rest is older
+            mid = m.get("id")
+            if mid in seen_ids:
+                continue  # overlapping cursor page: already collected
+            seen_ids.add(mid)
             out.append(m)
             if len(out) >= COLLECT_CAP:
                 hit_cap = True
                 return out, newest, hit_cap, oldest_seen
-        if len(page) < 100:  # last page
-            break
-        offset += len(page)
     return out, newest, hit_cap, oldest_seen
 
 def main():
@@ -423,7 +442,8 @@ def cmd_vramladder(argv):
                    f"{c['id']} not submitted tonight (retried next run)")
             break
         # ledger entry BEFORE submit: a crash mid-submit cannot double-submit
-        entry = {"model": c["id"], "est_minutes": j["est_minutes"], "status": "submitting",
+        entry = {"model": c["id"], "quant": c["quant"], "repo": c["repo"],
+                 "est_minutes": j["est_minutes"], "status": "submitting",
                  "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         led["jobs"].append(entry)
         led["spent_min"] += j["est_minutes"]
@@ -489,6 +509,33 @@ def vl_collect(date):
         for fn in sorted(os.listdir(VL_VERDICTS)):
             if fn.endswith(".json"):
                 verdicts.append(json.load(open(os.path.join(VL_VERDICTS, fn))))
+    # a job submitted longer than its timeout + 30 min ago with no verdict file
+    # was killed or lost (preemption, OOM): file a note verdict for it here so
+    # the night's report never silently drops it (defend r8 block 1b). Raw
+    # ledger read: vl_ledger() resets yesterday's ledger, which is exactly
+    # when stale jobs hide. Synthesized in-memory only (no verdict file), so
+    # re-collecting stays idempotent.
+    led = json.load(open(VL_LEDGER)) if os.path.exists(VL_LEDGER) else {"jobs": []}
+    have = {v.get("model_id") for v in verdicts}
+    for j in led.get("jobs", []):
+        if j.get("status") not in ("submitted", "submitting"):
+            continue
+        try:
+            sub = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ")
+            sub = sub.replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            continue  # unparseable submit stamp: cannot judge staleness
+        if time.time() - sub <= (BENCH_TIMEOUT_MIN + 30) * 60:
+            continue  # still within its window: the job may yet file a verdict
+        if j.get("model") in have:
+            continue  # its verdict arrived
+        verdicts.append({"model_id": j["model"], "quant": j.get("quant", "-"),
+                         "repo": j.get("repo", "-"), "gpu_id": "tesla-v100-32gb",
+                         "gate_tps": CHAMPION_GATE_TPS, "decode_tps_median": None,
+                         "verdict": "note", "reason": "no verdict: job killed or lost",
+                         "harness": "challenger-bench short x5", "champion": CHAMPION_ID,
+                         "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
+                         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     latest["verdicts"] = verdicts
     latest["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     json.dump(latest, open(VL_LATEST, "w"), indent=1)
