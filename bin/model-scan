@@ -68,42 +68,45 @@ def scan_log(msg):
     with open(os.path.join(REPORT_DIR, "scan.log"), "a") as f:
         f.write(f"{stamp} model-scan: {msg}\n")
 
+COLLECT_CAP = 2000  # row cap on collect_models (defend r7): newest-first
+                    # paging reaches recent models first, so a cap hit only
+                    # ever drops OLD rows, never the new ones
+
 def collect_models(since):
-    """Page HuggingFace oldest-first (sort=createdAt, direction=1), SKIP rows at/
-    before the `since` watermark, COLLECT rows newer than it. Newest-first + a
-    row cap can never be honest: it keeps the N newest and a `since` watermark
-    past them skips the unprocessed tail forever (defend r5). In ascending order
-    there is NO early stop at the watermark -- the first pages are the oldest
-    rows, so stopping on a row <= since aborts before any new row is seen (the
-    defend r6 inverted-stop bug). Walk to the last (short) page instead, so
-    everything newer than `since` is collected and the watermark can advance to
-    the newest collected without a permanent gap. Returns
-    (models, newest_created_at, hit_cap)."""
-    out, newest, hit_cap = [], None, False
+    """Page HuggingFace newest-first (sort=createdAt, direction=-1), COLLECT rows
+    newer than the `since` watermark and STOP at the first row at/before it:
+    in descending order every later row is older, so nothing newer is missed.
+    Ascending from offset 0 with a cap never reaches recent models once the
+    corpus outgrows the cap (defend r7 block 3; the defend r6 ascending walk
+    fixed the inverted stop but kept that flaw). At most COLLECT_CAP rows; if
+    the cap is hit before reaching `since`, the caller still advances `since`
+    to the newest row and reports the skipped window loudly in the report.
+    Returns (models, newest_created_at, hit_cap, oldest_seen)."""
+    out, newest, hit_cap, oldest_seen = [], None, False, None
     offset = 0
     while True:
         qs = urllib.parse.urlencode({"pipeline_tag": "text-generation", "sort": "createdAt",
-                                     "direction": "1", "limit": 100, "offset": offset})
+                                     "direction": "-1", "limit": 100, "offset": offset})
         page = api(f"https://huggingface.co/api/models?{qs}")
         if not page:
             break
         for m in page:
             created = m.get("createdAt", "")
-            # track the MAX across all pages so `since` advances to the newest
-            # seen (setting it once on the first page would pin it to the oldest
-            # and re-scan the whole window every night)
-            if created and (newest is None or created > newest):
-                newest = created
+            if created:
+                if newest is None or created > newest:
+                    newest = created
+                if oldest_seen is None or created < oldest_seen:
+                    oldest_seen = created
             if since and created and created <= since:
-                continue  # already processed: skip, do NOT stop -- ascending order
+                return out, newest, hit_cap, oldest_seen  # watermark: rest is older
             out.append(m)
+            if len(out) >= COLLECT_CAP:
+                hit_cap = True
+                return out, newest, hit_cap, oldest_seen
         if len(page) < 100:  # last page
             break
         offset += len(page)
-        if offset >= 5000:  # safety bound: a 4-day window is nowhere near this
-            hit_cap = True
-            break
-    return out, newest, hit_cap
+    return out, newest, hit_cap, oldest_seen
 
 def main():
     if not gate():
@@ -111,7 +114,7 @@ def main():
     os.makedirs(REPORT_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     since = json.load(open(STATE)).get("since") if os.path.exists(STATE) else None
-    models, newest, _hit_cap = collect_models(since)
+    models, newest, hit_cap, oldest_seen = collect_models(since)
 
     rows = []
     failed = []  # repos whose detail fetch failed: keep retryable, do not advance `since`
@@ -141,11 +144,12 @@ def main():
                      "gguf_files_gb": round(size_gb, 1) if size_gb else None,
                      "url": f"https://huggingface.co/{mid}"})
 
-    # `newest` is the newest createdAt collect_models reached. With oldest-first
-    # paging and the watermark stop, every repo at/after `since` is processed
-    # before it, so advancing `since` to `newest` can never skip the tail (the
-    # old newest-first + cap did exactly that). The report still shows the top
-    # MAX_CANDIDATES; processing is not capped, so nothing is dropped.
+    # `newest` is the newest createdAt collect_models reached. Newest-first
+    # paging stops at the first row <= `since`, so every repo newer than
+    # `since` is processed before the stop; advancing `since` to `newest`
+    # cannot skip a tail. If the COLLECT_CAP was hit before the watermark,
+    # the skipped window is stated loudly in the report below (defend r7).
+    # The report still shows the top MAX_CANDIDATES; that cap is display-only.
     fits = [r for r in rows if r["gguf_files_gb"] is not None and r["gguf_files_gb"] <= 60]
     date = time.strftime("%Y-%m-%d")
     path = os.path.join(REPORT_DIR, f"{date}-model-scan.md")
@@ -156,6 +160,9 @@ def main():
         for r in fits[:MAX_CANDIDATES]:
             f.write(f"| [{r['id']}]({r['url']}) | {r['created'][:10] if r['created'] else '?'} "
                     f"| {r['params_b'] or '?'} | {r['gguf_files_gb']} | {r['downloads']} | {r['likes']} |\n")
+        if hit_cap:
+            f.write(f"\ntruncated: older models between {since or '(start)'} and "
+                    f"{oldest_seen} skipped\n")
         f.write("\nPick candidates, then run the standing workflow: snapshot + delta -> "
                 "up to 5 optimization iterations -> 1hr wikibench-25-v1.\n")
     if failed:
