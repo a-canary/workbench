@@ -3,7 +3,7 @@
 # Submitted ONLY through the gpu-jobs queue by bin/model-scan vramladder; never run
 # on home-lab-1 (model downloads happen only inside gpu-jobs on the GPU boxes).
 #
-#   gpujob submit ... --cmd ".../bin/challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb>"
+#   gpujob submit ... --cmd ".../bin/challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb> <file>"
 #
 # The planner (bin/model-scan) validates every string against strict regexes before
 # submitting; this script re-checks them (trust boundary) before anything reaches
@@ -22,16 +22,19 @@ if [ "$(hostname)" = "home-lab-1" ]; then
 fi
 
 [ "${1:-}" = "--" ] && shift  # planner passes '--' before positional args
-MODEL_ID=${1:?usage: challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb>}
+MODEL_ID=${1:?usage: challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb> <file>}
 QUANT=${2:?}
 REPO=${3:?}
 GATE=${4:?}
 SIZE_GB=${5:?}
+FILE=${6:?}
 
 # trust boundary: re-validate planner-supplied strings (same regexes as the planner)
 [[ "$MODEL_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "challenger-bench: bad model_id" >&2; exit 2; }
 [[ "$QUANT" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "challenger-bench: bad quant" >&2; exit 2; }
 [[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "challenger-bench: bad repo" >&2; exit 2; }
+[[ "$FILE" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "challenger-bench: bad file" >&2; exit 2; }
+case "$FILE" in *'..'*) echo "challenger-bench: bad file" >&2; exit 2;; esac  # no path traversal
 case "$GATE" in ''|*[!0-9.]*) echo "challenger-bench: bad gate" >&2; exit 2;; esac
 case "$SIZE_GB" in ''|*[!0-9.]*) echo "challenger-bench: bad size_gb" >&2; exit 2;; esac
 
@@ -72,32 +75,64 @@ mkdir -p "$DL"
 # cleanup is installed BEFORE the download loop: a partial download dir is removed
 # on any exit path (mid-way hf failure included), not just after the bench
 cleanup() {
-  kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+  # only kill the pid if it is STILL our llama-server: a prior run SIGKILLed/OOM-killed
+  # leaves a stale pidfile, and the PID may have been recycled by an unrelated process
+  # (e.g. the serving llama-server after a reboot). Check /proc/<pid>/cmdline before
+  # killing; otherwise just drop the stale pidfile.
+  pid=$(cat "$PIDFILE" 2>/dev/null || true)
+  if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    case "$cmd" in
+      *llama-server*) kill "$pid" 2>/dev/null || true ;;
+    esac
+    # also match our GGUF path (once set); an empty GGUF must not match everything
+    if [ -n "${GGUF:-}" ]; then
+      case "$cmd" in
+        *"$GGUF"*) kill "$pid" 2>/dev/null || true ;;
+      esac
+    fi
+  fi
   rm -f "$PIDFILE"
   rm -rf "$DL"  # never leave multi-GB quant files sitting on the box
 }
 trap cleanup EXIT
 
-# exact quant file match: list the repo, keep .gguf files whose name carries the quant
-# label as a WHOLE TOKEN bounded by start/end of the filename stem, '.', or '-'
-# (or a shard suffix -0000N-of-0000M). '_' and alphanumerics do NOT delimit a
-# quant: Q6_K must not match Q6_K_L or UD-Q6_K_XL, Q4_0 must not match Q4_0_4_4.
-# Never a "*LABEL*" substring glob.
-FILES=$(python3 - "$REPO" "$QUANT" <<'PY'
+# exact quant file set: download ONLY the planner's chosen file (+ its shards in the
+# same -NNNNN-of-MMMMM series). Using the exact file -- not a quant-label glob --
+# kills the lookalike problem at the root: mmproj-*, UD-<other-quant>, and case
+# variants are never matched, because we match the file the planner selected and its
+# shard siblings by stem+shard-count, case-insensitively.
+FILES=$(python3 - "$REPO" "$FILE" <<'PY'
 import re, sys
 from huggingface_hub import list_repo_files
-repo, quant = sys.argv[1], sys.argv[2]
-pat = re.compile(r"(?:^|(?<=[.-]))" + re.escape(quant) + r"(?:$|(?=[.-]))")
-for f in sorted(list_repo_files(repo)):
-    if f.endswith(".gguf") and pat.search(f.rsplit("/", 1)[-1][:-len(".gguf")]):
-        print(f)
+repo, want = sys.argv[1], sys.argv[2]
+files = sorted(list_repo_files(repo))
+low = {f.lower(): f for f in files}
+key = want.lower()
+if key not in low:  # the planner's file is not in the repo: nothing to download
+    sys.exit(0)
+target = low[key]
+m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", target)
+if m:  # sharded: match every file with the same stem and shard count
+    stem = target[:m.start()]
+    for f in files:
+        mm = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", f)
+        if mm and f[:mm.start()] == stem and mm.group(2) == m.group(2):
+            print(f)
+else:  # unsharded: the exact file only
+    print(target)
 PY
 )
-[ -n "$FILES" ] || fail_note "no GGUF file matched quant $QUANT in $REPO"
+[ -n "$FILES" ] || fail_note "planner file '$FILE' not found in $REPO"
 
-# size ceiling that fits the target disk: refuse before downloading, not after
+# size ceiling that fits the target disk: refuse before downloading, not after.
+# df failing is its OWN reason -- not misreported as "insufficient disk".
 NEED_KB=$(( $(printf '%.0f' "$SIZE_GB") * 1048576 + 2097152 ))  # model + 2 GiB headroom
-AVAIL_KB=$(df -Pk "$DL" 2>/dev/null | awk 'NR==2{print $4}')
+DF_OUT=$(df -Pk "$DL" 2>/dev/null); DF_RC=$?
+if [ "$DF_RC" -ne 0 ]; then
+  fail_note "df failed (rc=$DF_RC) checking free space on $DL"
+fi
+AVAIL_KB=$(printf '%s\n' "$DF_OUT" | awk 'NR==2{print $4}')
 if [ -z "$AVAIL_KB" ] || [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
   fail_note "insufficient disk: need ~${SIZE_GB}GB+2GiB headroom, have $(( ${AVAIL_KB:-0} / 1048576 ))GB free"
 fi
@@ -105,9 +140,12 @@ fi
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   # '--local-dir' first, then '--' before the filename: a path starting with '-'
-  # is never parsed as an option
-  hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2>&1 \
-    || fail_note "hf download failed for $REPO $f"
+  # is never parsed as an option. Capture hf's error: a swallowed failure is
+  # reported under the wrong reason (defend r5 dependency-failures block).
+  HF_ERR=$(mktemp)
+  hf download "$REPO" --local-dir "$DL" -- "$f" >/dev/null 2"$HF_ERR" \
+    || fail_note "hf download failed for $REPO $f: $(head -c 300 "$HF_ERR" | tr '\n' ' ')"
+  rm -f "$HF_ERR"
 done <<< "$FILES"
 GGUF=$(find "$DL" -name '*.gguf' | sort | head -1)
 [ -n "$GGUF" ] || fail_note "no GGUF matched quant $QUANT in $REPO"
@@ -176,7 +214,11 @@ def decode_tps(prompt):
             except Exception:
                 continue
             for ch in chunk.get("choices", []):
-                delta = (ch.get("delta") or {}).get("content")
+                d = ch.get("delta") or {}
+                # count BOTH content and reasoning_content: some llama-server builds
+                # route thinking tokens to delta.reasoning_content, so a reasoning
+                # model would otherwise yield zero measured deltas (defend r5 note)
+                delta = d.get("content") or d.get("reasoning_content")
                 if delta:
                     n += 1
                     now = time.time()
