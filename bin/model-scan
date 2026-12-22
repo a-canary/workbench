@@ -38,7 +38,10 @@ def gguf_size_gb(siblings, cap_gb=60):
     small quant inside a big repo (70GB repo + 5GB quant = servable)."""
     groups = {}
     for s in siblings:
-        key = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", s.get("rfilename", ""))
+        name = s.get("rfilename", "")
+        if "mmproj" in name.lower():  # vision sidecar, not a quant (defend r6)
+            continue
+        key = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", name)
         groups[key] = groups.get(key, 0) + (s.get("size") or 0)
     if not groups:
         return 0.0
@@ -66,12 +69,16 @@ def scan_log(msg):
         f.write(f"{stamp} model-scan: {msg}\n")
 
 def collect_models(since):
-    """Page HuggingFace oldest-first (sort=createdAt, direction=1) and stop at the
-    `since` watermark. Newest-first + a row cap can never be honest: it keeps the
-    N newest and a `since` watermark past them skips the unprocessed tail forever
-    (defend r5). Oldest-first means everything at/after the watermark is collected
-    before the stop, so the watermark can advance to the newest collected without
-    a permanent gap. Returns (models, newest_created_at, hit_cap)."""
+    """Page HuggingFace oldest-first (sort=createdAt, direction=1), SKIP rows at/
+    before the `since` watermark, COLLECT rows newer than it. Newest-first + a
+    row cap can never be honest: it keeps the N newest and a `since` watermark
+    past them skips the unprocessed tail forever (defend r5). In ascending order
+    there is NO early stop at the watermark -- the first pages are the oldest
+    rows, so stopping on a row <= since aborts before any new row is seen (the
+    defend r6 inverted-stop bug). Walk to the last (short) page instead, so
+    everything newer than `since` is collected and the watermark can advance to
+    the newest collected without a permanent gap. Returns
+    (models, newest_created_at, hit_cap)."""
     out, newest, hit_cap = [], None, False
     offset = 0
     while True:
@@ -82,13 +89,13 @@ def collect_models(since):
             break
         for m in page:
             created = m.get("createdAt", "")
-            # oldest-first: track the MAX across all pages so `since` advances to the
-            # newest collected (setting it once on the first page would pin it to the
-            # oldest and re-scan the whole window every night)
+            # track the MAX across all pages so `since` advances to the newest
+            # seen (setting it once on the first page would pin it to the oldest
+            # and re-scan the whole window every night)
             if created and (newest is None or created > newest):
                 newest = created
             if since and created and created <= since:
-                return out, newest, hit_cap  # reached the watermark: done
+                continue  # already processed: skip, do NOT stop -- ascending order
             out.append(m)
         if len(page) < 100:  # last page
             break
