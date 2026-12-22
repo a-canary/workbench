@@ -61,6 +61,14 @@ def gguf_size_gb(siblings, cap_gb=60):
     fitting = [v for v in groups.values() if v <= cap]
     return max(fitting if fitting else groups.values()) / 1e9
 
+def safe_str(v, limit=120):
+    """Render an untrusted upstream string for a markdown report: control chars
+    and newlines become spaces (a forged '## Verdicts collected' line is
+    impossible), truncated to ~120 chars (defend r17)."""
+    s = "" if v is None else str(v)
+    s = "".join(ch if ord(ch) >= 0x20 and ord(ch) != 0x7f else " " for ch in s)
+    return s[:limit]
+
 def gate():
     if os.path.exists(STATE):
         last = json.load(open(STATE)).get("ts", 0)
@@ -202,7 +210,7 @@ def main():
                 f"New text-generation GGUF repos since last scan: {len(rows)}; with size info: {len(fits)}.\n\n")
         f.write("| model | created | params(B) | gguf files (GB) | downloads | likes |\n|---|---|---|---|---|---|\n")
         for r in fits[:MAX_CANDIDATES]:
-            f.write(f"| [{r['id']}]({r['url']}) | {r['created'][:10] if r['created'] else '?'} "
+            f.write(f"| [{safe_str(r['id'])}]({safe_str(r['url'])}) | {r['created'][:10] if r['created'] else '?'} "
                     f"| {r['params_b'] or '?'} | {r['gguf_files_gb']} | {r['downloads']} | {r['likes']} |\n")
         if page_capped:
             f.write(f"\npagination capped at {MAX_PAGES} pages: older models "
@@ -445,16 +453,16 @@ def cmd_vramladder(argv):
         f.write("| rank | model | quant | size GB | quality | tok/s reported | proven on GPU |\n"
                 "|---|---|---|---|---|---|---|\n")
         for c in cands:
-            f.write(f"| {c['rank']} | {c['name']} | {c['quant']} | {c['size_gb']} | "
+            f.write(f"| {c['rank']} | {safe_str(c['name'])} | {safe_str(c['quant'])} | {c['size_gb']} | "
                     f"{c['quality_score']} | {c['tps'] if c['tps'] is not None else '?'} | "
                     f"{'yes' if c['proven_on_gpu'] else 'no'} |\n")
         f.write("\n## Challengers tonight (new or moved-up only)\n\n")
         if not challengers:
             f.write("None -- no new or moved-up entries since the last fetch.\n")
         for c in challengers:
-            f.write(f"- {c['name']} ({c['quant']}, {c['size_gb']} GB) -- submit attempt below\n")
+            f.write(f"- {safe_str(c['name'])} ({safe_str(c['quant'])}, {c['size_gb']} GB) -- submit attempt below\n")
         for c in sorted(latest.get("skipped", {})):
-            f.write(f"- skipped: {c} (invalid shape at rank {latest['skipped'][c]})\n")
+            f.write(f"- skipped: {safe_str(c)} (invalid shape at rank {latest['skipped'][c]})\n")
         f.write(f"\nBudget: {led['spent_min']} GPU-min spent tonight of {NIGHT_CAP_MIN} cap.\n")
 
     if "--dry-run" in argv:
@@ -590,10 +598,10 @@ def vl_collect(date):
         if not verdicts:
             f.write("None yet -- bench jobs still running or not submitted.\n")
         for v in verdicts:
-            f.write(f"- **{v.get('verdict')}** {v.get('model_id')} {v.get('quant')} "
+            f.write(f"- **{safe_str(v.get('verdict'))}** {safe_str(v.get('model_id'))} {safe_str(v.get('quant'))} "
                     f"({(v.get('ts') or '?')[:10]}): "
-                    f"{v.get('decode_tps_median')} tok/s vs gate {v.get('gate_tps')} "
-                    f"({v.get('reason', '')}). Promotion path: operator RUNBOOK model swap "
+                    f"{safe_str(v.get('decode_tps_median'))} tok/s vs gate {safe_str(v.get('gate_tps'))} "
+                    f"({safe_str(v.get('reason', ''))}). Promotion path: operator RUNBOOK model swap "
                     f"(inference/RUNBOOK.md) -- this process does not switch the champion.\n")
     promotes = [v for v in verdicts if v.get("verdict") == "promote"]
     vl_log(f"collected {len(verdicts)} verdicts, {len(promotes)} promote")
