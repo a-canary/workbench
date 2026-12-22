@@ -1,0 +1,2479 @@
+{
+ "gpus": [
+  {
+   "id": "rtx-4090",
+   "name": "NVIDIA GeForce RTX 4090",
+   "vendor": "nvidia",
+   "kind": "discrete",
+   "vram_gb": 24,
+   "memory_options_gb": null,
+   "bandwidth_gbs": 1008,
+   "backends": [
+    "cuda",
+    "vulkan"
+   ],
+   "aliases": [
+    "NVIDIA GeForce RTX 4090",
+    "GeForce RTX 4090",
+    "RTX 4090",
+    "4090"
+   ],
+   "price": {
+    "new_usd": 4799.95,
+    "used_usd": 3195,
+    "date": "2026-12-03",
+    "basis": "used $3195: eBay sold median 7-day (eBay US sold; sold+completed listings, parts/broken/lots/coolers filtered; US seller filter for consumer cards only; item price only, excluding shipping; IQR $2,900-3,329, n=43) 2026-12-03 | new $4799.95: new retail (PGrid cheapest first-party listing) 2026-11-15",
+    "sources": []
+   },
+   "tag": "SPEC",
+   "sources": []
+  },
+  {
+   "id": "tesla-v100-32gb",
+   "name": "NVIDIA Tesla V100 32GB",
+   "vendor": "nvidia",
+   "kind": "discrete",
+   "vram_gb": 32,
+   "memory_options_gb": null,
+   "bandwidth_gbs": 900,
+   "backends": [
+    "cuda",
+    "vulkan"
+   ],
+   "aliases": [
+    "Tesla V100-PCIE-32GB",
+    "Tesla V100-SXM2-32GB",
+    "Tesla V100 32GB",
+    "V100 32GB",
+    "V100"
+   ],
+   "price": {
+    "new_usd": null,
+    "used_usd": 1050,
+    "date": "2026-12-03",
+    "basis": "used $1050: eBay sold median 7-day (eBay US sold; sold+completed listings, parts/broken/lots/coolers filtered; US seller filter for consumer cards only; item price only, excluding shipping; 14-day $1,016; IQR $900-1,090, n=16/31; no US-seller filter (datacenter card)) 2026-12-03",
+    "sources": []
+   },
+   "tag": "SPEC",
+   "sources": []
+  }
+ ],
+ "models": [
+  {
+   "id": "deepseek-v4-1-flash-1214",
+   "name": "DeepSeek V4.1 Flash 1214",
+   "family": "deepseek-v4.1",
+   "released": "2026-12-14",
+   "arch": "moe",
+   "params_total_b": 552,
+   "params_active_b": 16,
+   "layers": 40,
+   "attention": {
+    "full_attn_layers": null,
+    "kv_heads": null,
+    "head_dim": null,
+    "linear_attn_layers": null,
+    "notes": "Encoder-decoder (20+20 layers). CSA2 compressed sparse attention with Full/Reindex/Reuse modes, SWA window 128 with bounded replay. Card: 890 bytes of global KV per token, which already assumes FP4 KV (est. ~3.2 KB at 16-bit, not from a source). Full/linear layer split not given. Engram lookup on layers 1 and 14."
+   },
+   "expert_weight_share": null,
+   "expert_active_share": 0.015625,
+   "ssd_locality": 2,
+   "max_ctx": 1048576,
+   "license": "MIT",
+   "use_cases": [
+    "chat",
+    "coding",
+    "agent",
+    "vision",
+    "long-context"
+   ],
+   "quants": [
+    {
+     "id": "ud-iq1_s",
+     "label": "UD-IQ1_S",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+     "size_gb": 232.98,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "122.4 GB of weights plus a 110.6 GB IQ4_NL Engram table that can stay on the SSD. Unsloth lists about 64 GB RAM + VRAM as the minimum. RTX 5060 Ti 16 GB + 128 GB RAM, plain llama.cpp: 12.2 tok/s.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 122.38
+    },
+    {
+     "id": "ud-iq1_m",
+     "label": "UD-IQ1_M",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+     "size_gb": 250.4,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "139.8 GB of weights plus a 110.6 GB IQ4_NL Engram table.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 139.8
+    },
+    {
+     "id": "ud-iq2_xxs",
+     "label": "UD-IQ2_XXS",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+     "size_gb": 300.48,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "165.3 GB of weights plus a 135.2 GB Q5_K Engram table. Unsloth suggests 80 GB of RAM + VRAM.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 135.17,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 165.31
+    },
+    {
+     "id": "ud-q2_k_xl",
+     "label": "UD-Q2_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
+     "size_gb": 334.79,
+     "format": "gguf",
+     "kld": 0.1207,
+     "quality_note": "199.6 GB of weights plus a 135.2 GB Q5_K Engram table. Community test against BF16: KLD 0.1207, same top token 88.93%. Unsloth suggests 86 GB of RAM + VRAM.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash",
+      "https://github.com/jesdga95/basalt/issues/2668"
+     ],
+     "engram_gb": 135.17,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 199.62
+    },
+    {
+     "id": "ud-iq3_xxs",
+     "label": "UD-IQ3_XXS",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf",
+     "size_gb": 394.74,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "233.5 GB of weights plus a 161.3 GB Q6_K Engram table.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 161.28,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 233.46
+    },
+    {
+     "id": "ud-iq3_s",
+     "label": "UD-IQ3_S",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00001-of-00008.gguf",
+     "size_gb": 423.63,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "262.3 GB of weights plus a 161.3 GB Q6_K Engram table.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 161.28,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 262.35
+    },
+    {
+     "id": "ud-q3_k_xl",
+     "label": "UD-Q3_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf",
+     "size_gb": 491.21,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "282.3 GB of weights plus a 208.9 GB Q8_0 Engram table (6 GB more than the 1017 file, which ships an MXFP8 table).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 208.9,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 282.31
+    },
+    {
+     "id": "ud-q4_k_xl",
+     "label": "UD-Q4_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf",
+     "size_gb": 506.85,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "297.9 GB of weights plus a 208.9 GB Q8_0 Engram table, which mainline llama.cpp can read.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 208.9,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 297.95
+    },
+    {
+     "id": "q8_0",
+     "label": "Q8_0",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "Q8_0/DeepSeek-V4.1-Flash-1214-Q8_0-00001-of-00009.gguf",
+     "size_gb": 514.52,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "305.6 GB of weights plus a 208.9 GB Q8_0 Engram table. Loads in mainline llama.cpp.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 208.9,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 305.62
+    },
+    {
+     "id": "ud-q8_k_xl",
+     "label": "UD-Q8_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00001-of-00009.gguf",
+     "size_gb": 508.38,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Lossless, with DeepSeek's original MXFP8 Engram table. Mainline llama.cpp cannot load that table: use Unsloth's runtime, or pass --ple with the Q8_0 or BF16 table.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 202.76,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 305.62
+    },
+    {
+     "id": "atomic-iq1_m",
+     "label": "AtomicChat IQ1_M",
+     "maker": "AtomicChat",
+     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+     "file": "IQ1_M/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00007.gguf",
+     "size_gb": 231.47,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "1.752 bits per weight without the Engram table. Maker's test: same top token as the full model 81.96% on text, 88.66% on code.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 120.87
+    },
+    {
+     "id": "atomic-iq2_xxs",
+     "label": "AtomicChat IQ2_XXS",
+     "maker": "AtomicChat",
+     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+     "file": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+     "size_gb": 248.99,
+     "format": "gguf",
+     "kld": 0.214,
+     "quality_note": "2.006 bits per weight without the Engram table. Maker's test: KLD 0.214 and top-1 85.20% on text, 90.26% on code. The file behind Magnitude's launch-day 1214 speeds.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+      "https://github.com/iamwavecut/ninfer-all/blob/master/docs/deepseek-v41.md"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 138.39
+    },
+    {
+     "id": "atomic-iq2_xxs-engram-q3_k",
+     "label": "AtomicChat IQ2_XXS (Q3_K table)",
+     "maker": "AtomicChat",
+     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+     "file": "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+     "size_gb": 222.88,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Same IQ2_XXS weights with a smaller Q3_K Engram table: the smallest 1214 download. Top-1 85.15% on text, 90.06% on code. The file MacSeek uses on 64 GB Macs. Project Maya does not read this table format.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+     ],
+     "engram_gb": 84.48,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 138.4
+    },
+    {
+     "id": "atomic-iq2_xs",
+     "label": "AtomicChat IQ2_XS",
+     "maker": "AtomicChat",
+     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+     "file": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf",
+     "size_gb": 292.17,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "2.632 bits per weight without the Engram table. Top-1 88.98% on text, 93.37% on code (maker's test).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 181.57
+    },
+    {
+     "id": "atomic-iq2_xs-engram-q2_k",
+     "label": "AtomicChat IQ2_XS (Q2_K table)",
+     "maker": "AtomicChat",
+     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+     "file": "IQ2_XS-Engram-Q2_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf",
+     "size_gb": 246.09,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "IQ2_XS weights with a Q2_K Engram table. Top-1 88.54% on text, 91.30% on code (maker's test). Project Maya does not read this table format.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+     ],
+     "engram_gb": 64.51,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 181.58
+    },
+    {
+     "id": "atomic-q2_k-fast",
+     "label": "AtomicChat Q2_K-Fast",
+     "maker": "AtomicChat",
+     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+     "file": "Q2_K-Fast/DeepSeek-V4.1-Flash-1214-GSQ-RCO-Q2_K-Fast-00001-of-00007.gguf",
+     "size_gb": 303.7,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "2.799 bits per weight without the Engram table. Top-1 89.61% on text, 93.34% on code. 'Fast' names the recipe; the maker did not benchmark speed.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 193.1
+    },
+    {
+     "id": "magnitude-iq2_xxs",
+     "label": "Magnitude IQ2_XXS",
+     "maker": "magnitudedev",
+     "repo": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00005.gguf",
+     "size_gb": 260.59,
+     "format": "gguf-magnitude",
+     "kld": null,
+     "quality_note": "For the Magnitude engine only: llama.cpp cannot read these files.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 149.99
+    },
+    {
+     "id": "magnitude-iq3_xxs",
+     "label": "Magnitude IQ3_XXS",
+     "maker": "magnitudedev",
+     "repo": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "IQ3_XXS/DeepSeek-V4.1-Flash-1214-IQ3_XXS-00001-of-00007.gguf",
+     "size_gb": 328.54,
+     "format": "gguf-magnitude",
+     "kld": null,
+     "quality_note": "For the Magnitude engine only.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 217.94
+    },
+    {
+     "id": "magnitude-mxfp4",
+     "label": "Magnitude MXFP4",
+     "maker": "magnitudedev",
+     "repo": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
+     "file": "MXFP4/DeepSeek-V4.1-Flash-1214-MXFP4-00001-of-00008.gguf",
+     "size_gb": 501.39,
+     "format": "gguf-magnitude",
+     "kld": null,
+     "quality_note": "Lossless experts, for the Magnitude engine only.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF"
+     ],
+     "engram_gb": 196.61,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 304.78
+    },
+    {
+     "id": "basalt-ud-iq1_m",
+     "label": "Basalt UD-IQ1_M",
+     "maker": "jesdga",
+     "repo": "jesdga/DeepSeek-V4.1-Flash-1214-Basalt",
+     "file": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
+     "size_gb": 259.96,
+     "format": "basalt",
+     "kld": null,
+     "quality_note": "Unsloth's UD-IQ1_M weights packed for Basalt, with drafter and vision. Needs Basalt 0.8.0, which was not released as of 15 Dec (latest 0.7.3).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt"
+     ]
+    },
+    {
+     "id": "sushi-stq-2.7bpw",
+     "label": "Sushi STQ 2.7bpw",
+     "maker": "beamster",
+     "repo": "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+     "file": null,
+     "size_gb": 400.08,
+     "format": "sushi-stq",
+     "kld": 0.0478,
+     "quality_note": "For the Sushi engine on Macs. KLD 0.0478, top-1 94.22% (maker's test). No 1.75bpw 1214 pack yet.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw"
+     ],
+     "engram_gb": 203.07,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 197.01
+    },
+    {
+     "id": "mlx-serve-256gb",
+     "label": "botdevhq MLX 256GB",
+     "maker": "botdevhq",
+     "repo": "botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB",
+     "file": null,
+     "size_gb": 419.37,
+     "format": "mlx-serve",
+     "kld": null,
+     "quality_note": "Mixed 2/3/4-bit experts for mlx-serve on a 256 GB M5 Ultra: 204.5 GiB of GPU memory at idle, with the limit raised to 224 GiB (iogpu.wired_limit_mb=229376).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB"
+     ],
+     "engram_gb": 203.07,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 216.3
+    },
+    {
+     "id": "omlx-oq2e-mtp",
+     "label": "oQ2e-mtp",
+     "maker": "mlx-community",
+     "repo": "mlx-community/DeepSeek-V4.1-Flash-1214-oQ2e-mtp",
+     "file": null,
+     "size_gb": 313.27,
+     "format": "omlx",
+     "kld": null,
+     "quality_note": "For oMLX on Macs. No published 1214 speed.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-1214-oQ2e-mtp"
+     ],
+     "engram_gb": 122.88,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 190.39
+    },
+    {
+     "id": "greenbit-4bit-paged",
+     "label": "GreenBitAI 4bit-paged",
+     "maker": "GreenBitAI",
+     "repo": "GreenBitAI/DeepSeek-V4.1-Flash-1214-4bit-paged",
+     "file": null,
+     "size_gb": 419.06,
+     "format": "gbx-paged",
+     "kld": null,
+     "quality_note": "For gbx_lm 0.8.11 or later: experts are paged from the SSD. About 290 GB resident on a 512 GB Mac Studio; about 12 tok/s when held to 192 GB.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/GreenBitAI/DeepSeek-V4.1-Flash-1214-4bit-paged"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 308.46
+    },
+    {
+     "id": "official-fp8-fp4",
+     "label": "Official-FP8-FP4",
+     "maker": "deepseek-ai",
+     "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+     "file": null,
+     "size_gb": 510.3,
+     "format": "safetensors",
+     "kld": null,
+     "quality_note": "DeepSeek's release: FP8 with FP4 experts and an MXFP8 Engram table.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+     ],
+     "trained_precision": true
+    },
+    {
+     "id": "maya-xs",
+     "label": "Maya-XS (IQ1_S)",
+     "maker": "peasantsmith",
+     "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+     "file": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf",
+     "size_gb": 278.12,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "For Project Maya; every expert kept. 116.8 GB must be in VRAM+RAM ('the whole model in a 128 GB PC'); 96.4% of full score on 4,655 questions, KL 0.200 (card). DSpark drafter (4.25 GB) and vision (0.97 GB) are separate files.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+      "https://huggingface.co/api/models/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main?recursive=1"
+     ],
+     "engram_gb": 161.28,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 116.84
+    },
+    {
+     "id": "maya-s",
+     "label": "Maya-S (IQ2_XXS)",
+     "maker": "peasantsmith",
+     "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+     "file": "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00006.gguf",
+     "size_gb": 310.6,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "149.3 GB in memory; 98.5% of full score, KL 0.112 (card). Owners on r/LocalLLaMA run it as 'Maya-S pack' (72 GB VRAM + 256 GB RAM: ~60 decode).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+      "https://huggingface.co/api/models/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main?recursive=1"
+     ],
+     "engram_gb": 161.28,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 149.32
+    },
+    {
+     "id": "maya-m",
+     "label": "Maya-M (IQ3_XXS)",
+     "maker": "peasantsmith",
+     "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+     "file": "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00001-of-00006.gguf",
+     "size_gb": 333.25,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "172.0 GB in memory; closest to full precision (KL 0.086); task scores 'coming' (card).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+      "https://huggingface.co/api/models/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main?recursive=1"
+     ],
+     "engram_gb": 161.28,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 171.96
+    }
+   ],
+   "notes": "Upgrade of 1017 with the same architecture: config.json, tokenizer and tensor names are identical and only the weights changed, so most engines that run 1017 files also load 1214. Speeds match 1017 at the same quant (one PRO 6000, UD-Q2_K_XL: 79.9 against 79.1 tok/s). DeepSeek's own numbers (self-reported, not independently checked): Terminal-Bench 4.1 61.1 against 39.2 for 1017, OSWorld V2.1 83.3 against 74.9. 552B backbone plus a ~197B Engram table that is read from RAM or SSD. Plain llama.cpp needs the experts in RAM: an RTX 5060 Ti 16 GB with 128 GB wrote 12.2 tok/s, and about a quarter of a token per second when the same PC was limited to 64 GB. With 64 GB use an engine built for SSD streaming: Magnitude (RTX 3090 12, RTX 5090 27 tok/s) or MacSeek on a 64 GB Mac. Use a 1214 DSpark drafter (about 8 GB), not the 1017 one.",
+   "tag": "CONFIRMED",
+   "sources": [
+    "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/config.json",
+    "https://unsloth.ai/docs/models/deepseek-v4.1-flash",
+    "https://github.com/mw00/project-maya/issues/1729",
+    "https://github.com/jesdga95/basalt/issues/2668",
+    "https://www.youtube.com/watch?v=Ozf1kiFERnA",
+    "https://x.com/tomgreenwald/status/2132585173674037528"
+   ],
+   "quality_score": 91
+  },
+  {
+   "id": "deepseek-v4-1-flash",
+   "name": "DeepSeek V4.1 Flash 1017",
+   "family": "deepseek-v4.1",
+   "released": "2026-10-17",
+   "arch": "moe",
+   "params_total_b": 552,
+   "params_active_b": 16,
+   "layers": 40,
+   "attention": {
+    "full_attn_layers": null,
+    "kv_heads": null,
+    "head_dim": null,
+    "linear_attn_layers": null,
+    "notes": "Encoder-decoder (20+20 layers). CSA2 compressed sparse attention with Full/Reindex/Reuse modes, SWA window 128 with bounded replay. Card: 890 bytes of global KV per token, which already assumes FP4 KV (est. ~3.2 KB at 16-bit, not from a source). Full/linear layer split not given. Engram lookup on layers 1 and 14."
+   },
+   "expert_weight_share": null,
+   "max_ctx": 1048576,
+   "license": "MIT",
+   "use_cases": [
+    "chat",
+    "coding",
+    "agent",
+    "vision",
+    "long-context"
+   ],
+   "quants": [
+    {
+     "id": "ista-iq1_m",
+     "label": "ISTA-IQ1_M",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+     "file": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf",
+     "size_gb": 120.72,
+     "format": "gguf",
+     "kld": 0.217,
+     "quality_note": "1.75 bpw set. Backbone 120.72 GB; Strata disk 239 GB. Strata: KL 0.217, top-1 82.5%. Unsloth re-measure 97.24% recovery (ISTA claims 98.7%).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": false
+    },
+    {
+     "id": "ista-iq2_xxs",
+     "label": "ISTA-IQ2_XXS",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+     "file": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+     "size_gb": 138.24,
+     "format": "gguf",
+     "kld": 0.171,
+     "quality_note": "2.00 bpw set. Backbone 138.24 GB; Strata disk 257 GB. Strata: KL 0.171, top-1 83.7%. RTX 5060 Ti 16GB + 64 GB: 14.8-16.0 tok/s. Half the 2-bit set is IQ1_M experts. Strata no longer runs DeepSeek (removed after 0.2.13), so the Strata speed is historical.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+      "https://github.com/Niko1221/Strata/commit/f1fce328"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": false
+    },
+    {
+     "id": "ista-iq2_xs",
+     "label": "ISTA-IQ2_XS",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+     "file": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00006.gguf",
+     "size_gb": 155.23,
+     "format": "gguf",
+     "kld": 0.109,
+     "quality_note": "2.25 bpw set. Backbone 155.23 GB; Strata disk 274 GB. Strata: KL 0.109, top-1 87.2%. RTX 5070 12GB + 64 GB: 10.0 chat / 13.1 agent tok/s, thinking off. Strata no longer runs DeepSeek (removed after 0.2.13), so the Strata figure is historical. Current 16 GB route: RTX 5070 Ti + 64 GB DDR4, tandem.cpp 13.3-14.2 tok/s vs plain llama.cpp 7.4 (author-measured, Linux-first).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+      "https://github.com/ewhacc/tandem.cpp",
+      "https://github.com/ewhacc/tandem.cpp/blob/main/docs/results.md"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": false
+    },
+    {
+     "id": "ista-coder-iq1_m",
+     "label": "ISTA-Coder-IQ2_XXS (pruned)",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+     "file": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00005.gguf",
+     "size_gb": 72.12,
+     "format": "gguf",
+     "kld": 0.397,
+     "quality_note": "PRUNED: 192 of 384 experts removed per layer, remaining experts at the IQ2_XXS recipe (ISTA calls it '1 bit' = 1.05 bits per original parameter). 72.12 GB transformer + 110.6 GB Engram tables (can stay on disk). KL 0.397 (0.476 on English prose). Not the full model; widely quoted speeds are from this set. Unsloth measured Aider Polyglot falling from 78.2% to 47.6% with this pruned model. Not a default pick: use a full 384-expert file unless you need the small size.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+      "https://unsloth.ai/docs/models/deepseek-v4.1-flash"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": false,
+     "pruned": true,
+     "expert_active_share": 0.03125
+    },
+    {
+     "id": "ud-iq1_s",
+     "label": "UD-IQ1_S",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf",
+     "size_gb": 232.98,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Totals include Engram. Unsloth avg-of-6 83.53.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 122.38
+    },
+    {
+     "id": "ud-iq1_m",
+     "label": "UD-IQ1_M",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf",
+     "size_gb": 250.4,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Unsloth avg-of-6 85.55; 97.24% recovery claim for ISTA IQ1_M is a different file.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 110.6,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 139.8
+    },
+    {
+     "id": "ud-iq2_xxs",
+     "label": "UD-IQ2_XXS",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+     "size_gb": 300.48,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Unsloth avg-of-6 86.63. Strata no longer runs DeepSeek (removed after 0.2.13).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+      "https://github.com/Niko1221/Strata/commit/f1fce328"
+     ],
+     "engram_gb": 135.17,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 165.31
+    },
+    {
+     "id": "ud-q2_k_xl",
+     "label": "UD-Q2_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-00001-of-00007.gguf",
+     "size_gb": 334.79,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Unsloth RAM advice with Engram on SSD: 2-bit 176-205 GB.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 135.17,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 199.62
+    },
+    {
+     "id": "ud-iq3_xxs",
+     "label": "UD-IQ3_XXS",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00007.gguf",
+     "size_gb": 394.74,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 161.28,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 233.46
+    },
+    {
+     "id": "ud-q3_k_xl",
+     "label": "UD-Q3_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q3_K_XL-00001-of-00008.gguf",
+     "size_gb": 485.07,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 202.76,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 282.31
+    },
+    {
+     "id": "ud-q4_k_xl",
+     "label": "UD-Q4_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": null,
+     "size_gb": 500.71,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Includes ~202.8 GB MXFP8 Engram; main weights ~298 GB (OUR-MATH), Engram can stay on SSD. 15 Nov ladder says Q4/Q8 files broken in mainline (#31385).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 202.8,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 297.91
+    },
+    {
+     "id": "ud-q8_k_xl",
+     "label": "UD-Q8_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+     "file": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf",
+     "size_gb": 508.38,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Unsloth reference (avg-of-6 87.68). 15 Nov ladder says Q4/Q8 broken in mainline (#31385).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+     ],
+     "engram_gb": 202.76,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 305.62
+    },
+    {
+     "id": "maya-xs",
+     "label": "Maya-XS",
+     "maker": "Project Maya",
+     "repo": null,
+     "file": null,
+     "size_gb": 277,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Disk size of Maya-XS v2 (277 GB incl. Q6_K Engram tables); Maya recommends 128 GB RAM + VRAM together, with a 32 GB RAM floor. RTX 4090 192 GB: 44.1 tok/s (REPORTED). RTX 4070 Ti 12 GB + 64 GB DDR4: 6.29 tok/s mean with DSpark on, 5.45 off (community, Maya #1626); the same PC ran ISTA IQ2_XXS at 4.9-5.1.",
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": [
+      "https://github.com/mw00/project-maya",
+      "https://github.com/mw00/project-maya/issues/1626"
+     ]
+    },
+    {
+     "id": "mlx-oq2.7h",
+     "label": "MLX-oQ2.7h",
+     "maker": "oMLX",
+     "repo": null,
+     "file": null,
+     "size_gb": 219,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": "256 GB Mac resident: 54.5 tok/s / 1,336 pp (oMLX, 26 Nov). Size as 'oQ2.7h 219 GB'.",
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "mlx-oq2.5e-mtp",
+     "label": "MLX-oQ2.5e-mtp",
+     "maker": "mlx-community",
+     "repo": null,
+     "file": null,
+     "size_gb": 342.52,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": "Converted from 319 GiB. M5 Pro 64GB with SSD expert offload ~5.5 tok/s.",
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "mlx-oq4e-mtp",
+     "label": "MLX-oQ4e-mtp",
+     "maker": "mlx-community",
+     "repo": null,
+     "file": null,
+     "size_gb": 432,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "official-fp8-fp4",
+     "label": "Official-FP8-FP4",
+     "maker": "deepseek-ai",
+     "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+     "file": null,
+     "size_gb": 510.3,
+     "format": "safetensors",
+     "kld": null,
+     "quality_note": "Native FP8 + FP4 experts + MXFP8 Engram.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [],
+     "trained_precision": true
+    }
+   ],
+   "notes": "Params: 552B backbone (headline) + ~197B Engram table (lives in RAM/SSD) = 763.2B stored; 8B active at prefill / 16B decode. AA v5.0.2 = 32.40 at max effort (high 28.74, non-reasoning 18.51), LCR 0.827, MMMU-Pro 0.806. 12-16 GB cards run ~2-bit builds with 64 GB RAM and ~260-280 GB NVMe, with the Engram tables left on the SSD: Project Maya + Maya-XS or Promethevs (Windows, original weights) on 12 GB; tandem.cpp (or plain llama.cpp, about half the speed) + ISTA IQ2_XS on 16 GB; Magnitude on 12 GB and up. Strata removed DeepSeek after 0.2.13 (11 Nov 2026), so every Strata speed on this page was measured before the removal and is not a current route. No independent score for any of these setups. The newer 1214 checkpoint (14 Dec 2026, same architecture, new weights) has its own entry; every size and speed here is for 1017. Do not mix 1017 and 1214 drafter files. 1M ctx.",
+   "tag": "CONFIRMED",
+   "sources": [
+    "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017",
+    "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "https://github.com/Niko1221/Strata/commit/f1fce328",
+    "https://github.com/Niko1221/Strata/issues/6048",
+    "https://magnitude.dev/benchmarks"
+   ],
+   "quality_score": 90,
+   "expert_active_share": 0.015625,
+   "ssd_locality": 2
+  },
+  {
+   "id": "mistral-5-flash",
+   "name": "Mistral 5 Flash (Preview)",
+   "family": "mistral-5",
+   "released": "2026-12-17",
+   "arch": "moe",
+   "params_total_b": 422.1,
+   "params_active_b": 24.1,
+   "layers": 52,
+   "attention": {
+    "full_attn_layers": 12,
+    "kv_heads": 1,
+    "head_dim": 256,
+    "linear_attn_layers": 40,
+    "notes": "params.json: n_layers 92 sublayers; hybrid_layer_pattern = 40 M (Gated DeltaProduct, gdp n_qk_heads 40) + 12 '*' (DSA sparse MQA, n_heads 32, n_kv_heads 1, head_dim 256, dsa.topk 2048, indexer 8 heads x 128) + 36 E (MoE) + 4 '-' (dense). layers = 52 mixer blocks by the same mapping llama.cpp uses for Nano (40 = 32 M + 8 *); the Flash GGUF block_count was not read (split file header not fetched). Pondhouse reports ~7.5 KiB/token cache in FP8."
+   },
+   "expert_weight_share": 0.92,
+   "expert_active_share": 0.01953125,
+   "ssd_locality": null,
+   "loop": null,
+   "kv_trained": null,
+   "max_ctx": 1048576,
+   "license": "Mistral 5 Ecosystem Open-Weight License (modified MIT; Model-as-a-Service businesses and organisations above $1B revenue need a separate agreement)",
+   "use_cases": [
+    "chat",
+    "coding",
+    "agent",
+    "vision",
+    "long-context"
+   ],
+   "quants": [
+    {
+     "id": "official-mxfp4",
+     "label": "Official (MXFP4 experts + BF16/FP8-grid trunk)",
+     "maker": "mistralai",
+     "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+     "file": null,
+     "size_gb": 258.27,
+     "format": "mxfp4",
+     "kld": null,
+     "quality_note": "13 shards = 258,266,030,870 bytes incl. vision and MTP head. Mistral lists 8x H100, 4x H200, 2x B200 or 2x B300 for its vLLM fork.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview",
+      "https://huggingface.co/api/models/mistralai/NemoChonk-Flash-422B-A24B-Preview/tree/main?recursive=1"
+     ],
+     "trained_precision": true
+    },
+    {
+     "id": "ggml-org-mxfp4",
+     "label": "MXFP4",
+     "maker": "ggml-org",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "file": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf",
+     "size_gb": 233.34,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "3 parts (98,845,376,256 + 98,826,193,664 + 35,673,117,280 bytes). Experts native MXFP4, rest Q8_0; MTP sidecar 9.44 GB, mmproj Q8_0 1.86 GB. Fits a 256 GB Mac only with little room; 512 GB M5 Ultra: 18.6-19.6 tok/s, 31-35.5 with MTP (Day-0 PR build).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "https://huggingface.co/api/models/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF/tree/main?recursive=1",
+      "https://www.stevenkramp.de/lab/mistral-5-flash-422b-m5-ultra/"
+     ],
+     "trained_precision": true
+    },
+    {
+     "id": "ggml-org-q2_k",
+     "label": "Q2_K",
+     "maker": "ggml-org",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "file": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00001-of-00003.gguf",
+     "size_gb": 192.12,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "3 parts. Routed up-projections Q2_K, down-projections stay MXFP4 (per the ggml-org Nano card, same recipe), no imatrix. No speed or quality reports found.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "https://huggingface.co/api/models/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF/tree/main?recursive=1"
+     ]
+    },
+    {
+     "id": "mrfakename-q3_k_m",
+     "label": "Q3_K_M",
+     "maker": "mrfakename",
+     "repo": "mrfakename/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "file": "Q3_K_M/NemoChonk-Flash-422B-A24B-Preview-Q3_K_M-00001-of-00006.gguf",
+     "size_gb": 210.55,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "6 parts. No speed or quality reports found.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "https://huggingface.co/api/models/mrfakename/NemoChonk-Flash-422B-A24B-Preview-GGUF/tree/main?recursive=1"
+     ]
+    },
+    {
+     "id": "lmstudio-mxfp4_moe",
+     "label": "MXFP4_MOE",
+     "maker": "lmstudio-community",
+     "repo": "lmstudio-community/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "file": "NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00001-of-00007.gguf",
+     "size_gb": 239.62,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "7 parts; mmproj BF16 3.43 GB.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/lmstudio-community/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "https://huggingface.co/api/models/lmstudio-community/NemoChonk-Flash-422B-A24B-Preview-GGUF/tree/main?recursive=1"
+     ]
+    },
+    {
+     "id": "mlx-oq4e-mtp",
+     "label": "oQ4e (MLX, with MTP)",
+     "maker": "mlx-community",
+     "repo": "mlx-community/NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp",
+     "file": null,
+     "size_gb": 242.88,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": "Language model 233.15 GB + vision 3.39 GB + MTP 6.34 GB. Needs oMLX 0.8.6+. Peak memory ~229-235 GB in oMLX runs on 512 GB M3/M5 Ultra.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp",
+      "https://huggingface.co/api/models/mlx-community/NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp/tree/main?recursive=1"
+     ]
+    }
+   ],
+   "notes": "Sibling of Nano: 512 routed experts top-10 + 1 shared (moe.num_experts 512, num_experts_per_tok 10, expert_latent_dim 1536, expert_hidden_dim 7168, experts_fake_quant mxfp4), dim 5632, 1M context, vision, 3-token MTP. expert_weight_share 0.92 (OUR-MATH): routed experts of the main model = 215.62 GB from all 13 safetensors headers, 0.924 of the 233.34 GB ggml-org MXFP4 GGUF and 0.835 of the official checkpoint. A home-hardware model only for 256-512 GB Macs (M3/M5 Ultra) or multi-GPU servers with lots of RAM; smaller community files exist (magnitudedev IQ2_XXS 124.73 GB for the Magnitude engine, MrKingLollipop oQh2 MLX 114.20 GB with an NVMe expert-offload runner) but no owner speeds were found for them. llama.cpp PR #35028's own Metal test: 10.87 tok/s, 17.75 with MTP (hardware not named), verified retrieval only to 32K on Metal and 8K on CUDA at merge time.",
+   "tag": "CONFIRMED",
+   "sources": [
+    "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/params.json",
+    "https://artificialanalysis.ai/articles/mistral-5-flash-and-nano",
+    "https://www.stevenkramp.de/lab/mistral-5-flash-422b-m5-ultra/",
+    "https://github.com/ggml-org/llama.cpp/pull/35028"
+   ],
+   "quality_score": 90
+  },
+  {
+   "id": "qwen4-35b-a3b",
+   "name": "Qwen4-35B-A3B",
+   "family": "qwen4",
+   "released": "2026-12-04",
+   "arch": "moe",
+   "params_total_b": 35,
+   "params_active_b": 3,
+   "layers": 40,
+   "attention": {
+    "full_attn_layers": 10,
+    "kv_heads": 2,
+    "head_dim": 256,
+    "linear_attn_layers": 30,
+    "notes": "10 x (3 Gated DeltaNet + 1 Qwen Sparse Attention); full_attention_interval 4. KV per token f16 = 25.0 KiB (20 KiB QSA K+V + 5 KiB indexer cache; 27.5 KiB with MTP on), q8_0 13.3 KiB, q4_0 7.0 KiB (OUR-MATH, matches a real llama.cpp #33662 log to the MiB). DeltaNet+PLE state 63.1 MiB per sequence, fixed. QSA reads up to ~2,048 selected tokens but caches every token. Hidden 2048, 256 experts (8 routed + 1 shared), expert dim 512, 4 residual streams, 1 MTP layer."
+   },
+   "expert_weight_share": 0.93,
+   "max_ctx": 1048576,
+   "license": "Apache-2.0",
+   "use_cases": [
+    "chat",
+    "coding",
+    "agent",
+    "vision",
+    "long-context"
+   ],
+   "quants": [
+    {
+     "id": "ud-iq1_s",
+     "label": "UD-IQ1_S",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 21.27,
+     "format": "gguf",
+     "kld": 0.3008,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 80.1%, accuracy 89.6 (-5.8) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Unsloth: UD-IQ1_S/IQ1_M/IQ2_XXS 'sometimes loop' - use min_p 0.01 and presence_penalty 1.5.",
+     "loop_risk": "medium",
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 9.75,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 80.1,
+     "kld_table_size_gb": 7.6
+    },
+    {
+     "id": "ud-iq1_m",
+     "label": "UD-IQ1_M",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 22.35,
+     "format": "gguf",
+     "kld": 0.2458,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 81.99%, accuracy 93.4 (-1.9) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Unsloth: UD-IQ1_S/IQ1_M/IQ2_XXS 'sometimes loop' - use min_p 0.01 and presence_penalty 1.5. Total file size not listed in the research (only the KLD-table size).",
+     "loop_risk": "medium",
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": null,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 81.99,
+     "kld_table_size_gb": 8.6
+    },
+    {
+     "id": "ud-iq2_xxs",
+     "label": "UD-IQ2_XXS",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 23.4,
+     "format": "gguf",
+     "kld": 0.1935,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 84.0%, accuracy 93.6 (-1.8) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Unsloth: UD-IQ1_S/IQ1_M/IQ2_XXS 'sometimes loop' - use min_p 0.01 and presence_penalty 1.5. Unsloth's pick for 12 GB RAM+VRAM.",
+     "loop_risk": "medium",
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 11.88,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 84,
+     "kld_table_size_gb": 9.5
+    },
+    {
+     "id": "ud-iq2_xs",
+     "label": "UD-IQ2_XS",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 24.47,
+     "format": "gguf",
+     "kld": 0.1616,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 85.42%, accuracy 93.8 (-1.6) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 12.95,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 85.42,
+     "kld_table_size_gb": 10.4
+    },
+    {
+     "id": "ud-iq2_s",
+     "label": "UD-IQ2_S",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 25.54,
+     "format": "gguf",
+     "kld": 0.1312,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 86.8%, accuracy 94.7 (-0.7) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Total file size not listed in the research (only the KLD-table size).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": null,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 86.8,
+     "kld_table_size_gb": 11.6
+    },
+    {
+     "id": "ud-iq2_m",
+     "label": "UD-IQ2_M",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 26.61,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 15.09,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": null,
+     "kld_table_size_gb": null
+    },
+    {
+     "id": "ud-q2_k_xl",
+     "label": "UD-Q2_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 27.68,
+     "format": "gguf",
+     "kld": 0.0928,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 88.98%, accuracy 94.8 (-0.6) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 16.16,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 88.98,
+     "kld_table_size_gb": 13.4
+    },
+    {
+     "id": "ud-iq3_xxs",
+     "label": "UD-IQ3_XXS",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 28.74,
+     "format": "gguf",
+     "kld": 0.076,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 89.96%, accuracy 94.8 (-0.5) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 17.21,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 89.96,
+     "kld_table_size_gb": 14.4
+    },
+    {
+     "id": "ud-iq3_s",
+     "label": "UD-IQ3_S",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 29.81,
+     "format": "gguf",
+     "kld": 0.0664,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 90.66%, accuracy 94.7 (-0.7) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Total file size not listed in the research (only the KLD-table size).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": null,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 90.66,
+     "kld_table_size_gb": 15.7
+    },
+    {
+     "id": "ud-q3_k_xl",
+     "label": "UD-Q3_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 30.88,
+     "format": "gguf",
+     "kld": 0.0569,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 91.39%, accuracy 94.0 (-1.3) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Unsloth's pick for 16 GB (RTX 5080).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 19.36,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 91.39,
+     "kld_table_size_gb": 16.4
+    },
+    {
+     "id": "ud-iq4_xs",
+     "label": "UD-IQ4_XS",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 32.04,
+     "format": "gguf",
+     "kld": 0.0532,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 91.83%, accuracy 95.2 (-0.1) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Unsloth's pick for 24 GB. An owner measured KLD 0.0652 / top-1 90.21% on a different set; four-way RTX PRO 6000 test: BFCL 65.2%, needles 129/135.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 20.52,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 91.83,
+     "kld_table_size_gb": 17.7
+    },
+    {
+     "id": "ud-q4_k_m",
+     "label": "UD-Q4_K_M",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 35.18,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 23.66,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": null,
+     "kld_table_size_gb": null
+    },
+    {
+     "id": "ud-q4_k_xl",
+     "label": "UD-Q4_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "size_gb": 36.24,
+     "format": "gguf",
+     "kld": 0.0375,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 93.2%, accuracy 95.0 (-0.3) vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on). Pick for 32 GB and Macs. File name pattern: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf (file 2 = engram).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 24.72,
+     "engram_gb": 11.52,
+     "engram_bundled": true,
+     "top1_pct": 93.2,
+     "kld_table_size_gb": 21.6
+    },
+    {
+     "id": "ud-q5_k_xl",
+     "label": "UD-Q5_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 43.2,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 27.84,
+     "engram_gb": 15.36,
+     "engram_bundled": true,
+     "top1_pct": null,
+     "kld_table_size_gb": null
+    },
+    {
+     "id": "ud-q6_k_xl",
+     "label": "UD-Q6_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 52.21,
+     "format": "gguf",
+     "kld": 0.0247,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 94.52%, accuracy 94.9 vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 30.45,
+     "engram_gb": 21.76,
+     "engram_bundled": true,
+     "top1_pct": 94.52,
+     "kld_table_size_gb": null
+    },
+    {
+     "id": "ud-q8_k_xl",
+     "label": "UD-Q8_K_XL",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 62.29,
+     "format": "gguf",
+     "kld": 0.0171,
+     "quality_note": "Unsloth's own eval (11 sets): top-1 agreement vs BF16 95.49%, accuracy 94.8 vs BF16 95.3 (GSM8K+MATH-500+CRUXEval-O+MMLU-Pro, 300q x4, thinking on).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 40.53,
+     "engram_gb": 21.76,
+     "engram_bundled": true,
+     "top1_pct": 95.49,
+     "kld_table_size_gb": null
+    },
+    {
+     "id": "ggml-org-q2_k",
+     "label": "Q2_K",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 27.86,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Re-laid out 4 Dec: 3-part split, no MTP inside (separate MTP sidecars BF16 3.76 / Q8_0 2.01 / Q4_0 1.07 GB); engram IQ4_NL 11.52.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 16.35,
+     "engram_gb": 11.52,
+     "engram_bundled": true
+    },
+    {
+     "id": "ggml-org-q4_k_m",
+     "label": "Q4_K_M",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 32.9,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "No MTP inside; MTP sidecar needed for speculative decoding.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [],
+     "size_ex_engram_gb": 21.38,
+     "engram_gb": 11.52,
+     "engram_bundled": true
+    },
+    {
+     "id": "ggml-org-q8_0",
+     "label": "Q8_0",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 49,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [],
+     "size_ex_engram_gb": 37.48,
+     "engram_gb": 11.52,
+     "engram_bundled": true
+    },
+    {
+     "id": "ggml-org-old-q4_k_m",
+     "label": "Q4_K_M",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF-old",
+     "file": null,
+     "size_gb": 36.01,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Older ggml-org layout; the 36.0 GB Q4_K_M quoted in the HF launch blog is this repo.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "ggml-org-old-q6_k",
+     "label": "Q6_K",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF-old",
+     "file": null,
+     "size_gb": 51.01,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Older ggml-org layout; the 36.0 GB Q4_K_M quoted in the HF launch blog is this repo.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "ggml-org-old-q8_0",
+     "label": "Q8_0",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF-old",
+     "file": null,
+     "size_gb": 59.4,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Older ggml-org layout; the 36.0 GB Q4_K_M quoted in the HF launch blog is this repo.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "ggml-org-old-bf16",
+     "label": "BF16",
+     "maker": "ggml-org",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF-old",
+     "file": null,
+     "size_gb": 111.09,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Older ggml-org layout; the 36.0 GB Q4_K_M quoted in the HF launch blog is this repo.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "bartowski-iq4_xs",
+     "label": "IQ4_XS",
+     "maker": "bartowski",
+     "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 32.23,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Single files, MTP included.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 20.7,
+     "engram_gb": 11.52,
+     "engram_bundled": true
+    },
+    {
+     "id": "bartowski-q4_k_m",
+     "label": "Q4_K_M",
+     "maker": "bartowski",
+     "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 37.31,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Single files, MTP included.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 23.22,
+     "engram_gb": 14.08,
+     "engram_bundled": true
+    },
+    {
+     "id": "bartowski-q2_k",
+     "label": "Q2_K",
+     "maker": "bartowski",
+     "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 26.32,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Single files, MTP included.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF"
+     ],
+     "size_ex_engram_gb": 14.79,
+     "engram_gb": 11.52,
+     "engram_bundled": true
+    },
+    {
+     "id": "bartowski-iq1_m",
+     "label": "IQ1_M",
+     "maker": "bartowski",
+     "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 21.8,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "bartowski-iq2_xs",
+     "label": "IQ2_XS",
+     "maker": "bartowski",
+     "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 23.59,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Size from an owner report (Mac mini M4 Pro 24 GB, Ollama).",
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "bartowski-q8_0",
+     "label": "Q8_0",
+     "maker": "bartowski",
+     "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 60,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "lmstudio-community-q4_k_m",
+     "label": "Q4_K_M",
+     "maker": "lmstudio-community",
+     "repo": "lmstudio-community/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 36.08,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/lmstudio-community/Qwen4-35B-A3B-GGUF",
+      "https://huggingface.co/lmstudio-community/Qwen4-35B-A3B-GGUF/blob/bfb8d610311d828f233e15a756c7e99210ec1bf2/Qwen4-35B-A3B-Q4_K_M.gguf"
+     ],
+     "size_ex_engram_gb": 21.99,
+     "engram_bundled": true,
+     "engram_gb": 14.08
+    },
+    {
+     "id": "lmstudio-community-q6_k",
+     "label": "Q6_K",
+     "maker": "lmstudio-community",
+     "repo": "lmstudio-community/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 51.31,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [],
+     "size_ex_engram_gb": null
+    },
+    {
+     "id": "lmstudio-community-q8_0",
+     "label": "Q8_0",
+     "maker": "lmstudio-community",
+     "repo": "lmstudio-community/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 59.99,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [],
+     "size_ex_engram_gb": null
+    },
+    {
+     "id": "mradermacher-q4_k_m",
+     "label": "Q4_K_M",
+     "maker": "mradermacher",
+     "repo": "mradermacher/Qwen4-35B-A3B-GGUF",
+     "file": null,
+     "size_gb": 36.08,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mradermacher/Qwen4-35B-A3B-GGUF/blob/8e19802d97506ad6d0a77a45d4692db8407562a6/Qwen4-35B-A3B.Q4_K_M.gguf"
+     ],
+     "size_ex_engram_gb": 21.99,
+     "engram_bundled": true,
+     "engram_gb": 14.08
+    },
+    {
+     "id": "ista-gsq-rco-iq2_s",
+     "label": "GSQ-RCO IQ2_S",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     "file": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S.gguf",
+     "size_gb": 13.39,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "ISTA card (SELF-REPORTED, reasoning xhigh): task avg 72.31 vs BF16 75.91 (95.3% recovery), Terminal-Bench 2.1 57.3 (BF16 61.8), DeepSWE 57.5 (BF16 62.8); 2.75 bpw. Card: IQ3_XXS vs IQ3_S 'is noise'. Needs the separate n-gram table file (+21.76 GB Q8_0 or +40.96 GB BF16, in system memory); MTP layer 0.49 GB in every build; mmproj 0.90 GB.",
+     "loop_risk": null,
+     "tag": "SELF-REPORTED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+     ],
+     "size_ex_engram_gb": 11.88,
+     "engram_gb": 21.76,
+     "engram_bundled": false,
+     "bpw": 2.75
+    },
+    {
+     "id": "ista-gsq-rco-q2_k_xl",
+     "label": "GSQ-RCO Q2_K_XL",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     "file": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL.gguf",
+     "size_gb": 14.46,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "ISTA card (SELF-REPORTED, reasoning xhigh): task avg 72.88 vs BF16 75.91 (96.0% recovery), Terminal-Bench 2.1 55.1 (BF16 61.8), DeepSWE 60.2 (BF16 62.8); 3.0 bpw. Card: IQ3_XXS vs IQ3_S 'is noise'. Needs the separate n-gram table file (+21.76 GB Q8_0 or +40.96 GB BF16, in system memory); MTP layer 0.49 GB in every build; mmproj 0.90 GB.",
+     "loop_risk": null,
+     "tag": "SELF-REPORTED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+     ],
+     "size_ex_engram_gb": 12.96,
+     "engram_gb": 21.76,
+     "engram_bundled": false,
+     "bpw": 3
+    },
+    {
+     "id": "ista-gsq-rco-iq3_xxs",
+     "label": "GSQ-RCO IQ3_XXS",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf",
+     "size_gb": 15.54,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "ISTA card (SELF-REPORTED, reasoning xhigh): task avg 76.08 vs BF16 75.91 (100.2% recovery), Terminal-Bench 2.1 62.9 (BF16 61.8), DeepSWE 63.7 (BF16 62.8); 3.25 bpw. Card: IQ3_XXS vs IQ3_S 'is noise'. Needs the separate n-gram table file (+21.76 GB Q8_0 or +40.96 GB BF16, in system memory); MTP layer 0.49 GB in every build; mmproj 0.90 GB.",
+     "loop_risk": null,
+     "tag": "SELF-REPORTED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+     ],
+     "size_ex_engram_gb": 14.03,
+     "engram_gb": 21.76,
+     "engram_bundled": false,
+     "bpw": 3.25
+    },
+    {
+     "id": "ista-gsq-rco-iq3_s",
+     "label": "GSQ-RCO IQ3_S",
+     "maker": "ISTA-DASLab",
+     "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S.gguf",
+     "size_gb": 16.61,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "ISTA card (SELF-REPORTED, reasoning xhigh): task avg 74.67 vs BF16 75.91 (98.4% recovery), Terminal-Bench 2.1 59.6 (BF16 61.8), DeepSWE 61.1 (BF16 62.8); 3.5 bpw. Card: IQ3_XXS vs IQ3_S 'is noise'. Needs the separate n-gram table file (+21.76 GB Q8_0 or +40.96 GB BF16, in system memory); MTP layer 0.49 GB in every build; mmproj 0.90 GB.",
+     "loop_risk": null,
+     "tag": "SELF-REPORTED",
+     "sources": [
+      "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+     ],
+     "size_ex_engram_gb": 15.11,
+     "engram_gb": 21.76,
+     "engram_bundled": false,
+     "bpw": 3.5
+    },
+    {
+     "id": "strata-compact",
+     "label": "Strata Compact",
+     "maker": "strata-engine",
+     "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+     "file": null,
+     "size_gb": 11.49,
+     "format": "strata",
+     "kld": null,
+     "quality_note": "2.13 bpw; community thread: output loops 'Hmm'; 'same next word 89%' claim rests on 36 prompts; owners say Strata's own packs are slower than Unsloth GGUFs on the same engine.",
+     "loop_risk": "high",
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "strata-balanced",
+     "label": "Strata Balanced",
+     "maker": "strata-engine",
+     "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+     "file": null,
+     "size_gb": 22.64,
+     "format": "strata",
+     "kld": null,
+     "quality_note": "Four-way RTX PRO 6000 test (owner): BFCL 67.0%, needles 132/135 vs BF16 66.0%/130.",
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "strata-ultra",
+     "label": "Strata Ultra",
+     "maker": "strata-engine",
+     "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+     "file": null,
+     "size_gb": 28.08,
+     "format": "strata",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "REPORTED",
+     "sources": []
+    },
+    {
+     "id": "unsloth-mlx-4bit",
+     "label": "MLX 4-bit (Unsloth dynamic)",
+     "maker": "unsloth",
+     "repo": "unsloth/Qwen4-35B-A3B-MLX-4bit",
+     "file": null,
+     "size_gb": 35.44,
+     "format": "mlx",
+     "kld": 0.0432,
+     "quality_note": "Unsloth eval: top-1 92.80%; text only, no MTP; doc size 34.0 GB, peak 35-36 GB on M5 Max.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit"
+     ]
+    },
+    {
+     "id": "mlx-standard-4bit",
+     "label": "MLX 4-bit (plain mlx_lm.convert -q)",
+     "maker": "mlx_lm.convert",
+     "repo": "mlx_lm.convert",
+     "file": null,
+     "size_gb": 31.3,
+     "format": "mlx",
+     "kld": 0.3356,
+     "quality_note": "Unsloth eval: top-1 only 79.44% (below Unsloth's 1-bit 80.10%); '87% higher KLD' than the dynamic MLX 4-bit.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "mlx-community-3bit",
+     "label": "MLX 3bit",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-3bit",
+     "file": null,
+     "size_gb": 25.22,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-3bit"
+     ]
+    },
+    {
+     "id": "mlx-community-4bit",
+     "label": "MLX 4bit",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-4bit",
+     "file": null,
+     "size_gb": 32.15,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit"
+     ]
+    },
+    {
+     "id": "mlx-community-6bit",
+     "label": "MLX 6bit",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-6bit",
+     "file": null,
+     "size_gb": 46.03,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-6bit"
+     ]
+    },
+    {
+     "id": "mlx-community-3bit-text",
+     "label": "MLX 3bit-text",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-3bit-text",
+     "file": null,
+     "size_gb": 24.32,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-3bit-text"
+     ]
+    },
+    {
+     "id": "mlx-community-4bit-text",
+     "label": "MLX 4bit-text",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-4bit-text",
+     "file": null,
+     "size_gb": 31.26,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text"
+     ]
+    },
+    {
+     "id": "mlx-community-oq3e-mtp",
+     "label": "oMLX oQ3e (MTP)",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+     "file": null,
+     "size_gb": 30.86,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": "oMLX quant with MTP head.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp"
+     ]
+    },
+    {
+     "id": "mlx-community-oq4e-mtp",
+     "label": "oMLX oQ4e (MTP)",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+     "file": null,
+     "size_gb": 35.22,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": "oMLX quant with MTP head.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+     ]
+    },
+    {
+     "id": "mlx-community-oq6e-mtp",
+     "label": "oMLX oQ6e (MTP)",
+     "maker": "mlx-community",
+     "repo": "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+     "file": null,
+     "size_gb": 48.72,
+     "format": "mlx",
+     "kld": null,
+     "quality_note": "oMLX quant with MTP head.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
+     ]
+    },
+    {
+     "id": "qwen-fp8",
+     "label": "FP8",
+     "maker": "Qwen",
+     "repo": "Qwen/Qwen4-35B-A3B-FP8",
+     "file": null,
+     "size_gb": 60.17,
+     "format": "fp8",
+     "kld": null,
+     "quality_note": "Official; vLLM recipe needs 48 GB min VRAM, n-gram table (20.5 GB) in host RAM; four-way test BFCL 66.8%, needles 133/135.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8"
+     ]
+    },
+    {
+     "id": "qwen-bf16",
+     "label": "BF16",
+     "maker": "Qwen",
+     "repo": "Qwen/Qwen4-35B-A3B",
+     "file": null,
+     "size_gb": 113.65,
+     "format": "bf16",
+     "kld": null,
+     "quality_note": "Official safetensors. Four-way test BFCL 66.0%, needles 130/135.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+     ]
+    },
+    {
+     "id": "radixark-nvfp4",
+     "label": "NVFP4",
+     "maker": "RadixArk",
+     "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+     "file": null,
+     "size_gb": 46.88,
+     "format": "nvfp4",
+     "kld": null,
+     "quality_note": "SGLang target; DFlash2 drafter RadixArk/Qwen4-35B-A3B-Dflash2 (0.79 GB).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4"
+     ]
+    },
+    {
+     "id": "local-inference-lab-nvfp4",
+     "label": "NVFP4",
+     "maker": "local-inference-lab",
+     "repo": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
+     "file": null,
+     "size_gb": 34.32,
+     "format": "nvfp4",
+     "kld": null,
+     "quality_note": "Work-in-progress QAD NVFP4 checkpoint (step 3375, MXFP8 lm_head) per the repo's 7 Dec upload; safetensors for vLLM/SGLang-class engines.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4"
+     ]
+    },
+    {
+     "id": "basalt-pack-v0.6",
+     "label": "Basalt NVFP4 pack (0.6.x)",
+     "maker": "jesdga",
+     "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+     "file": null,
+     "size_gb": 46.18,
+     "format": "basalt",
+     "kld": null,
+     "quality_note": "NVFP4 experts, Q6_K/Q8_0 dense, Q8_0 n-gram.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "basalt-pack",
+     "label": "Basalt NVFP4 pack (0.7)",
+     "maker": "jesdga",
+     "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+     "file": null,
+     "size_gb": 34.4,
+     "format": "basalt",
+     "kld": 0.0721,
+     "quality_note": "Author (0.7.0 notes): NVFP4 experts + int8 dense, KLD 0.0721, top-1 93.71% vs BF16. Disputed by owners (\"fast nonsense\" vs KLD defenders).",
+     "loop_risk": null,
+     "tag": "SELF-REPORTED",
+     "sources": [],
+     "top1_pct": 93.71
+    },
+    {
+     "id": "radiance-iq8r",
+     "label": "Radiance IQ8R",
+     "maker": "StillDeadcode",
+     "repo": "StillDeadcode/qwen4-35b-a3b-iq8r-rtn",
+     "file": null,
+     "size_gb": 58.2,
+     "format": "radiance",
+     "kld": null,
+     "quality_note": "Includes DFlash2; for Radiance (AMD).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "ollama-q4_k_m",
+     "label": "Ollama q4_K_M",
+     "maker": "ollama",
+     "repo": "qwen4:q4_K_M",
+     "file": null,
+     "size_gb": 37,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Engram stored as Q5_0 (13,428 MiB); Ollama bundles llama.cpp b12973 (stable v0.40.21).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "ollama-nvfp4",
+     "label": "Ollama nvfp4 (MLX)",
+     "maker": "ollama",
+     "repo": "qwen4:35b-a3b-nvfp4",
+     "file": null,
+     "size_gb": 36,
+     "format": "nvfp4",
+     "kld": null,
+     "quality_note": "MLX runner; refused on 32 GB Macs (#20177).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "ollama-bf16",
+     "label": "Ollama bf16",
+     "maker": "ollama",
+     "repo": "qwen4:bf16",
+     "file": null,
+     "size_gb": 114,
+     "format": "bf16",
+     "kld": null,
+     "quality_note": null,
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    },
+    {
+     "id": "nvidia-nvfp4",
+     "label": "NVFP4 (NVIDIA ModelOpt)",
+     "maker": "nvidia",
+     "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+     "file": null,
+     "size_gb": 46.88,
+     "format": "nvfp4",
+     "kld": null,
+     "engram_gb": 20.48,
+     "engram_bundled": true,
+     "size_ex_engram_gb": 26.4,
+     "quality_note": "NVIDIA Model Optimizer: routed MoE experts NVFP4 (W4A4), the 20.5B-param n-gram table FP8 E4M3, rest BF16; 4 shards = 46,877,949,588 bytes. Shard 1 holds the n-gram table: 128 F8_E4M3 tensors of [1250028, 128] = 20,480,458,752 bytes (read from the safetensors header). Card lists vLLM + SGLang, Blackwell, Linux only. NVIDIA's eval (SELF-REPORTED, GB300): NVFP4 vs BF16 GPQA-D 86.70 vs 86.53, AA-LCR 82.44 vs 82.41, IFBench 52.58 vs 51.90, SciCode 46.27 vs 45.58, Terminal-Bench 2.1 85.67 vs 83.71, MMMU-Pro 73.36 vs 73.66. Apache-2.0.",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": [
+      "https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4",
+      "https://huggingface.co/api/models/nvidia/Qwen4-35B-A3B-NVFP4/tree/main?recursive=1"
+     ]
+    }
+   ],
+   "quality_score": 85,
+   "notes": "~3B active (HF counts 3.8B) plus ~20.5B n-gram/engram table at layer 2 (11.5-41 GB file, read lazily from RAM/SSD, needs no VRAM in llama.cpp). expert_weight_share = routed experts 32.2B of 34.53B weights (ISTA card). Qwen claims (SELF-REPORTED): beats dense Qwen3.8-27B on 10 of 12 benchmarks (DeepSWE 61.8 vs 42.2, Terminal Bench 4.1 21.2 vs 5.6), loses GPQA 86.9 vs 89.2. Native 1M context, no YaRN. Reasoning effort xhigh/high/low/off ('medium' errors). Unsloth picks: 12 GB -> UD-IQ2_XXS, 16 GB -> UD-Q3_K_XL, 24 GB -> UD-IQ4_XS, 32 GB/Macs -> UD-Q4_K_XL. Quant sizes: size_gb = what the repo lists (engram bundled except ISTA); size_ex_engram_gb = fast-memory need. Early signal: hard to quantize (KLD 3-6x Qwen3.6/3.8 at equal bpw per one owner) yet task accuracy holds.",
+   "tag": "CONFIRMED",
+   "sources": [
+    "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+   ],
+   "kv_trained": "nvfp4"
+  },
+  {
+   "id": "qwen3-5-9b",
+   "name": "Qwen3.5-9B",
+   "family": "qwen3.5",
+   "released": "2026-02-27",
+   "arch": "dense",
+   "params_total_b": 9.65,
+   "params_active_b": null,
+   "layers": null,
+   "attention": {
+    "full_attn_layers": 8,
+    "kv_heads": 4,
+    "head_dim": 256,
+    "linear_attn_layers": null,
+    "notes": "Hybrid linear attention; 8 full-attention layers x 4 KV x 256 head dim = 32 KiB/token f16 (OUR-MATH catalog). Total and linear layer counts not stated in the files."
+   },
+   "expert_weight_share": null,
+   "max_ctx": null,
+   "license": "Apache-2.0",
+   "use_cases": [
+    "chat",
+    "coding",
+    "vision"
+   ],
+   "quants": [
+    {
+     "id": "q4_k_m",
+     "label": "Q4_K_M",
+     "maker": null,
+     "repo": null,
+     "file": null,
+     "size_gb": 5.68,
+     "format": "gguf",
+     "kld": null,
+     "quality_note": "Default 8 GB pick; ~45-50K ctx f16, ~100K q8 on 8 GB (OUR-MATH). Maker not stated per file (unsloth GGUF has 2.56M dl30).",
+     "loop_risk": null,
+     "tag": "CONFIRMED",
+     "sources": []
+    }
+   ],
+   "notes": "Not indexed on AA v5; sub-evals TB2.1 0.292, GPQA 0.806, LCR 0.700, MMMU-Pro 0.692. 5.84M HF downloads (30d). Mainline llama.cpp. ~70 tok/s Q4_K_M on an 8 GB 3070 (REPORTED). Native context not stated in the files.",
+   "tag": "CONFIRMED",
+   "sources": [],
+   "quality_score": 45
+  }
+ ],
+ "runs": [
+  {
+   "gpu_ids": [
+    "tesla-v100-32gb",
+    "tesla-v100-32gb",
+    "tesla-v100-32gb",
+    "tesla-v100-32gb",
+    "tesla-v100-32gb",
+    "tesla-v100-32gb",
+    "tesla-v100-32gb",
+    "tesla-v100-32gb"
+   ],
+   "model_id": "deepseek-v4-1-flash",
+   "quant_label": null,
+   "engine": null,
+   "engine_version": null,
+   "backend": "cuda",
+   "ram_gb": null,
+   "ctx": null,
+   "decode_tps": [
+    7,
+    11
+   ],
+   "prefill_tps": null,
+   "source": null,
+   "source_type": "web",
+   "date": null,
+   "collected": null,
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "rtx-5060-ti"
+   ],
+   "model_id": "deepseek-v4-1-flash",
+   "quant_label": null,
+   "engine": null,
+   "engine_version": null,
+   "backend": "cuda",
+   "ram_gb": 64,
+   "ctx": null,
+   "decode_tps": [
+    21,
+    21
+   ],
+   "prefill_tps": null,
+   "source": null,
+   "source_type": "web",
+   "date": null,
+   "collected": "2026-11-27",
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "rtx-5060-ti"
+   ],
+   "model_id": "deepseek-v4-1-flash-1214",
+   "quant_label": "UD-IQ1_S",
+   "engine": "llama.cpp",
+   "engine_version": null,
+   "backend": "cuda",
+   "ram_gb": 128,
+   "ctx": 32000,
+   "decode_tps": [
+    12.2,
+    13.1
+   ],
+   "prefill_tps": [
+    123,
+    123
+   ],
+   "source": "https://www.youtube.com/watch?v=Ozf1kiFERnA",
+   "source_type": "web",
+   "date": "2026-12-15",
+   "collected": "2026-12-15",
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "m5-ultra"
+   ],
+   "model_id": "mistral-5-flash",
+   "quant_label": "MXFP4 (Day-0 GGUF)",
+   "engine": "llama.cpp",
+   "engine_version": "PR #35028 commit 14e7c7a",
+   "backend": "metal",
+   "ram_gb": 512,
+   "ctx": 65536,
+   "decode_tps": [
+    18.61,
+    19.64
+   ],
+   "prefill_tps": 476,
+   "source": "https://www.stevenkramp.de/lab/mistral-5-flash-422b-m5-ultra/",
+   "source_type": "web",
+   "date": "2026-12-18",
+   "collected": "2026-12-19",
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "rtx-3070"
+   ],
+   "model_id": "qwen3-5-9b",
+   "quant_label": "Q4_K_M",
+   "engine": "llama.cpp",
+   "engine_version": null,
+   "backend": "cuda",
+   "ram_gb": 32,
+   "ctx": null,
+   "decode_tps": [
+    70,
+    70
+   ],
+   "prefill_tps": null,
+   "source": "https://www.reddit.com/r/LowEndLocalAI/comments/1y5mbdz/",
+   "source_type": "reddit",
+   "date": "2026-11-25",
+   "collected": "2026-11-27",
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "tesla-v100-32gb"
+   ],
+   "model_id": "qwen4-35b-a3b",
+   "quant_label": "UD-Q4_K_XL",
+   "engine": "Strata",
+   "engine_version": null,
+   "backend": null,
+   "ram_gb": null,
+   "ctx": null,
+   "decode_tps": [
+    170,
+    200
+   ],
+   "prefill_tps": [
+    3900,
+    3900
+   ],
+   "source": "https://www.reddit.com/r/LocalLLaMA/comments/1ydnrbo/",
+   "source_type": "reddit",
+   "date": null,
+   "collected": "2026-12-09",
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "tesla-v100-32gb"
+   ],
+   "model_id": "qwen4-35b-a3b",
+   "quant_label": "FP8/BF16",
+   "engine": "SGLang",
+   "engine_version": null,
+   "backend": null,
+   "ram_gb": null,
+   "ctx": null,
+   "decode_tps": [
+    300,
+    300
+   ],
+   "prefill_tps": null,
+   "source": "https://www.reddit.com/r/LocalLLaMA/comments/1ydebf9/",
+   "source_type": "reddit",
+   "date": null,
+   "collected": "2026-12-09",
+   "tag": "REPORTED"
+  },
+  {
+   "gpu_ids": [
+    "rtx-3060"
+   ],
+   "model_id": "qwen4-35b-a3b",
+   "quant_label": "UD-IQ4_XS",
+   "engine": "llama.cpp",
+   "engine_version": null,
+   "backend": "cuda",
+   "ram_gb": 64,
+   "ctx": 131072,
+   "decode_tps": [
+    59,
+    59
+   ],
+   "prefill_tps": [
+    537,
+    537
+   ],
+   "source": "https://www.reddit.com/r/LocalLLM/comments/1yf3y3p/",
+   "source_type": "reddit",
+   "date": null,
+   "collected": "2026-12-09",
+   "tag": "REPORTED"
+  }
+ ]
+}
