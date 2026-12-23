@@ -19,7 +19,7 @@ CAP=${BR_CAP:-4}; [[ $CAP =~ ^[0-4]$ ]] || CAP=4   # at most 4 workers, lower is
 SANDBOX=${BR_SANDBOX:-$here/worker-sandbox}
 HERDR=${BR_HERDR:-herdr} BD=${BR_BD:-bd}
 export PATH="$PATH:$HOME/.local/bin:$HOME/.bun/bin"
-mkdir -p "$S/briefs" "$S/panes" "$S/wt" "$S/sessions"
+mkdir -p "$S/briefs" "$S/panes" "$S/wt" "$S/sessions" "$S/held"
 
 bd_() { (cd "$BD_REPO" && "$BD" "$@"); }
 no() { echo "bead-run: $bead refused: $*" >&2; return 1; }
@@ -29,6 +29,7 @@ vet() {
   bead=$1
   [[ $bead =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { no "bad id"; return 1; }
   local j m r ok=
+  [ ! -e "$S/held/$bead" ] || { no "held after a failed bd write (see $S/status.log)"; return 1; }
   j=$(bd_ show "$bead" --json 2>/dev/null) && j=$(jq -c '.[0] // .' <<<"$j") || { no "unreadable"; return 1; }
   jq -e '(.labels // []) | index("auto-dispatch")' <<<"$j" >/dev/null || { no "no auto-dispatch label"; return 1; }
   jq -r '[.title, .description, (.labels // [] | join(" ")), (.metadata // {} | tostring)] | join(" ")' <<<"$j" |
@@ -115,14 +116,24 @@ launch() {
 finish() {
   trap - EXIT HUP INT TERM
   [ "$result" = pass ] ||
-    bd_ update "$bead" --status open --remove-label auto-dispatch --add-label dispatch-failed >/dev/null
+    trk update "$bead" --status open --remove-label auto-dispatch --add-label dispatch-failed
   local kept="uncommitted in $S/wt/$bead"
   [ "$result" != pass ] || kept="commit $(git -C "$S/wt/$bead" rev-parse --short HEAD) on branch bead/$bead (not merged)"
-  bd_ comments add "$bead" "bead-run: $result. work: $kept. log $S/$bead.log" >/dev/null
-  [ "$result" != pass ] || bd_ close "$bead" --reason "bead-run: check passed; review $kept" >/dev/null
+  trk comments add "$bead" "bead-run: $result. work: $kept. log $S/$bead.log"
+  [ "$result" != pass ] || trk close "$bead" --reason "bead-run: check passed; review $kept"
   ( flock -w 120 8; rm -f "$S/sessions/$bead.env" "$S/panes/$bead" ) 8>"$S/tick.lock"
   tick
   "$HERDR" pane close "$BR_PANE" >/dev/null 2>&1  # kills this shell too: keep it last
+}
+
+# a tracker write that fails is loud and holds the ticket: bd can no longer say whether it already ran
+trk() {
+  local err
+  err=$(bd_ "$@" 2>&1 >/dev/null) && return
+  : > "$S/held/$bead"
+  echo "bead-run: BD FAILED ($1 $bead): $err -- held; set the ticket by hand, then rm $S/held/$bead" |
+    tee -a "$S/$bead.log" "$S/status.log" >&2
+  return 1
 }
 
 # every jail call goes through here: host dependency mounts and extra pi flags are never inherited
@@ -145,10 +156,12 @@ work() {
   trap finish EXIT
   trap 'result="failed: interrupted"; exit 1' HUP INT TERM
   vet "$bead" || { result="failed: ticket no longer eligible"; exit 1; }
-  bd_ update "$bead" --status in_progress >/dev/null || exit 1
+  trk update "$bead" --status in_progress || exit 1
   local wt=$S/wt/$bead gitdir check task deadline left started fast=0
-  [ -d "$wt" ] || git -C "$repo" worktree add -q -b "bead/$bead" "$wt" HEAD ||
-    git -C "$repo" worktree add -q "$wt" "bead/$bead" || exit 1  # re-opted ticket: keep its branch
+  # no hooks: a relative core.hooksPath would run scripts from the branch a worker committed
+  local co=(git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree add -q)
+  [ -d "$wt" ] || "${co[@]}" -b "bead/$bead" "$wt" HEAD ||
+    "${co[@]}" "$wt" "bead/$bead" || exit 1  # re-opted ticket: keep its branch
   gitdir=$(git -C "$wt" rev-parse --absolute-git-dir) || exit 1
   [ "$(git -C "$wt" symbolic-ref --short HEAD)" = "bead/$bead" ] || exit 1
   check=$(git -C "$repo" show "HEAD:$wf/check.sh") || exit 1   # from the source repo: the worker cannot edit it

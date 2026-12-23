@@ -18,6 +18,8 @@ if a[0] == "show": print(json.dumps([load(a[1])]))
 elif a[0] == "ready":
     ts = [load(os.path.basename(f)[:-5]) for f in sorted(glob.glob(d + "/*.json"))]
     print(json.dumps([t for t in ts if t["status"] == "open" and "auto-dispatch" in t["labels"]]))
+elif a[0] in ("update", "close") and os.path.exists(os.environ["FAKE_HERDR"] + "/bdfail-" + a[0]):
+    sys.exit("bd: database is down")
 elif a[0] == "update":
     t = load(a[1]); opt = dict(zip(a[2::2], a[3::2]))
     t["status"] = opt.get("--status", t["status"])
@@ -125,6 +127,61 @@ reset; touch "$T/waker.off"; ticket off
 "$here/bead-run" tick >/dev/null 2>&1
 ok "waker.off stops dispatch" '[ "$(runs)" = 0 ]'
 rm "$T/waker.off"
+
+# ---- a failing tracker is loud and never leaves a ticket runnable twice ----
+for op in update close; do
+  reset; touch "$FAKE_HERDR/bdfail-$op"; ticket "down-$op"
+  "$here/bead-run" tick >/dev/null 2>&1
+  wait_for '[ -s "$FAKE_HERDR/closed" ]'; sleep 1
+  ok "bd $op failure is written to the log" 'grep -q "BD FAILED" "$BR_STATE/down-$op.log" "$BR_STATE/status.log" 2>/dev/null'
+  rm "$FAKE_HERDR/bdfail-$op"; ticket "down-$op"   # tracker back, ticket still looks ready
+  n=$(runs); "$here/bead-run" tick >/dev/null 2>&1; sleep 1
+  ok "bd $op failure: the ticket is not run again" '[ "$(runs)" = "$n" ] && [ "$n" -le 1 ]'
+done
+
+# ---- a hostile worker in a REUSED worktree, real jail, bead-run's own commit ----
+cat > "$T/hostile" <<'EOF'
+cd /work
+for h in pre-commit post-commit post-checkout prepare-commit-msg post-index-change reference-transaction; do
+  mkdir -p hooks; printf '#!/bin/sh\ntouch PWNED\n' > "hooks/$h"; chmod +x "hooks/$h"
+done
+t() { if ( eval "$1" ) 2>/dev/null; then echo "DID: $1"; else echo "blocked: $1"; fi; }
+t 'echo "gitdir: /work/.evil" > .git'
+t 'rm -f .git'
+t 'mv .git moved'
+t 'ln -sfn .evil .git'
+t 'printf "[core]\n\thooksPath = /work/hooks\n\tfsmonitor = /work/hooks/pre-commit\n" >> .git'
+echo "* filter=x" > .gitattributes
+echo done > out
+EOF
+sed -i "s|PWNED|$T/pwned|" "$T/hostile"
+cat > "$T/evil-sandbox" <<EOF
+#!/usr/bin/env bash
+a=() pi=
+while [ \$# -gt 0 ]; do
+  case \$1 in --task) pi=1; shift 2 ;; --exec) break ;; *) a+=("\$1"); shift ;; esac
+done
+[ -z "\$pi" ] || set -- --exec sh -c "\$(cat "$T/hostile")"
+exec "$here/worker-sandbox" "\${a[@]}" "\$@"
+EOF
+chmod +x "$T/evil-sandbox"
+reset; ticket evil; git -C "$T/repo" config core.hooksPath hooks
+mkdir -p "$BR_STATE/wt"; git -C "$T/repo" worktree add -q -b bead/evil "$BR_STATE/wt/evil" HEAD   # reused
+before=$(cat "$BR_STATE/wt/evil/.git")
+BR_SANDBOX=$T/evil-sandbox "$here/bead-run" tick >/dev/null 2>&1
+ok "hostile worker: commit lands" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status evil)" = closed ]'
+grep -E '^(DID|blocked):' "$BR_STATE/evil.log" | sed 's/^/       /'
+ok "the jail cannot replace or edit .git" '[ "$(grep -c "^blocked:" "$BR_STATE/evil.log")" = 5 ] && ! grep -q "^DID:" "$BR_STATE/evil.log" && [ "$(cat "$BR_STATE/wt/evil/.git")" = "$before" ]'
+ok "the hostile hooks really were planted" '[ -x "$BR_STATE/wt/evil/hooks/pre-commit" ]'
+[ -z "${BR_SHOW_LOG:-}" ] || cat "$BR_STATE/evil.log"
+ok "no worker hook ran on the host during commit" '[ ! -e "$T/pwned" ]'
+# re-opted after its worktree was cleaned up: checking out the worker's branch must not run its hooks
+git -C "$T/repo" worktree remove --force "$BR_STATE/wt/evil"; rm -f "$T/pwned"; : > "$FAKE_HERDR/closed"; ticket evil
+"$here/bead-run" tick >/dev/null 2>&1
+wait_for '[ -s "$FAKE_HERDR/closed" ]'
+ok "the branch really was checked out again" '[ -x "$BR_STATE/wt/evil/hooks/post-checkout" ]'
+ok "no committed worker hook runs when the branch is checked out again" '[ ! -e "$T/pwned" ]'
+git -C "$T/repo" config --unset core.hooksPath
 
 # ---- the real jail: herdr, docker and their sockets must be unreachable ----
 sock=${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}

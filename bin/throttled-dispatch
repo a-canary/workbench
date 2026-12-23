@@ -208,6 +208,9 @@ paused=0
 if [ -f "$PAUSED_FILE" ] && [ -s "$PAUSED_FILE" ]; then paused=1; fi
 
 # ---------- helpers ----------
+# both guards cover values read from agent- or file-written records before they reach a path or `eval`
+ok_id() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+shell_safe() { [[ $1 =~ ^[A-Za-z0-9._/@+:=,-]+$ ]]; }
 rw_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1; }   # rewake-record field reader (no sourcing: agent-written file)
 bd_comment() { # bead text
   [ "$DRY_RUN" = 1 ] && { echo "[dry-run] bd comments add $1"; return 0; }
@@ -237,7 +240,7 @@ kill_session() { # sid kind
   local sid=$1 kind=$2
   [ "$DRY_RUN" = 1 ] && { echo "[dry-run] kill $kind $sid"; return 0; }
   if [ "$kind" = paseo ]; then
-    timeout 10 "$PASEO" stop "$sid" >/dev/null 2>&1 || true
+    timeout 10 "$PASEO" stop "$sid" >/dev/null 2>&1 || { echo "throttled-dispatch: WARN paseo stop $sid failed; keeping it tracked" >&2; return 1; }
     timeout 10 "$PASEO" delete "$sid" >/dev/null 2>&1 || true
   else
     local pid=${sid#pid:}
@@ -256,12 +259,16 @@ requeue_bead() { # line
   [ "$DRY_RUN" = 1 ] && { echo "[dry-run] requeue $1"; return 0; }
   printf '%s\n' "$1" >> "$STATE_DIR/requeue.txt"
 }
-paseo_status() { # sid -> status or empty when gone
-  timeout 10 "$PASEO" ls --json 2>/dev/null | "$JQ" -r --arg s "$1" '.[] | select(.id == $s) | .status' 2>/dev/null | head -1
+paseo_status() { # sid -> status, empty when gone, "unknown" when paseo did not answer
+  local out st
+  out=$(timeout 10 "$PASEO" ls --json 2>/dev/null) && [ -n "$out" ] &&
+    st=$(printf '%s' "$out" | "$JQ" -r --arg s "$1" '.[] | select(.id == $s) | .status' 2>/dev/null) || { echo unknown; return; }
+  printf '%s\n' "$st" | head -1
 }
-paseo_updated_epoch() { # sid -> epoch of UpdatedAt (0 if unknown)
-  local u
-  u=$(timeout 10 "$PASEO" inspect "$1" --json 2>/dev/null | "$JQ" -r '.UpdatedAt // empty' 2>/dev/null)
+paseo_updated_epoch() { # sid -> epoch of UpdatedAt (0 if unset, "unknown" when inspect failed)
+  local out u
+  out=$(timeout 10 "$PASEO" inspect "$1" --json 2>/dev/null) && [ -n "$out" ] &&
+    u=$(printf '%s' "$out" | "$JQ" -r '.UpdatedAt // empty' 2>/dev/null) || { echo unknown; return; }
   if [ -n "$u" ]; then date -u -d "$u" +%s 2>/dev/null || echo 0; else echo 0; fi
 }
 
@@ -295,7 +302,7 @@ noticed=0; killed=0; reaped=0; requeued=0; stalled=0; skipped_inflight=0; finish
 for rf in "$STATE_DIR"/rewake/*.txt; do
   [ -e "$rf" ] || continue
   rb=$(rw_get "$rf" bead)
-  if [ -z "$rb" ]; then rm -f "$rf"; continue; fi
+  if ! ok_id "$rb"; then echo "throttled-dispatch: WARN dropping rewake record with bad bead id: $rf" >&2; rm -f "$rf"; continue; fi
   rsid=$(rw_get "$rf" sid); rkind=$(rw_get "$rf" kind)
   rpid=$(rw_get "$rf" waitpid); rfile=$(rw_get "$rf" waitfile)
   rsince=$(rw_get "$rf" since); rbrief=$(rw_get "$rf" brief)
@@ -311,7 +318,9 @@ for rf in "$STATE_DIR"/rewake/*.txt; do
   [ -n "$rdone" ] || continue
   ralive=0
   if [ "$rkind" = paseo ] && [ -n "$rsid" ]; then
-    rps=$(paseo_status "$rsid"); { [ -n "$rps" ] && [ "$rps" != gone ]; } && ralive=1
+    rps=$(paseo_status "$rsid")
+    [ "$rps" != unknown ] || continue  # no answer: neither wake nor requeue, try next tick
+    { [ -n "$rps" ] && [ "$rps" != gone ]; } && ralive=1
   elif [ -n "$rsid" ]; then
     rp=${rsid#pid:}; kill -0 "$rp" 2>/dev/null && ralive=1
   fi
@@ -344,8 +353,13 @@ for sf in "$STATE_DIR"/sessions/*.env; do
   if [ "$kind" = paseo ]; then
     observable=1
     pstatus=$(paseo_status "$sid")
+    if [ "$pstatus" = unknown ]; then
+      echo "throttled-dispatch: WARN paseo ls failed; leaving $bead as is" >&2; continue
+    fi
     if [ -z "$pstatus" ] || [ "$pstatus" = gone ]; then alive=0; fi
     updated=$(paseo_updated_epoch "$sid")
+    # activity unknown is not idle: no stall or reap, the lifetime cap still applies
+    if [ "$updated" = unknown ]; then updated=$NOW_E; observable=0; fi
     [ "$updated" = 0 ] && updated=$start
   elif [ -n "$caller" ]; then
     observable=1
@@ -391,7 +405,7 @@ $lm"
 $lm"
     else bd_comment "$bead" "throttled-dispatch: reaped idle session after ${idle_s}s (killed without handoff flag)."
     fi
-    kill_session "$sid" "$kind"
+    kill_session "$sid" "$kind" || continue
     reaped=$((reaped+1))
     if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
       bd_comment "$bead" "throttled-dispatch: reaped while halted-waiting; requeue deferred to re-wake."
@@ -407,7 +421,7 @@ $lm"
     lm=$(last_message "$sid" "$kind")
     if [ -n "$lm" ]; then bd_comment "$bead" "throttled-dispatch: last message before stall:
 $lm"; fi
-    kill_session "$sid" "$kind"
+    kill_session "$sid" "$kind" || continue
     stalled=$((stalled+1)); killed=$((killed+1))
     if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
       bd_comment "$bead" "throttled-dispatch: stall-killed while halted-waiting; requeue deferred to re-wake."
@@ -437,7 +451,7 @@ $lm"
       else
         bd_comment "$bead" "throttled-dispatch: killed at ${age_min} min (lifetime cap) — killed without handoff."
       fi
-      kill_session "$sid" "$kind"
+      kill_session "$sid" "$kind" || continue
       killed=$((killed+1))
       if [ -f "$STATE_DIR/rewake/$bead.txt" ]; then
         bd_comment "$bead" "throttled-dispatch: lifetime-killed while halted-waiting; requeue deferred to re-wake."
@@ -474,7 +488,10 @@ else
       brief=${next_line#*|}
       att=$(attempts_get "$bead")
       consume=0
-      if [ -e "$STATE_DIR/sessions/$bead.env" ]; then
+      if ! ok_id "$bead" || ! shell_safe "$brief"; then
+        echo "throttled-dispatch: WARN unsafe bead id or brief path, dropping: $next_line" >&2
+        consume=1
+      elif [ -e "$STATE_DIR/sessions/$bead.env" ]; then
         consume=1  # already running: never double-claim
       elif looks_like_trading "$bead" "$brief"; then
         echo "throttled-dispatch: skipping trading-looking queue line $bead (hard rule: trading never touched)" >&2

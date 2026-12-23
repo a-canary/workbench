@@ -339,6 +339,51 @@ check "T19 queue fully drained" bash -c '! grep -q "repos-j" "$T/queue.txt"'
 check "T19 sessions tracked" bash -c '[ "$(ls "$T/state/sessions" | grep -c "\.env")" -ge 10 ]'
 kill "$SIM_PID" 2>/dev/null || true
 
+# T20: queue values never reach the shell (a brief name is data, not code)
+setup
+export MARK="$T/pwned"   # a file name cannot hold "/", so the payload names its target by variable
+printf 'x\n' > "$T/briefs/a;touch\${IFS}\$MARK"
+printf 'repos-aaa|%s/briefs/a;touch${IFS}$MARK\n' "$T" > "$T/queue.txt"
+run_dispatch --dispatch-cmd "echo {brief} >/dev/null; echo sid=pid:$$"
+check "T20 a hostile brief name executes nothing" bash -c '[ ! -e "$T/pwned" ]'
+check "T20 the hostile line is dropped, not retried" bash -c '! grep -q repos-aaa "$T/queue.txt" && [ ! -e "$T/state/sessions/repos-aaa.env" ]'
+# T21: an agent-written rewake record cannot walk out of the sessions dir
+setup
+: > "$T/queue.txt"; mkdir -p "$T/state/rewake"; : > "$T/state/victim.env"; : > "$T/done"
+printf 'bead=../victim\nsid=pid:999999999\nkind=pid\nwaitfile=%s/done\nsince=1\nbrief=b\n' "$T" > "$T/state/rewake/x.txt"
+run_dispatch
+check "T21 path traversal in a rewake bead id is refused" test -e "$T/state/victim.env"
+
+# T22: a paseo that fails to answer says nothing about the session: keep it, no second copy
+setup
+: > "$T/queue.txt"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/paseo"
+session repos-aaa agent-z paseo "$(( $(cat "$T/now") - 30*60 ))"
+run_dispatch
+check "T22 session kept when paseo ls fails" test -e "$T/state/sessions/repos-aaa.env"
+check "T22 not requeued" bash -c '! grep -q repos-aaa "$T/state/requeue.txt" 2>/dev/null'
+mkdir -p "$T/state/rewake"; : > "$T/done"
+printf 'bead=repos-aaa\nsid=agent-z\nkind=paseo\nwaitfile=%s/done\nsince=1\nbrief=b\n' "$T" > "$T/state/rewake/repos-aaa.txt"
+run_dispatch
+check "T22 re-wake deferred, not requeued" bash -c '[ -e "$T/state/rewake/repos-aaa.txt" ] && ! grep -q repos-aaa "$T/state/requeue.txt" 2>/dev/null'
+# T23: ls works but inspect fails: unknown activity is not idleness
+setup
+: > "$T/queue.txt"
+paseo_agent agent-w running "$(iso_at "$(cat "$T/now")")"
+sed -i 's/^  inspect) /  inspect) exit 1;; unused) /' "$T/bin/paseo"
+session repos-aaa agent-w paseo "$(( $(cat "$T/now") - 30*60 ))"
+run_dispatch
+check "T23 a failed inspect never kills the session" bash -c '[ -e "$T/state/sessions/repos-aaa.env" ] && ! grep -q "^stop" "$T/paseo-actions.log"'
+
+# T24: a stop that fails leaves the session running, so no second copy
+setup
+: > "$T/queue.txt"
+paseo_agent agent-v running "$(iso_at "$(( $(cat "$T/now") - 3*3600 ))")"
+sed -i 's/^  stop|delete|send) /  stop) exit 1;; delete|send) /' "$T/bin/paseo"
+session repos-aaa agent-v paseo "$(( $(cat "$T/now") - 3*3600 ))"
+run_dispatch
+check "T24 session kept and not requeued when stop fails" bash -c '[ -e "$T/state/sessions/repos-aaa.env" ] && ! grep -q repos-aaa "$T/state/requeue.txt" 2>/dev/null'
+
 # ---------- summary ----------
 echo
 echo "throttled-dispatch-test: $PASS passed, $FAIL failed"
