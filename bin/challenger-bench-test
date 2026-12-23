@@ -596,6 +596,8 @@ run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_CHUNK=1 >/dev/null 2>&1; rc=$?
 check "SSE bad chunk: exit 0" "$rc" "0"
 check "SSE bad chunk: promote" "$(verdict_field "$td" verdict)" "promote"
 # INT trap: SIGINT during the health wait files a killed verdict and cleans up
+# pgrep matches the bench script itself (child of the run_bench subshell), so the
+# INT lands on the script's trap, not on the subshell waiting for it (defend r21)
 td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEVER_HEALTHY=1 CHALLENGER_HEALTH_TRIES=100000 >/dev/null 2>&1 &
 BENCH_PID=$!
