@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# bead-run — operator-approved ticket dispatcher (repos-4ahvp). Runs OUTSIDE the sandbox (it drives herdr).
+#   bead-run tick               queue opted-in tickets, fill free slots (the timer; also run on worker exit)
+#   bead-run launch BEAD BRIEF  throttled-dispatch --dispatch-cmd: one herdr pane, prints sid=pid:N
+#   bead-run work BEAD          inside that pane: one ticket until its check passes or its time runs out
+#
+# A ticket is dispatched only with ALL of: label auto-dispatch; metadata
+#   repo       absolute path under BR_ROOTS (never llc, trading or vault)
+#   workflow   folder relative to repo, with CONTEXT.md and check.sh committed at HEAD
+#   model      v100/<id> (local) or ollama-cloud/<id>
+#   budget_min 1..75 (below throttled-dispatch's 80/90 min notice/kill)
+# pi only ever runs through worker-sandbox; there is no unsandboxed fallback.
+set -uo pipefail
+self=$(readlink -f "$0") here=$(dirname "$(readlink -f "$0")")
+S=${BR_STATE:-$HOME/vault/director/state/bead-run}
+BD_REPO=${BR_BD_REPO:-$HOME/repos}
+ROOTS=${BR_ROOTS:-/mnt/fast/studios/workbench:/mnt/fast/studios/ml-rnd:/mnt/fast/studios/ndivisible}
+CAP=${BR_CAP:-4}; [[ $CAP =~ ^[0-4]$ ]] || CAP=4   # at most 4 workers, lower is allowed
+SANDBOX=${BR_SANDBOX:-$here/worker-sandbox}
+HERDR=${BR_HERDR:-herdr} BD=${BR_BD:-bd}
+export PATH="$PATH:$HOME/.local/bin:$HOME/.bun/bin"
+mkdir -p "$S/briefs" "$S/panes" "$S/wt" "$S/sessions"
+
+bd_() { (cd "$BD_REPO" && "$BD" "$@"); }
+no() { echo "bead-run: $bead refused: $*" >&2; return 1; }
+
+# vet BEAD: sets title desc repo wf lane model budget from the ticket, or refuses. Never trusts the queue.
+vet() {
+  bead=$1
+  [[ $bead =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { no "bad id"; return 1; }
+  local j m r ok=
+  j=$(bd_ show "$bead" --json 2>/dev/null) && j=$(jq -c '.[0] // .' <<<"$j") || { no "unreadable"; return 1; }
+  jq -e '(.labels // []) | index("auto-dispatch")' <<<"$j" >/dev/null || { no "no auto-dispatch label"; return 1; }
+  jq -r '[.title, .description, (.labels // [] | join(" ")), (.metadata // {} | tostring)] | join(" ")' <<<"$j" |
+    grep -qiE 'llc|trad|portfolio' && { no "mentions llc or trading"; return 1; }
+  title=$(jq -r .title <<<"$j") desc=$(jq -r '.description // ""' <<<"$j")
+  repo=$(jq -r '.metadata.repo // ""' <<<"$j") wf=$(jq -r '.metadata.workflow // ""' <<<"$j")
+  m=$(jq -r '.metadata.model // ""' <<<"$j") budget=$(jq -r '.metadata.budget_min // ""' <<<"$j")
+  [[ $repo = /* ]] && repo=$(readlink -e -- "$repo") || { no "metadata repo must be an existing absolute path"; return 1; }
+  local roots
+  IFS=: read -ra roots <<<"$ROOTS"
+  for r in "${roots[@]}"; do r=$(readlink -e -- "$r") && [[ $repo/ = "$r"/* ]] && ok=1; done
+  [ -n "$ok" ] || { no "repo $repo is outside BR_ROOTS"; return 1; }
+  [[ ${repo,,} =~ llc|trad|vault|/\. ]] && { no "forbidden repo path"; return 1; }
+  [[ $wf =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && $wf != *..* ]] || { no "bad metadata workflow"; return 1; }
+  git -C "$repo" cat-file -e "HEAD:$wf/CONTEXT.md" 2>/dev/null &&
+    git -C "$repo" cat-file -e "HEAD:$wf/check.sh" 2>/dev/null || { no "workflow needs committed CONTEXT.md and check.sh"; return 1; }
+  [[ $m =~ ^(v100|ollama-cloud)/([A-Za-z0-9._:-]+)$ ]] || { no "model must be v100/<id> or ollama-cloud/<id>"; return 1; }
+  model=${BASH_REMATCH[2]}; lane=private; [ "${BASH_REMATCH[1]}" = v100 ] || lane=ollama
+  [[ $budget =~ ^[1-9][0-9]?$ ]] && [ "$budget" -le 75 ] || { no "budget_min must be 1..75"; return 1; }
+}
+
+# queue.txt is rebuilt from the tracker every tick, so an edited or withdrawn ticket can never
+# sit at the head and block the queue; requeue.txt (crashed workers) is pruned the same way
+fill() {
+  local id ids line
+  : > "$S/queue.txt"
+  if [ -f "$S/requeue.txt" ]; then
+    while read -r line; do vet "${line%%|*}" && echo "$line"; done < "$S/requeue.txt" > "$S/requeue.tmp"
+    mv "$S/requeue.tmp" "$S/requeue.txt"
+  fi
+  ids=$(bd_ ready --label auto-dispatch --limit 0 --json 2>/dev/null | jq -r '.[].id' 2>/dev/null)
+  for id in $ids; do
+    [ -e "$S/sessions/$id.env" ] && continue
+    grep -qF "$id|" "$S/requeue.txt" 2>/dev/null && continue
+    vet "$id" || continue
+    printf '%s\n' "$title" > "$S/briefs/$id.md"
+    echo "$id|$S/briefs/$id.md" >> "$S/queue.txt"
+  done
+}
+
+# a crashed worker (SIGKILL, host restart) cannot close its own pane
+reap_panes() {
+  local f pid pane
+  for f in "$S"/panes/*; do
+    [ -f "$f" ] || continue
+    read -r pid pane < "$f"
+    kill -0 "$pid" 2>/dev/null && continue
+    "$HERDR" pane close "$pane" >/dev/null 2>&1; rm -f "$f"
+  done
+}
+
+tick() {
+  exec 8>"$S/tick.lock"
+  flock -w 120 8 || { echo "bead-run: tick lock busy" >&2; return 1; }
+  reap_panes; fill
+  local q; q=$(printf '%q' "$self")
+  for _ in 1 2 3 4; do  # the dispatcher starts at most one per call
+    TD_BD="$BD" "$here/throttled-dispatch" --state-dir "$S" --queue "$S/queue.txt" --status-file "$S/status.log" \
+      --bd-repo "$BD_REPO" --cap "$CAP" --count-sessions --dispatch-cmd "bash $q launch {bead} {brief}"
+  done
+  exec 8>&-
+}
+
+launch() {
+  exec 8>&- 9>&-  # never hand the tick/dispatcher locks to anything long-lived
+  bead=$1
+  local pane cmd v
+  vet "$bead" || return 1
+  pane=$("$HERDR" tab create --label "w:$bead" --cwd "$repo" --no-focus ${BR_WORKSPACE:+--workspace "$BR_WORKSPACE"} |
+    jq -r '.result.root_pane.pane_id // empty')
+  [ -n "$pane" ] || { echo "bead-run: herdr gave no pane" >&2; return 1; }
+  rm -f "$S/panes/$bead"
+  cmd="env"
+  for v in BR_STATE="$S" BR_BD_REPO="$BD_REPO" BR_ROOTS="$ROOTS" BR_CAP="$CAP" BR_SANDBOX="$SANDBOX" \
+    BR_HERDR="$HERDR" BR_BD="$BD" BR_PANE="$pane" PATH="$PATH"; do cmd+=" $(printf '%q' "$v")"; done
+  "$HERDR" pane run "$pane" "$cmd bash $(printf '%q' "$self") work $bead" >/dev/null
+  for _ in $(seq 100); do [ -s "$S/panes/$bead" ] && break; sleep 0.1; done
+  if [ ! -s "$S/panes/$bead" ]; then "$HERDR" pane close "$pane" >/dev/null 2>&1; return 1; fi
+  read -r v _ < "$S/panes/$bead"
+  echo "sid=pid:$v"
+}
+
+# on every exit: opt the ticket out unless it passed, free the slot, start the next one, close the pane
+finish() {
+  trap - EXIT HUP INT TERM
+  [ "$result" = pass ] ||
+    bd_ update "$bead" --status open --remove-label auto-dispatch --add-label dispatch-failed >/dev/null
+  local kept="uncommitted in $S/wt/$bead"
+  [ "$result" != pass ] || kept="commit $(git -C "$S/wt/$bead" rev-parse --short HEAD) on branch bead/$bead (not merged)"
+  bd_ comments add "$bead" "bead-run: $result. work: $kept. log $S/$bead.log" >/dev/null
+  [ "$result" != pass ] || bd_ close "$bead" --reason "bead-run: check passed; review $kept" >/dev/null
+  ( flock -w 120 8; rm -f "$S/sessions/$bead.env" "$S/panes/$bead" ) 8>"$S/tick.lock"
+  tick
+  "$HERDR" pane close "$BR_PANE" >/dev/null 2>&1  # kills this shell too: keep it last
+}
+
+# every jail call goes through here: host dependency mounts and extra pi flags are never inherited
+jail() { env -u WORKER_DEPS -u WORKER_VENV -u PI_EXTRA_FLAGS WORKER_PRIVATE_MODEL="$model" \
+  WORKER_OLLAMA_MODEL="$model" "$SANDBOX" --worktree "$S/wt/$bead" --lane "$lane" "$@" </dev/null; }  # no pane tty in the jail
+
+# commit a passing worker's tree on bead/<id> (never merged here). Host git must run nothing the worker wrote:
+# a nested .git would bring its own config, and a relative core.hooksPath would point into the tree.
+save() {
+  local nested g
+  nested=$(find "$wt" -mindepth 2 -name .git -print -quit) && [ -z "$nested" ] ||
+    { echo "bead-run: not committing, nested .git or unreadable dir: $nested"; return 1; }
+  g=(git --git-dir="$gitdir" --work-tree="$wt" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false)
+  "${g[@]}" add -A && "${g[@]}" commit -q --no-verify --allow-empty -m "bead-run: $bead $title"
+}
+
+work() {
+  bead=$1 result="failed: could not start"
+  echo "$$ ${BR_PANE:?bead-run work runs only in a launched pane}" > "$S/panes/$bead"
+  trap finish EXIT
+  trap 'result="failed: interrupted"; exit 1' HUP INT TERM
+  vet "$bead" || { result="failed: ticket no longer eligible"; exit 1; }
+  bd_ update "$bead" --status in_progress >/dev/null || exit 1
+  local wt=$S/wt/$bead gitdir check task deadline left started fast=0
+  [ -d "$wt" ] || git -C "$repo" worktree add -q -b "bead/$bead" "$wt" HEAD ||
+    git -C "$repo" worktree add -q "$wt" "bead/$bead" || exit 1  # re-opted ticket: keep its branch
+  gitdir=$(git -C "$wt" rev-parse --absolute-git-dir) || exit 1
+  [ "$(git -C "$wt" symbolic-ref --short HEAD)" = "bead/$bead" ] || exit 1
+  check=$(git -C "$repo" show "HEAD:$wf/check.sh") || exit 1   # from the source repo: the worker cannot edit it
+  task=$S/briefs/$bead.task
+  { git -C "$repo" show "HEAD:$wf/CONTEXT.md"; printf '\n# Ticket %s: %s\n%s\n' "$bead" "$title" "$desc"
+    printf '\nYou are done when this check passes, run from the repo root:\n%s\n' "$check"; } > "$task"
+  deadline=$(($(date +%s) + budget * 60))
+  while left=$((deadline - $(date +%s))); [ "$left" -gt 0 ]; do
+    started=$(date +%s)
+    echo "bead-run: $bead session, ${left}s left"
+    jail --task "$task" --timeout "$left" 2>&1 | tee -a "$S/$bead.log"
+    left=$((deadline - $(date +%s))); [ "$left" -gt 0 ] || left=30
+    if jail --timeout "$left" --exec sh -c "$check" 2>&1 | tee -a "$S/$bead.log"; then
+      save 2>&1 | tee -a "$S/$bead.log" && { result=pass; exit 0; }
+      result="failed: check passed but the commit failed"; exit 1
+    fi
+    # a session that dies at once (lane down, sandbox broken) must not spin
+    if [ $(($(date +%s) - started)) -lt 20 ]; then fast=$((fast + 1)); else fast=0; fi
+    [ "$fast" -lt 3 ] || { result="failed: 3 sessions ended within 20s"; exit 1; }
+    sleep 5
+  done
+  result="failed: time cap ${budget} min"; exit 1
+}
+
+case ${1:-} in
+  tick) tick ;;
+  launch) launch "$2" ;;
+  work) work "$2" ;;
+  *) echo "usage: bead-run tick|launch BEAD BRIEF|work BEAD" >&2; exit 2 ;;
+esac

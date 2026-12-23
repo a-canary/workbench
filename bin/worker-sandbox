@@ -218,6 +218,14 @@ for b in pi node bun; do
   p=$(command -v "$b" 2>/dev/null) || continue
   case $p in /usr/*) path=$path:${p%/*}; continue ;; esac  # already bound; just needs PATH
   rp=$(readlink -f "$p"); case $rp in /usr/*) continue ;; esac
+  # managed pi (pi 1.7, 2026-12-02): the launcher reads ../install/current-version and runs node from
+  # $HOME/.local/share/pi-node; binding the launcher alone fails "Could not read managed Pi version" (repos-ut4gf)
+  if [ "$b" = pi ] && [ -f "${rp%/bin/*}/install/current-version" ]; then
+    pa=${rp%/bin/*} pn=${XDG_DATA_HOME:-$HOME/.local/share}/pi-node
+    args+=(--ro-bind "$pa/bin" /opt/pi-agent/bin --ro-bind "$pa/install" /opt/pi-agent/install); path=/opt/pi-agent/bin:$path
+    [ -d "$pn" ] && args+=(--ro-bind "$pn" /home/worker/.local/share/pi-node)
+    continue
+  fi
   args+=(--ro-bind "$rp" "/opt/$b/$b"); path=/opt/$b:$path
   # ...and at its host path under the jail home, for a Test written as ~/.bun/bin/bun (aw3-29p)
   case $p in "$HOME"/*) args+=(--ro-bind "$rp" "/home/worker/${p#"$HOME"/}") ;; esac
