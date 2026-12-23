@@ -189,8 +189,12 @@ def main():
         except Exception as e:
             failed.append(mid)
             scan_log(f"HF fetch failed for {mid}: {e}")
-        params = m.get("safetensors", {}) or {}  # noqa: E501 (size handled below)
-        total_p = sum((v or {}).get("parameters", 0) for v in params.values() if isinstance(v, dict))
+        st = m.get("safetensors", {}) or {}  # HF shape: {"parameters": {dtype: n}, "total": n}
+        if isinstance(st.get("total"), (int, float)):
+            total_p = st["total"]
+        else:  # no total: sum the per-dtype parameter counts
+            total_p = sum(v for v in (st.get("parameters") or {}).values()
+                          if isinstance(v, (int, float)))
         rows.append({"id": mid, "created": m.get("createdAt"), "downloads": m.get("downloads"),
                      "likes": m.get("likes"), "params_b": round(total_p / 1e9, 1) if total_p else None,
                      "gguf_files_gb": round(size_gb, 1) if size_gb else None,
