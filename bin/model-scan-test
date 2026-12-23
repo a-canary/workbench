@@ -852,6 +852,63 @@ check("main exhausted before watermark: report states truncated window",
       "truncated: older models between 2026-01-01T00:00:00Z and 2026-03-01T00:00:00Z skipped" in
       open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
 
+# --- defend r19 block 1: params_b from the realistic HF safetensors shape ---
+ms.api_page = lambda url: ([{"id": "org/pb", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "downloads": 1, "likes": 2,
+                             "safetensors": {"parameters": {"BF16": 3000000000, "F32": 1000000000},
+                                              "total": 4000000000}}], None)
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: {"id": "org/pb", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("params_b: safetensors.total wins", "| [org/pb](https://huggingface.co/org/pb) | 2026-03-01 | 4.0 |" in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
+ms.api_page = lambda url: ([{"id": "org/pb2", "createdAt": "2026-03-02T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "downloads": 1, "likes": 2,
+                             "safetensors": {"parameters": {"BF16": 3000000000, "F32": 1000000000}}}], None)
+ms.api = lambda url: {"id": "org/pb2", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))  # re-open the 4-day gate
+ms.main()
+check("params_b: no total -> sum of parameters", "| [org/pb2](https://huggingface.co/org/pb2) | 2026-03-02 | 4.0 |" in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
+
+# --- defend r19 block 2c: empty page stops paging even with a next URL ---
+_ep_calls = {"n": 0}
+def empty_page_api(url):
+    _ep_calls["n"] += 1
+    if _ep_calls["n"] > 5:  # self-limit so a missing stop fails, not hangs
+        return ([], None)
+    return ([], "https://huggingface.co/api/models?cursor=1")
+ms.api_page = empty_page_api
+try:
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+check("collect_models: empty page stops (1 call)", _ep_calls["n"], 1)
+check("collect_models: empty page collects nothing", got, [])
+
+# --- defend r19 block 2d: vl_fetch fetches and writes the dated cache file ---
+# fresh module copy: run_cmd tests stub ms.vl_fetch
+td = tempfile.mkdtemp(); _msf.VL_CACHE = td
+class _FetchResp:
+    def __init__(self, payload): self._payload = payload
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps(self._payload).encode()
+_old_urlopen2 = _msf.urllib.request.urlopen
+_msf.urllib.request.urlopen = lambda req, timeout=30: _FetchResp({"gpus": [{"id": "tesla-v100-32gb"}]})
+try:
+    _fetched = _msf.vl_fetch("gpus")
+finally:
+    _msf.urllib.request.urlopen = _old_urlopen2
+check("vl_fetch: returns fetched data", _fetched, {"gpus": [{"id": "tesla-v100-32gb"}]})
+try:
+    _cached = json.load(open(os.path.join(td, time.strftime("%Y-%m-%d") + "-gpus.json")))
+except Exception:
+    _cached = None
+check("vl_fetch: cache file written", _cached, {"gpus": [{"id": "tesla-v100-32gb"}]})
+
 # --- defend r8 block 3: state/ledger branches that had no test (each was
 #     verified by deleting the branch's line and watching a test go red) -----
 # (a) gate(): a fresh STATE makes main() skip entirely -- no report, no write

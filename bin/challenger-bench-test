@@ -138,6 +138,10 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush(); return
         n = 8; dt = 1.0 / tps if tps > 0 else 0  # one chunk per 1/tps s -> measured rate ~= tps
         for i in range(n):
+            if i == 2 and os.environ.get("FAKE_BAD_CHUNK"):
+                # one malformed SSE chunk mid-stream: the bench must skip it,
+                # not fail the whole prompt (defend r19)
+                self.wfile.write(b"data: {not json\n\n"); self.wfile.flush()
             # FAKE_REASONING: route the thinking tokens to delta.reasoning_content
             # instead of delta.content (reasoning models; defend r5 note)
             key = "reasoning_content" if os.environ.get("FAKE_REASONING") else "content"
@@ -586,6 +590,22 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_MODELS=1 >/dev/null 2>&1; rc=$?
 check "alias check: bad JSON exit 4" "$rc" "4"
 check "alias check: distinct reason" "$(verdict_field "$td" reason)" "model list check failed: not json at all"
+# malformed SSE chunk mid-stream: skipped, prompt still measures -> promote
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_CHUNK=1 >/dev/null 2>&1; rc=$?
+check "SSE bad chunk: exit 0" "$rc" "0"
+check "SSE bad chunk: promote" "$(verdict_field "$td" verdict)" "promote"
+# INT trap: SIGINT during the health wait files a killed verdict and cleans up
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEVER_HEALTHY=1 CHALLENGER_HEALTH_TRIES=100000 >/dev/null 2>&1 &
+BENCH_PID=$!
+sleep 1; BP=$(pgrep -f "bash $BENCH -- alpha-mod" | head -1); kill -INT "$BP" 2>/dev/null; wait "$BENCH_PID"; rc=$?
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"; SLUG=$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)
+if [ -d "$td/models/$SLUG" ]; then DL_LEFT=present; else DL_LEFT=gone; fi
+check "INT trap: exit 143" "$rc" "143"
+check "INT trap: killed verdict" "$(verdict_field "$td" reason)" "killed: INT"
+check "INT trap: download dir removed" "$DL_LEFT" "gone"
+
 # /v1/models returns 500: curl -f fails and -sS must surface the error text
 td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_MODELS_500=1 >/dev/null 2>&1; rc=$?
