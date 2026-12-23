@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""model-scan -- workbench inference-optimization model discovery (owner: workbench studio).
+
+Every 4 days, find new HuggingFace text-generation models worth benching for workbench.
+Envelope: ai-trainer-box PG500 = V100 32GB VRAM (sm70) + 64GB RAM + 80GB NVMe.
+Filters: GGUF repos (llama.cpp-runnable), file <= 60GB (NVMe), text-generation pipeline.
+Writes a markdown report; it never serves the model itself. What to run and how is
+the studio's decision: in vramladder mode the planner hands it a candidate and
+it benches that one file on the bench-only port, spending its budget of
+~1-2 low-priority GPU slots per day.
+
+Cron: daily 05:00; skips unless >= 4 days since last scan (state in ~/.local/state/model-scan/).
+
+`model-scan vramladder [--dry-run|--collect]` is the nightly challenger loop (owner
+request 2026-12-21): read the vramladder V100-32GB/64GB/agent ladder, bench new or
+moved-up models through the gpu-jobs queue within an 8-GPU-hour nightly budget, and
+file one promote|note verdict per challenger. The ladder view is JS-rendered, so the
+site's own JSON data endpoints are read instead. GPU work goes ONLY through the
+gpu-jobs queue; a promote verdict is filed here and never switches the serving
+champion -- that stays the operator's RUNBOOK model swap (workbench/inference/RUNBOOK.md).
+"""
+import json, math, os, re, shlex, subprocess, sys, time, urllib.request, urllib.parse
+from datetime import datetime, timezone
+
+ROOT = os.path.expanduser("~/.local/state/model-scan")
+STATE = os.path.join(ROOT, "last-scan.json")
+# One report dir shared by planner and bench (defend r5): the bench writes verdicts
+# here and vl_collect reads them from here. Literal studios path -- NOT the
+# /mnt/fast/repos symlink, which converges on this box only by coincidence and not
+# on the bench host. bin/challenger-bench-test asserts the two scripts agree.
+REPORT_DIR = "/mnt/fast/studios/workbench/repos/workbench/results/model-scan"
+INTERVAL_S = 4 * 86400
+MAX_CANDIDATES = 12
+
+def dump_json(path, obj, indent=None):
+    """Write JSON atomically: temp file with `with`, then os.replace. A flush
+    failure raises (non-zero exit) and leaves the old file intact, instead
+    of bare json.dump(open(...)) truncating the old file and swallowing the
+    error at GC (defend r12)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=indent)
+    os.replace(tmp, path)
+
+def gguf_size_gb(siblings, cap_gb=60):
+    """Size in GB of the largest single GGUF quant that fits `cap_gb`, else the
+    largest quant overall (still over cap, so the fit filter rejects it).
+    Per-quant, not repo total: shards of one quant (-0000N-of-0000M.gguf) sum
+    into one quant; an unsharded file is its own quant. A repo total hides a
+    small quant inside a big repo (70GB repo + 5GB quant = servable)."""
+    groups = {}
+    for s in siblings:
+        name = s.get("rfilename", "")
+        if "mmproj" in name.lower():  # vision sidecar, not a quant (defend r6)
+            continue
+        key = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", name)
+        groups[key] = groups.get(key, 0) + (s.get("size") or 0)
+    if not groups:
+        return 0.0
+    cap = cap_gb * 1e9
+    fitting = [v for v in groups.values() if v <= cap]
+    return max(fitting if fitting else groups.values()) / 1e9
+
+def safe_str(v, limit=120):
+    """Render an untrusted upstream string for a markdown report: control chars
+    and newlines become spaces (a forged '## Verdicts collected' line is
+    impossible), truncated to ~120 chars (defend r17)."""
+    s = "" if v is None else str(v)
+    s = "".join(ch if ord(ch) >= 0x20 and ord(ch) != 0x7f else " " for ch in s)
+    return s[:limit]
+
+def gate():
+    if os.path.exists(STATE):
+        last = json.load(open(STATE)).get("ts", 0)
+        if time.time() - last < INTERVAL_S:
+            print(f"model-scan: last scan {int((time.time()-last)/3600)}h ago, skipping")
+            return False
+    return True
+
+def api(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "gpu-jobs-model-discovery"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+def api_page(url):
+    """One HF API page: (data, next_url). HF paginates the /api/models list
+    with a cursor in the Link response header (rel="next"), NOT with offset
+    (defend r8 block 4) -- the offset loop re-fetched the same page once the
+    API stopped honoring offset."""
+    req = urllib.request.Request(url, headers={"User-Agent": "gpu-jobs-model-discovery"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+        link = r.headers.get("Link", "")
+    nxt = None
+    for part in link.split(","):
+        m = re.match(r'\s*<([^>]+)>\s*;\s*rel="([^"]+)"', part)
+        if m and m.group(2) == "next":
+            nxt = m.group(1)
+    return data, nxt
+
+def scan_log(msg):
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with open(os.path.join(REPORT_DIR, "scan.log"), "a") as f:
+        f.write(f"{stamp} model-scan: {msg}\n")
+
+MAX_PAGES = 50  # page-count cap on collect_models (defend r15): a Link chain
+                # with no terminating watermark must not page forever
+COLLECT_CAP = 2000  # row cap on collect_models (defend r7): newest-first
+                    # paging reaches recent models first, so a cap hit only
+                    # ever drops OLD rows, never the new ones
+
+def collect_models(since):
+    """Page HuggingFace newest-first (sort=createdAt, direction=-1), COLLECT rows
+    newer than the `since` watermark and STOP at the first row at/before it:
+    in descending order every later row is older, so nothing newer is missed.
+    Ascending from offset 0 with a cap never reaches recent models once the
+    corpus outgrows the cap (defend r7 block 3; the defend r6 ascending walk
+    fixed the inverted stop but kept that flaw). At most COLLECT_CAP rows; if
+    the cap is hit before reaching `since`, the caller still advances `since`
+    to the newest row and reports the skipped window loudly in the report.
+    Returns (models, newest_created_at, hit_cap, oldest_seen, page_capped)."""
+    out, newest, hit_cap, oldest_seen, page_capped = [], None, False, None, False
+    seen_ids = set()  # cursor pages can overlap; collect each model once
+    qs = urllib.parse.urlencode({"pipeline_tag": "text-generation", "sort": "createdAt",
+                                 "direction": "-1", "limit": 100})
+    url = f"https://huggingface.co/api/models?{qs}"
+    pages = 0
+    while url:
+        pages += 1
+        if pages > MAX_PAGES:
+            page_capped = True  # Link chain outlived the cap: stop, do not page forever
+            break
+        page, url = api_page(url)
+        if not page:
+            break
+        for m in page:
+            created = m.get("createdAt", "")
+            if created:
+                if newest is None or created > newest:
+                    newest = created
+                if oldest_seen is None or created < oldest_seen:
+                    oldest_seen = created
+            if since and created and created <= since:
+                return out, newest, hit_cap, oldest_seen, page_capped  # watermark: rest is older
+            mid = m.get("id")
+            if mid in seen_ids:
+                continue  # overlapping cursor page: already collected
+            seen_ids.add(mid)
+            out.append(m)
+            if len(out) >= COLLECT_CAP:
+                hit_cap = True
+                return out, newest, hit_cap, oldest_seen, page_capped
+    # Pages exhausted without ever hitting the `since` watermark: treat as
+    # truncation (the caller reports the skipped window loudly) rather than
+    # silently claiming the window was fully scanned (defend r9 block 2b).
+    if since and oldest_seen and oldest_seen > since:
+        hit_cap = True
+    if page_capped:
+        hit_cap = True
+    return out, newest, hit_cap, oldest_seen, page_capped
+
+def main():
+    if not gate():
+        return
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    since = json.load(open(STATE)).get("since") if os.path.exists(STATE) else None
+    models, newest, hit_cap, oldest_seen, page_capped = collect_models(since)
+
+    rows = []
+    failed = []  # repos whose detail fetch failed: keep retryable, do not advance `since`
+    for m in models:
+        mid = m.get("id", "")
+        tags = m.get("tags", [])
+        lib = m.get("library_name") or ""
+        if isinstance(lib, list):
+            lib = " ".join(lib)
+        if "gguf" not in lib.lower() and not any("gguf" in t.lower() for t in tags) \
+                and "gguf" not in mid.lower():
+            continue
+        size_gb = None
+        try:
+            info = api(f"https://huggingface.co/api/models/{mid}?blobs=true")
+            ggufs = [s for s in info.get("siblings", [])
+                     if s.get("rfilename", "").endswith(".gguf")]
+            if ggufs:
+                size_gb = gguf_size_gb(ggufs)
+        except Exception as e:
+            failed.append(mid)
+            scan_log(f"HF fetch failed for {mid}: {e}")
+        st = m.get("safetensors", {}) or {}  # HF shape: {"parameters": {dtype: n}, "total": n}
+        if isinstance(st.get("total"), (int, float)):
+            total_p = st["total"]
+        else:  # no total: sum the per-dtype parameter counts
+            total_p = sum(v for v in (st.get("parameters") or {}).values()
+                          if isinstance(v, (int, float)))
+        rows.append({"id": mid, "created": m.get("createdAt"), "downloads": m.get("downloads"),
+                     "likes": m.get("likes"), "params_b": round(total_p / 1e9, 1) if total_p else None,
+                     "gguf_files_gb": round(size_gb, 1) if size_gb else None,
+                     "url": f"https://huggingface.co/{mid}"})
+
+    # `newest` is the newest createdAt collect_models reached. Newest-first
+    # paging stops at the first row <= `since`, so every repo newer than
+    # `since` is processed before the stop; advancing `since` to `newest`
+    # cannot skip a tail. If the COLLECT_CAP was hit before the watermark,
+    # the skipped window is stated loudly in the report below (defend r7).
+    # The report still shows the top MAX_CANDIDATES; that cap is display-only.
+    fits = [r for r in rows if r["gguf_files_gb"] is not None and r["gguf_files_gb"] <= 60]
+    date = time.strftime("%Y-%m-%d")
+    path = os.path.join(REPORT_DIR, f"{date}-model-scan.md")
+    with open(path, "w") as f:
+        f.write(f"# Model scan {date}\n\nEnvelope: V100 32GB (sm70) + 64GB RAM + 80GB NVMe.\n"
+                f"New text-generation GGUF repos since last scan: {len(rows)}; with size info: {len(fits)}.\n\n")
+        f.write("| model | created | params(B) | gguf files (GB) | downloads | likes |\n|---|---|---|---|---|---|\n")
+        for r in fits[:MAX_CANDIDATES]:
+            f.write(f"| [{safe_str(r['id'])}]({safe_str(r['url'])}) | {r['created'][:10] if r['created'] else '?'} "
+                    f"| {r['params_b'] or '?'} | {r['gguf_files_gb']} | {r['downloads']} | {r['likes']} |\n")
+        if page_capped:
+            f.write(f"\npagination capped at {MAX_PAGES} pages: older models "
+                    f"between {since or '(start)'} and {oldest_seen} skipped\n")
+        elif hit_cap:
+            f.write(f"\ntruncated: older models between {since or '(start)'} and "
+                    f"{oldest_seen} skipped\n")
+        f.write("\nPick candidates, then run the standing workflow: snapshot + delta -> "
+                "up to 5 optimization iterations -> 1hr wikibench-25-v1.\n")
+    if failed:
+        # do NOT advance ts/since past a failed repo: the next run retries it
+        scan_log(f"{len(failed)} HF fetch(es) failed; since/ts NOT advanced "
+                 f"(failed repos retried next run): {', '.join(failed)}")
+    elif not rows:
+        # no GGUF repo in the window: keep `since` (never reset to None -- that
+        # would restart the scan from scratch every run) and advance ts so the
+        # 4-day gate still applies
+        dump_json(STATE, {"ts": time.time(), "since": since})
+    else:
+        dump_json(STATE, {"ts": time.time(), "since": newest})
+    print(f"model-scan: wrote {path} ({len(fits)} candidates with size info)")
+
+# --- vramladder nightly challenger -------------------------------------------
+# Source of truth: the owner URL
+#   https://vramladder.com/?g=tesla-v100-32gb&ram=64&rt=ddr4-2ch&use=agent&view=ladder
+# The ladder itself is rendered client-side, so we read the site's own JSON data
+# endpoints (/data/gpus.json, /data/models.json, /data/reported_runs.json) -- the
+# same data the page renders. Fetch failures and 0-row parses exit 1 loudly; there
+# is no silent fallback. Raw fetches are cached under results/model-scan/vramladder-cache/.
+VL_BASE = "https://vramladder.com"
+VL_GPU_ID = "tesla-v100-32gb"   # g= param of the owner URL
+VL_RAM_GB = 64                  # ram= param
+VL_USE = "agent"                # use= param
+CHAMPION_ID = "qwen4-35b-a3b"   # serving champion (inference/RUNBOOK.md); never a challenger
+# Pre-registered gate: champion qwen4-35b-a3b UD-Q4_K_XL decodes 76.9 tok/s on short
+# prompts on box2 (runs/2026-12-17-qwen4-llamacpp-perf.md, applied variant); the gate
+# carries a ~9% margin for harness differences (challenger-bench vs qwen4-bench.py).
+CHAMPION_GATE_TPS = 70.0
+NIGHT_CAP_MIN = 480             # 8 GPU-hours per night, across any idle GPU
+BENCH_TIMEOUT_MIN = 120         # conservative GPU-minute estimate per bench job (= its timeout)
+MAX_CHALLENGERS = 3
+GPUJOB = os.path.expanduser("~/services/gpu-jobs/bin/gpujob")
+BENCH_SCRIPT = os.path.expanduser("/mnt/fast/studios/workbench/repos/workbench/bin/challenger-bench.sh")
+VL_CACHE = os.path.join(REPORT_DIR, "vramladder-cache")
+VL_LATEST = os.path.join(REPORT_DIR, "vramladder-latest.json")
+VL_LEDGER = os.path.join(REPORT_DIR, "gpu-budget.json")
+VL_VERDICTS = os.path.join(REPORT_DIR, "verdicts")
+
+def vl_log(msg):
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with open(os.path.join(REPORT_DIR, "scan.log"), "a") as f:
+        f.write(f"{stamp} model-scan vramladder: {msg}\n")
+
+def vl_fetch(name):
+    url = f"{VL_BASE}/data/{name}.json"
+    req = urllib.request.Request(url, headers={"User-Agent": "gpu-jobs-model-discovery"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+    os.makedirs(VL_CACHE, exist_ok=True)
+    date = time.strftime("%Y-%m-%d", time.gmtime())
+    with open(os.path.join(VL_CACHE, f"{date}-{name}.json"), "w") as f:
+        json.dump(data, f)
+    return data
+
+def _fit_gb(q):
+    # VRAM need: engram quants offload the n-gram table to RAM/SSD, so the
+    # fast-memory need is size_ex_engram_gb when present (defend r22)
+    v = q.get("size_ex_engram_gb")
+    return v if isinstance(v, (int, float)) else q["size_gb"]
+
+def _tps_of(run):
+    t = run.get("decode_tps")
+    if isinstance(t, list):
+        t = [x for x in t if isinstance(x, (int, float))]
+        if not t:
+            return None
+        t = sum(t) / len(t)
+    return t if isinstance(t, (int, float)) else None
+
+def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use=VL_USE):
+    """Ranked candidates for this hardware: agent-use models that have a reported run
+    on this GPU (proven to fit) or whose largest quant fits VRAM alone. Rank is
+    quality_score desc, then reported decode tok/s desc. Pure; returns
+    (candidates, n_parsed) -- n_parsed is the number of ladder entries seen, so a
+    caller can tell 'parsed 0 entries' (real parse failure) from 'parsed N, 0 fit'
+    (normal zero-fit night, defend r22).
+    The fit ceiling is VRAM, not VRAM+RAM: the bench launches with -ngl 999 (full
+    GPU offload) under a 40 GiB job-RAM cap, so a quant above VRAM either fails to
+    load or runs mostly from DDR4, far below the gate (defend r5). Proven runs do
+    not outrank the ceiling: the bench runs -ngl 999 -c 16384, so a proven quant
+    above VRAM still fails to load or crawls from DDR4 (defend r20)."""
+    gpu = next((g for g in gpus if g.get("id") == gpu_id), None)
+    if gpu is None:
+        raise ValueError(f"vramladder gpus.json has no {gpu_id}")
+    vram = gpu.get("vram_gb") or 0
+    runs_by_model = {}
+    for r in runs:
+        if gpu_id in (r.get("gpu_ids") or []):
+            runs_by_model.setdefault(r.get("model_id"), []).append(r)
+    cands = []
+    skipped = 0  # malformed rows: counted and reported, never fatal (defend r16)
+    for m in models:
+        if m.get("quality_score") is not None and not isinstance(m.get("quality_score"), (int, float)):
+            skipped += 1  # non-numeric quality_score would break the sort
+            continue
+        if use and use not in (m.get("use_cases") or []):
+            continue
+        # GGUF quants only: box2 serves llama.cpp, and the site also lists FP8/MLX/
+        # safetensors entries that are not llama-server-runnable.
+        quants = [q for q in (m.get("quants") or [])
+                  if isinstance(q.get("size_gb"), (int, float)) and isinstance(q.get("label"), str)
+                  and str(q.get("format", "")).startswith("gguf")]
+        if (m.get("quants") or []) and not quants:
+            skipped += 1  # quants present but none well-formed (bad size_gb / no label)
+        if not quants:
+            continue
+        mruns = runs_by_model.get(m.get("id"), [])
+        by_label = {q["label"]: q for q in quants}
+        proven_qs = [by_label[r["quant_label"]] for r in mruns
+                     if r.get("quant_label") in by_label]
+        if proven_qs:
+            # proven to run on this GPU, but still VRAM-bound (defend r20):
+            # pick the largest proven quant that fits, else skip the model
+            # engram-bundled quants keep the n-gram table in RAM/SSD: the
+            # fast-memory (VRAM) need is size_ex_engram_gb when present (defend r22)
+            fitting = [q for q in proven_qs if _fit_gb(q) <= vram]
+            if not fitting:
+                print(f"no proven quant fits VRAM for {m.get('id')}")
+                continue
+            q, proven = max(fitting, key=lambda q: q["size_gb"]), True
+        else:
+            fitting = [q for q in quants if _fit_gb(q) <= vram]
+            if not fitting:
+                continue  # nothing GGUF-runnable fits this hardware's VRAM
+            q, proven = max(fitting, key=lambda q: q["size_gb"]), False
+        quant = q["label"]
+        # reported tok/s only from runs of the chosen quant (a model's FP8 run says
+        # nothing about its GGUF speed)
+        tvals = [t for t in (_tps_of(r) for r in mruns if r.get("quant_label") == quant)
+                 if t is not None]
+        cands.append({"id": m.get("id"), "name": m.get("name"), "quant": quant,
+                      "size_gb": q.get("size_gb"), "repo": q.get("repo"), "file": q.get("file"),
+                      "quality_score": m.get("quality_score"),
+                      "tps": round(sorted(tvals)[len(tvals) // 2], 1) if tvals else None,
+                      "proven_on_gpu": proven})
+    cands.sort(key=lambda c: (-(c["quality_score"] or 0), -(c["tps"] or 0)))
+    for i, c in enumerate(cands):
+        c["rank"] = i + 1
+    if skipped:
+        print(f"skipped {skipped} malformed ladder rows")
+    return cands, len(models)
+
+# Strict shape checks before any vramladder-supplied string reaches gpujob,
+# `hf download` or llama-server. Quant labels with spaces/parens (display labels)
+# are rejected here rather than shell-escaped downstream.
+RE_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+RE_QUANT = re.compile(r"^[A-Za-z0-9_.-]+$")
+RE_REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+RE_FILE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+def validate_challenger(c):
+    for v, rx in ((c.get("id"), RE_ID), (c.get("quant"), RE_QUANT),
+                  (c.get("repo"), RE_REPO), (c.get("file"), RE_FILE)):
+        # fullmatch, not match: `$` would accept a trailing newline; no str()
+        # coercion: an int or None field must fail, not be stringified
+        if not isinstance(v, str) or not rx.fullmatch(v):
+            return False
+    # no path traversal in the file path (the bench rejects `..` too)
+    if isinstance(c.get("file"), str) and ".." in c["file"]:
+        return False
+    # size_gb shape-check (defend r5 note): the planner feeds it to math.ceil for
+    # the job-RAM cap, so a string/bool/negative/zero would crash the plan. bool is
+    # an int subclass and must not pass as a size. Absent/None is allowed: parse
+    # only emits quants with a truthy size_gb, and the planner guards with `or 0`.
+    if "size_gb" in c and c["size_gb"] is not None:
+        s = c["size_gb"]
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or s <= 0:
+            return False
+    return True
+
+def select_challengers(cands, latest):
+    """Only new or moved-up entries become challengers; the champion never does.
+    `latest` is the diff baseline {seen: {id: rank}, skipped: {id: rank}} and is
+    mutated: invalid-shape candidates are recorded in skipped at their current
+    rank (an int -- a string here crashes the rank comparison below) and are
+    retried on a later run once their shape validates; they never suppress
+    selection. Budget-capped and failed-submit candidates are deliberately NOT
+    recorded, so the next run retries them."""
+    seen = latest.get("seen", {})
+    out = []
+    for c in cands:
+        if c["id"] == CHAMPION_ID:
+            continue
+        if not validate_challenger(c):
+            # record the skip ONLY for a string id: a non-string id (int/None) stored
+            # beside the string keys reloaded from vramladder-latest.json makes
+            # sorted(latest["skipped"]) raise TypeError every night (defend r5).
+            # A non-string id is simply not retriable-by-key, so it is not recorded;
+            # it is also never selected (validate failed), so it stays out of the run.
+            if isinstance(c["id"], str):
+                latest.setdefault("skipped", {})[c["id"]] = c["rank"]
+            continue
+        hr = seen.get(c["id"])
+        if hr is not None and c["rank"] >= hr:
+            continue  # already submitted, and not moved up
+        out.append(c)
+    return out[:MAX_CHALLENGERS]
+
+def require_rows(cands, n_parsed=0):
+    if not cands and n_parsed == 0:
+        vl_log("parse returned 0 entries -- refusing to plan (no silent fallback)")
+        raise SystemExit(1)
+    if not cands:  # parsed fine, nothing fits tonight: normal, not a failure
+        print(f"no candidate fits {VL_GPU_ID} tonight")
+        vl_log(f"parsed {n_parsed} entries, 0 fit {VL_GPU_ID}")
+
+def vl_ledger(date):
+    if os.path.exists(VL_LEDGER):
+        led = json.load(open(VL_LEDGER))
+        if led.get("date") == date:
+            return led
+    return {"date": date, "spent_min": 0, "jobs": []}
+
+def cmd_vramladder(argv):
+    date = time.strftime("%Y-%m-%d", time.gmtime())
+    if "--collect" in argv:
+        return vl_collect(date)
+    gpus, models, runs = vl_fetch("gpus"), vl_fetch("models"), vl_fetch("reported_runs")
+    cands, n_parsed = parse_vramladder(gpus, models, runs)
+    require_rows(cands, n_parsed)
+    latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
+              else {"date": date, "candidates": [], "seen": {}, "skipped": {}})
+    latest["date"] = date
+    latest["candidates"] = cands
+    led = vl_ledger(date)
+    # dedup BEFORE selection: models with a today job already submitted/submitting
+    # are marked seen, so a crash mid-submit (or gpujob exit 0 with empty stdout)
+    # can never double-submit
+    rank_of = {c["id"]: c["rank"] for c in cands}
+    for j in led["jobs"]:
+        if j.get("status") in ("submitted", "submitting"):
+            latest.setdefault("seen", {})[j["model"]] = rank_of.get(j["model"], 0)
+    challengers = select_challengers(cands, latest)
+    jobs = [{"id": c["id"], "est_minutes": BENCH_TIMEOUT_MIN,
+             # 40 GiB cap: box2 has 64 GB RAM; a mostly-CPU-resident big quant still
+             # needs size+overhead, but never more than the box can give
+             "mem_gib": min(40, math.ceil(c["size_gb"] or 0) + 4), "cand": c}
+            for c in challengers]
+
+    path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
+    with open(path, "w") as f:
+        f.write(f"# vramladder challengers {date}"
+                f"{' (DRY RUN)' if '--dry-run' in argv else ''}\n\n")
+        f.write(f"Source: {VL_BASE}/?g={VL_GPU_ID}&ram={VL_RAM_GB}&rt=ddr4-2ch&use=agent&view=ladder "
+                f"(JSON endpoints; the ladder view is JS-rendered).\n")
+        f.write(f"Envelope: {VL_GPU_ID} (32 GB VRAM) + {VL_RAM_GB} GB RAM, use={VL_USE}. "
+                f"Champion: {CHAMPION_ID}, gate {CHAMPION_GATE_TPS} tok/s decode "
+                f"(runs/2026-12-17-qwen4-llamacpp-perf.md).\n\n")
+        f.write("| rank | model | quant | size GB | quality | tok/s reported | proven on GPU |\n"
+                "|---|---|---|---|---|---|---|\n")
+        for c in cands:
+            f.write(f"| {c['rank']} | {safe_str(c['name'])} | {safe_str(c['quant'])} | {c['size_gb']} | "
+                    f"{c['quality_score']} | {c['tps'] if c['tps'] is not None else '?'} | "
+                    f"{'yes' if c['proven_on_gpu'] else 'no'} |\n")
+        f.write("\n## Challengers tonight (new or moved-up only)\n\n")
+        if not challengers:
+            f.write("None -- no new or moved-up entries since the last fetch.\n")
+        for c in challengers:
+            f.write(f"- {safe_str(c['name'])} ({safe_str(c['quant'])}, {c['size_gb']} GB) -- submit attempt below\n")
+        for c in sorted(latest.get("skipped", {})):
+            f.write(f"- skipped: {safe_str(c)} (invalid shape at rank {latest['skipped'][c]})\n")
+        f.write(f"\nBudget: {led['spent_min']} GPU-min spent tonight of {NIGHT_CAP_MIN} cap.\n")
+
+    if "--dry-run" in argv:
+        print(f"model-scan vramladder: DRY RUN {date} -- {len(cands)} candidates, "
+              f"{len(challengers)} challengers")
+        for j in jobs:
+            c = j["cand"]
+            print(f"  would submit: {c['name']} {c['quant']} {c['size_gb']}GB "
+                  f"est {j['est_minutes']}min mem {j['mem_gib']}G")
+        print(f"  GPU-minute plan: {led['spent_min']} spent tonight of {NIGHT_CAP_MIN} cap")
+        vl_log(f"dry run: {len(cands)} candidates, {len(challengers)} challengers, plan in {path}")
+        # the dry run deliberately does NOT advance the diff baseline
+        # (vramladder-latest.json) or the budget ledger: the first live night must
+        # still see these as new and bench the top entries
+        return
+
+    failures = 0
+    for j in jobs:
+        c = j["cand"]
+        if led["spent_min"] + j["est_minutes"] > NIGHT_CAP_MIN:
+            vl_log(f"budget cap {NIGHT_CAP_MIN} min reached ({led['spent_min']} spent); "
+                   f"{c['id']} not submitted tonight (retried next run)")
+            break
+        # ledger entry BEFORE submit: a crash mid-submit cannot double-submit
+        entry = {"model": c["id"], "quant": c["quant"], "repo": c["repo"],
+                 "est_minutes": j["est_minutes"], "status": "submitting",
+                 "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        led["jobs"].append(entry)
+        led["spent_min"] += j["est_minutes"]
+        dump_json(VL_LEDGER, led, indent=1)
+        # pass the planner's EXACT file (6th arg): the bench downloads only that file
+        # (+ its shards), which kills the mmproj/UD-/case-sensitive lookalike problem
+        # at the root and uses the `file` field the review notes was otherwise unused
+        cmd = " ".join(shlex.quote(a) for a in
+                       [BENCH_SCRIPT, "--", c["id"], c["quant"], c["repo"],
+                        str(CHAMPION_GATE_TPS), str(c["size_gb"]), c["file"]])
+        try:
+            r = subprocess.run([GPUJOB, "submit", "--name", f"nightly-challenger-{c['id']}"[:48],
+                                "--host", "trainer", "--lane", "bench", "--priority", "5",
+                                "--timeout-min", str(BENCH_TIMEOUT_MIN), "--mem-gib", str(j["mem_gib"]),
+                                "--cmd", cmd], capture_output=True, text=True,
+                               timeout=BENCH_TIMEOUT_MIN * 60)
+        except subprocess.TimeoutExpired:
+            entry["status"] = "failed"
+            entry["error"] = "gpujob submit timed out (hung dependency)"
+            led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
+            dump_json(VL_LEDGER, led, indent=1)
+            vl_log(f"gpujob submit TIMED OUT for {c['id']} (retried next run)")
+            failures += 1
+            continue
+        except OSError as e:
+            # missing/unreadable gpujob binary: its own reason, not a generic submit failure
+            entry["status"] = "failed"
+            entry["error"] = f"gpujob dependency unavailable: {e}"
+            led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
+            dump_json(VL_LEDGER, led, indent=1)
+            vl_log(f"gpujob dependency FAILED for {c['id']}: {e} (retried next run)")
+            failures += 1
+            continue
+        if r.returncode != 0:
+            entry["status"] = "failed"
+            entry["error"] = (r.stderr or r.stdout).strip()[:200]
+            led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
+            dump_json(VL_LEDGER, led, indent=1)
+            vl_log(f"gpujob submit FAILED for {c['id']}: {entry['error']} (retried next run)")
+            failures += 1
+            continue
+        entry["status"] = "submitted"
+        lines = r.stdout.strip().splitlines()
+        entry["job"] = lines[-1] if lines else "(gpujob exit 0, no job id on stdout)"
+        dump_json(VL_LEDGER, led, indent=1)
+        latest.setdefault("seen", {})[c["id"]] = c["rank"]  # baseline advances per success
+        dump_json(VL_LATEST, latest, indent=1)
+        vl_log(f"submitted {entry['job']} for {c['id']} ({c['quant']})")
+    dump_json(VL_LATEST, latest, indent=1)
+    print(f"model-scan vramladder: {len(cands)} candidates, {len(challengers)} challengers, "
+          f"{led['spent_min']}/{NIGHT_CAP_MIN} GPU-min, {failures} submit failures")
+    if failures:
+        raise SystemExit(1)
+
+def vl_collect(date):
+    """Merge verdict JSONs written by challenger-bench.sh gpu-jobs into the ledger.
+    A promote verdict is FILED here; it never switches the serving champion --
+    that stays the operator's RUNBOOK model swap."""
+    latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
+              else {"date": date, "candidates": [], "challengers": []})
+    verdicts = []
+    if os.path.isdir(VL_VERDICTS):
+        for fn in sorted(os.listdir(VL_VERDICTS)):
+            if fn.endswith(".json"):
+                verdicts.append(json.load(open(os.path.join(VL_VERDICTS, fn))))
+    # a job submitted longer than its timeout + 30 min ago with no verdict file
+    # was killed or lost (preemption, OOM): file a note verdict for it here so
+    # the night's report never silently drops it (defend r8 block 1b). Raw
+    # ledger read: vl_ledger() resets yesterday's ledger, which is exactly
+    # when stale jobs hide. Synthesized in-memory only (no verdict file), so
+    # re-collecting stays idempotent.
+    led = json.load(open(VL_LEDGER)) if os.path.exists(VL_LEDGER) else {"jobs": []}
+    def _ts_epoch(s):
+        try:
+            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            return None
+    for j in led.get("jobs", []):
+        if j.get("status") not in ("submitted", "submitting"):
+            continue
+        try:
+            sub = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ")
+            sub = sub.replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            continue  # unparseable submit stamp: cannot judge staleness
+        if time.time() - sub <= (BENCH_TIMEOUT_MIN + 30) * 60:
+            continue  # still within its window: the job may yet file a verdict
+        # Match only a verdict filed at/after THIS job's submit: an older
+        # night's verdict for the same model must not mask a killed re-bench
+        # (defend r9 block 1). Unparseable verdict ts never matches.
+        if any(v.get("model_id") == j.get("model")
+               and (_ts_epoch(v.get("ts")) or 0) >= sub for v in verdicts):
+            continue  # its verdict arrived
+        verdicts.append({"model_id": j["model"], "quant": j.get("quant", "-"),
+                         "repo": j.get("repo", "-"), "gpu_id": "tesla-v100-32gb",
+                         "gate_tps": CHAMPION_GATE_TPS, "decode_tps_median": None,
+                         "verdict": "note", "reason": "no verdict: job killed or lost",
+                         "harness": "challenger-bench short x5", "champion": CHAMPION_ID,
+                         "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
+                         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    latest["verdicts"] = verdicts
+    latest["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    dump_json(VL_LATEST, latest, indent=1)
+    path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
+    with open(path, "a") as f:
+        f.write("\n## Verdicts collected\n\n")
+        if not verdicts:
+            f.write("None yet -- bench jobs still running or not submitted.\n")
+        for v in verdicts:
+            f.write(f"- **{safe_str(v.get('verdict'))}** {safe_str(v.get('model_id'))} {safe_str(v.get('quant'))} "
+                    f"({(v.get('ts') or '?')[:10]}): "
+                    f"{safe_str(v.get('decode_tps_median'))} tok/s vs gate {safe_str(v.get('gate_tps'))} "
+                    f"({safe_str(v.get('reason', ''))}). Promotion path: operator RUNBOOK model swap "
+                    f"(inference/RUNBOOK.md) -- this process does not switch the champion.\n")
+    promotes = [v for v in verdicts if v.get("verdict") == "promote"]
+    vl_log(f"collected {len(verdicts)} verdicts, {len(promotes)} promote")
+    print(f"model-scan vramladder: collected {len(verdicts)} verdicts, {len(promotes)} promote")
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "vramladder":
+        cmd_vramladder(sys.argv[2:])
+    else:
+        main()

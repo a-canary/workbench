@@ -1,0 +1,619 @@
+#!/usr/bin/env bash
+# challenger-bench-test -- gate tests for bin/challenger-bench.sh with the externals
+# stubbed: hostname, hf, df via PATH; huggingface_hub.list_repo_files via PYTHONPATH;
+# llama-server via LLAMA_SERVER_BIN (a fake SSE server whose decode rate is FAKE_TPS).
+# Covers: promote/note gate, hostname guard, trust-boundary rejects, hf failure,
+# insufficient disk AND df-failed (own reasons), exact quant file set (the planner's
+# file + its shards; mmproj/UD-/case lookalikes excluded), mid-download failure
+# cleanup, server alias check, reasoning_content token counting, stale-pidfile
+# safety, and download deletion after the bench.
+# Run: bin/challenger-bench-test   (exit 0 = all pass)
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+BENCH="$here/challenger-bench.sh"
+fails=0
+
+check() { # check <name> <got> <want>
+  if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got [$2] want [$3]"; fails=1; fi
+}
+
+verdict_field() { # verdict_field <td> <json-key>
+  python3 -c "import json,glob,sys; fs=glob.glob(sys.argv[1]+'/report/verdicts/*.json'); print(json.load(open(fs[0]))[sys.argv[2]] if fs else 'NO-VERDICT')" "$1" "$2"
+}
+
+sandbox() { # fresh stub tree; echoes dir
+  local td; td=$(mktemp -d)
+  mkdir -p "$td/stubs" "$td/fakehub" "$td/report" "$td/logs" "$td/models"
+  cat > "$td/stubs/hostname" <<'EOF'
+#!/usr/bin/env bash
+echo "${FAKE_HOSTNAME:-ai-trainer-box}"
+EOF
+  cat > "$td/stubs/hf" <<'EOF'
+#!/usr/bin/env bash
+trap '' XFSZ  # survive ulimit -f 0 verdict-write tests: log write fails, stub continues
+printf '%s\n' "$*" >> "$FAKE_HF_LOG" || true
+# FAKE_HF_HANG: block (in 1s slices so a SIGTERM trap can fire promptly) so
+# the kill test can signal the bench mid-download (defend r8 block 1)
+if [ -n "${FAKE_HF_HANG:-}" ]; then while :; do /bin/sleep 1; done; fi
+# strict argv: exactly `download <repo> --local-dir <dir> -- <file>`. Any stray
+# argument (e.g. a `2"$HF_ERR"` glued into the word instead of a redirect)
+# must fail loudly here so the bench cannot silently swallow it (defend r7)
+if [ "$#" -ne 6 ] || [ "$1" != "download" ] || [ "$3" != "--local-dir" ] || [ "$5" != "--" ]; then
+  echo "stub hf: unexpected arguments: $*" >&2; exit 2
+fi
+case "$6" in *.gguf) ;; *) echo "stub hf: unexpected file argument: $6" >&2; exit 2;; esac
+# call counter so tests can fail the Nth download (mid-way failure cleanup)
+CNT="${FAKE_HF_LOG}.count"
+n=$(cat "$CNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$CNT"
+# FAKE_HF_NOFILE: the download "succeeds" but writes nothing, so the
+# post-download find matches no .gguf (the no-match branch)
+[ -z "${FAKE_HF_NOFILE:-}" ] || exit 0
+if [ -n "${FAKE_HF_TRACEBACK:-}" ]; then
+  { echo "Traceback (most recent call last):"
+    echo "  File \"/x/hf/download.py\", line 42, in download"; echo "    _download()"
+    echo "  File \"/x/hf/_download.py\", line 7, in _download"; echo "    _fetch()"
+    echo "  File \"/x/hf/_fetch.py\", line 9, in _fetch"; echo "    return _retry_with_backoff(attempt=3, jitter=0.25, timeout=30.0, verify_tls=True)"
+    echo "  File \"/x/hf/_retry.py\", line 88, in _retry_with_backoff"; echo "    return _attempt_once(payload=payload, headers=headers, cookies=cookies, stream=True)"
+    echo "  File \"/x/hf/_attempt.py\", line 12, in _attempt_once"; echo "    raise RuntimeError('MARKER_R14_TAIL')"
+    echo "RuntimeError: MARKER_R14_TAIL"; } >&2; exit 1
+fi
+if [ "${FAKE_HF_RC:-0}" != 0 ]; then echo "stub hf: simulated download failure" >&2; exit 1; fi
+[ -z "${FAKE_HF_FAIL_ON:-}" ] || [ "$n" != "$FAKE_HF_FAIL_ON" ] || exit 1
+# bench passes '--local-dir DIR -- FILE': pick both by position, not by glob
+# (the planner may pass '--' before filenames so '-'-leading paths stay safe)
+dl=""; prev=""; f=""
+for a in "$@"; do
+  [ "$prev" = "--local-dir" ] && dl="$a"
+  case "$a" in *.gguf) f="$a";; esac
+  prev="$a"
+done
+mkdir -p "$dl/$(dirname "$f")"; : > "$dl/$f"
+EOF
+  cat > "$td/stubs/df" <<'EOF'
+#!/usr/bin/env bash
+# FAKE_DF_RC: df itself fails (unreadable fs, busybox quirk) -- a distinct reason
+# from "disk full" (defend r5 dependency-failures block)
+[ -z "${FAKE_DF_RC:-}" ] || exit "$FAKE_DF_RC"
+printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\nstub 999999999 0 %s 0%% /\n' "${FAKE_DF_AVAIL_KB:-999999999}"
+EOF
+  # the health loop waits 5s between 90 tries; tests must not pay 7.5min for it
+  cat > "$td/stubs/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$td/fakehub/huggingface_hub.py" <<'EOF'
+import os, sys
+def list_repo_files(repo):
+    if os.environ.get("FAKE_HF_LIST_RC"):
+        print("stub hub: simulated listing failure", file=sys.stderr)
+        sys.exit(1)  # the bench must report this, not "planner file not found"
+    return [f for f in os.environ.get("FAKE_HF_FILES", "").splitlines() if f]
+EOF
+  cat > "$td/stubs/llama-server" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+tps = float(os.environ.get("FAKE_TPS", "100"))
+if os.environ.get("FAKE_DIE_NOW"):
+    sys.exit(0)  # serve nothing: the bench health loop must exhaust (unhealthy branch)
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/health":
+            if os.environ.get("FAKE_NEVER_HEALTHY"):
+                # process stays alive but never returns 200: the bench must
+                # exhaust the health loop and say "not healthy" (defend r8 block 2)
+                self.send_response(503); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+            if os.environ.get("FAKE_DIE_AFTER_HEALTH"):
+                # answer the first health probe, then die outright: the bench's
+                # next liveness check sees a reaped pid (died-during-load branch)
+                self.wfile.flush(); os._exit(0)
+        elif self.path == "/v1/models":
+            if os.environ.get("FAKE_BAD_MODELS"):
+                self.send_response(200); self.end_headers()
+                self.wfile.write(b"not json at all"); return
+            if os.environ.get("FAKE_MODELS_500"):
+                self.send_response(500); self.end_headers(); return
+            alias = args[args.index("--alias") + 1] if "--alias" in args else ""
+            alias = os.environ.get("FAKE_ALIAS", alias)
+            body = json.dumps({"object": "list", "data": [{"id": alias}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        if any(s and s in body for s in os.environ.get("FAKE_FAIL_PROMPT_SUBSTRS", "").split(",")):
+            self.send_response(500); self.end_headers(); return
+        if os.environ.get("FAKE_FAIL_PROMPT_SUBSTR") and os.environ.get("FAKE_FAIL_PROMPT_SUBSTR") in body:
+            # one prompt 500s: the bench must skip it, not lose the whole battery
+            self.send_response(500); self.end_headers(); return
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if os.environ.get("FAKE_NO_TOKENS"):
+            # healthy server, correct alias, zero content deltas -> the bench
+            # gets no decode measurement out of this run (no-measurement branch)
+            self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush(); return
+        n = 8; dt = 1.0 / tps if tps > 0 else 0  # one chunk per 1/tps s -> measured rate ~= tps
+        for i in range(n):
+            if i == 2 and os.environ.get("FAKE_BAD_CHUNK"):
+                # one malformed SSE chunk mid-stream: the bench must skip it,
+                # not fail the whole prompt (defend r19)
+                self.wfile.write(b"data: {not json\n\n"); self.wfile.flush()
+            # FAKE_REASONING: route the thinking tokens to delta.reasoning_content
+            # instead of delta.content (reasoning models; defend r5 note)
+            key = "reasoning_content" if os.environ.get("FAKE_REASONING") else "content"
+            self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {key: f"tok{i} "}}]}) + "\n\n").encode())
+            self.wfile.flush(); time.sleep(dt)
+        self.wfile.write(b"data: [DONE]\n\n")
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+  chmod +x "$td/stubs/hostname" "$td/stubs/hf" "$td/stubs/df" "$td/stubs/sleep" "$td/stubs/llama-server"
+  echo "$td"
+}
+
+run_bench() { # run_bench <td> <file> [extra env assignments...]
+  local td=$1 file=$2; shift 2
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" \
+      FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
+      "$@" bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$file"
+}
+
+run_bench_nobin() { # like run_bench but LLAMA_SERVER_BIN UNSET (binary resolution tests)
+  local td=$1 file=$2; shift 2
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" \
+      FAKE_HF_LOG="$td/hf-args.log" \
+      FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
+      "$@" bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$file"
+}
+
+F=UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf  # the planner's chosen file (test default)
+
+# 1. promote: fake server decodes above the gate
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1; rc=$?
+check "gate: promote exit 0" "$rc" "0"
+check "gate: promote verdict" "$(verdict_field "$td" verdict)" "promote"
+
+# 2. note: fake server decodes below the gate
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=50 >/dev/null 2>&1; rc=$?
+check "gate: note exit 0" "$rc" "0"
+check "gate: note verdict" "$(verdict_field "$td" verdict)" "note"
+
+# 2b. download deleted after the bench (trap)
+check "cleanup: download removed" "$(ls "$td"/models 2>/dev/null | wc -l)" "0"
+
+# 3. hostname guard: refuses home-lab-1, writes no verdict
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_HOSTNAME=home-lab-1 >/dev/null 2>&1; rc=$?
+check "guard: home-lab-1 exit 3" "$rc" "3"
+check "guard: no verdict written" "$(verdict_field "$td" verdict)" "NO-VERDICT"
+
+# 4. trust boundary: bad quant rejected before anything downloads
+td=$(sandbox)
+env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+    CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+    CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+    bash "$BENCH" -- alpha-mod "Bad Label" org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1; rc=$?
+check "boundary: bad quant exit 2" "$rc" "2"
+
+# 5. hf download failure -> note verdict, exit 4
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
+check "hf fail: exit 4" "$rc" "4"
+check "hf fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+# defend r7 block 1: hf's stderr must reach the verdict reason -- the old
+# `2"$HF_ERR"` glued the `2` into an argument and captured nothing
+check "hf fail: stub error text in verdict reason" "$(verdict_field "$td" reason | grep -c 'stub hf: simulated download failure')" "1"
+# defend r6 note: HF_ERR must not leak on the failure path (was an mktemp file
+# left behind when fail_note exited before the loop's rm)
+check "hf fail: no leaked hf-err temp file" "$([ -e "$td/logs/hf-err-"* 2>/dev/null ] && echo present || echo gone)" "gone"
+
+# 6. insufficient disk -> refuse before download, note verdict
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1; rc=$?
+check "disk: exit 4" "$rc" "4"
+check "disk: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "disk: reason names insufficient disk" "$(verdict_field "$td" reason | grep -c 'insufficient disk')" "1"
+check "disk: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 6b. df itself failing is its OWN reason -- not misreported as "insufficient disk"
+#     (defend r5 dependency-failures block)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_RC=1 >/dev/null 2>&1; rc=$?
+check "df-fail: exit 4" "$rc" "4"
+check "df-fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "df-fail: reason names df failure (not disk)" "$(verdict_field "$td" reason | grep -c 'df failed')" "1"
+check "df-fail: reason is not insufficient disk" "$(verdict_field "$td" reason | grep -c 'insufficient disk')" "0"
+
+# 7. exact quant file set: the planner's file + its shard siblings only -- not the
+#    XL2 lookalike, not the mmproj sidecar, not README (defend r5 lookalike block)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1
+check "files: all 3 shards downloaded" "$(grep -c 'UD-Q4_K_XL/m-UD-Q4_K_XL-0000' "$td/hf-args.log")" "3"
+check "files: lookalike label excluded" "$(grep -c 'UD-Q4_K_XL2' "$td/hf-args.log")" "0"
+check "files: mmproj sidecar excluded" "$(grep -c 'mmproj' "$td/hf-args.log")" "0"
+check "files: non-gguf excluded" "$(grep -c 'README' "$td/hf-args.log")" "0"
+check "files: exact positional paths (no glob)" "$(grep -c '\*' "$td/hf-args.log")" "0"
+
+run_quant() { # run_quant <td> <quant> <file> <newline-separated FAKE_HF_FILES> [fail_on_n] -> rc
+  local td=$1 quant=$2 file=$3 files=$4 fail_on=${5:-}
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" FAKE_TPS=200 FAKE_HF_FILES="$files" \
+      FAKE_HF_FAIL_ON="$fail_on" \
+      bash "$BENCH" -- alpha-mod "$quant" org/alpha-GGUF 70 10 "$file" >/dev/null 2>&1
+  echo $?
+}
+
+# 8. exact-file selection: download the planner's file + its shard siblings only.
+#    Lookalikes (UD- prefix, _L suffix, case variants) and non-gguf are never matched,
+#    because selection matches the exact file the planner chose -- not a label glob.
+td=$(sandbox)
+rc=$(run_quant "$td" Q6_K Q6_K/m-Q6_K-00001-of-00002.gguf $'Q6_K/m-Q6_K-00001-of-00002.gguf\nQ6_K/m-Q6_K-00002-of-00002.gguf\nUD-Q6_K_XL/m-UD-Q6_K_XL-00001.gguf\nQ6_K_L/m-Q6_K_L-00001.gguf\nREADME.md')
+check "exact-file: shards match, lookalikes excluded -> exit 0" "$rc" "0"
+check "exact-file: exactly the 2 Q6_K shards downloaded" "$(grep -c 'Q6_K/m-Q6_K-0000' "$td/hf-args.log")" "2"
+check "exact-file: no lookalike in downloads" "$(grep -cE 'UD-Q6_K_XL|Q6_K_L' "$td/hf-args.log")" "0"
+check "exact-file: non-gguf excluded" "$(grep -c 'README' "$td/hf-args.log")" "0"
+# the planner's file is not in the repo -> named note verdict, nothing downloaded
+td=$(sandbox)
+rc=$(run_quant "$td" Q6_K Q6_K/m-Q6_K-99999-of-99999.gguf $'Q6_K/m-Q6_K-00001-of-00002.gguf\nQ6_K/m-Q6_K-00002-of-00002.gguf')
+check "exact-file: absent planner file -> exit 4" "$rc" "4"
+check "exact-file: absent file note verdict" "$(verdict_field "$td" verdict)" "note"
+check "exact-file: absent file names branch" "$(verdict_field "$td" reason | grep -c 'not found')" "1"
+check "exact-file: absent file nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+# defend r6 note: exact-case match wins over a case-only variant in the repo
+td=$(sandbox)
+rc=$(run_quant "$td" Q6_K Q6_K/m-Q6_K-00001.gguf $'Q6_K/m-Q6_K-00001.gguf\nq6_k/M-Q6_K-00001.gguf')
+check "exact-case: exit 0" "$rc" "0"
+check "exact-case: exact-cased file downloaded" "$(grep -c 'Q6_K/m-Q6_K-00001.gguf' "$td/hf-args.log")" "1"
+check "exact-case: case variant NOT downloaded" "$(grep -c 'q6_k/M-Q6_K-00001.gguf' "$td/hf-args.log")" "0"
+# case-insensitive match: planner passes a differently-cased path, repo has another case
+td=$(sandbox)
+rc=$(run_quant "$td" Qwen3 "qwen3/m-qwen3-00001.gguf" $'Qwen3/m-Qwen3-00001.gguf\nQwen3/m-Qwen3-00002.gguf')
+check "exact-file: case-insensitive match -> exit 0" "$rc" "0"
+check "exact-file: case-insensitive downloads repo-cased file" "$(grep -c 'Qwen3/m-Qwen3-00001.gguf' "$td/hf-args.log")" "1"
+
+# 8b. defend r7 block 2: list_repo_files exiting non-zero is its OWN reason
+#     ("hf file listing failed"), distinct from "planner file not found"
+td=$(sandbox)
+rc=$(FAKE_HF_LIST_RC=1 run_quant "$td" Q6_K Q6_K/m-Q6_K-00001-of-00002.gguf $'Q6_K/m-Q6_K-00001-of-00002.gguf\nQ6_K/m-Q6_K-00002-of-00002.gguf')
+check "listing fail: exit 4" "$rc" "4"
+check "listing fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "listing fail: reason names listing failure" "$(verdict_field "$td" reason | grep -c 'hf file listing failed')" "1"
+check "listing fail: stub stderr in reason" "$(verdict_field "$td" reason | grep -c 'stub hub: simulated listing failure')" "1"
+check "listing fail: not misreported as not-found" "$(verdict_field "$td" reason | grep -c 'not found')" "0"
+check "listing fail: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 6c. non-numeric df Available fails CLOSED as "df failed", never fails open
+#     into a download (defend r8 block 6)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB='N/A' >/dev/null 2>&1; rc=$?
+check "df-nonnumeric: exit 4" "$rc" "4"
+check "df-nonnumeric: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "df-nonnumeric: reason names df failure" "$(verdict_field "$td" reason | grep -c 'df failed')" "1"
+check "df-nonnumeric: reason is not insufficient disk" "$(verdict_field "$td" reason | grep -c 'insufficient disk')" "0"
+check "df-nonnumeric: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 9. mid-way download failure: trap (installed before the download loop) removes
+#    the partial download dir
+td=$(sandbox)
+rc=$(run_quant "$td" UD-Q4_K_XL UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' 2)
+check "midway fail: exit 4" "$rc" "4"
+check "midway fail: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "midway fail: partial download removed" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 10. health check verifies the served alias matches the model (wrong alias -> note)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_ALIAS=wrong-alias >/dev/null 2>&1; rc=$?
+check "alias: mismatch exit 4" "$rc" "4"
+check "alias: mismatch note verdict" "$(verdict_field "$td" verdict)" "note"
+
+# 11. trust boundary, every field: each invalid positional exits 2 with no
+#     verdict written and nothing downloaded (the five reject branches)
+run_bad() { # run_bad <td> <model> <quant> <repo> <gate> <size> <file>
+  local td=$1; shift
+  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+      CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+      FAKE_HF_LOG="$td/hf-args.log" \
+      bash "$BENCH" -- "$@" >/dev/null 2>&1
+  echo $?
+}
+td=$(sandbox)
+check "boundary: bad model_id exit 2" "$(run_bad "$td" 'bad id' UD-Q4_K_XL org/alpha-GGUF 70 10 "$F")" "2"
+check "boundary: bad model_id no verdict" "$(verdict_field "$td" verdict)" "NO-VERDICT"
+check "boundary: bad repo exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL noslash 70 10 "$F")" "2"
+check "boundary: bad gate exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF abc 10 "$F")" "2"
+check "boundary: bad size_gb exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10GB "$F")" "2"
+check "boundary: bad file exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 '../escape.gguf')" "2"
+check "boundary: regex-only bad file (no ..) exit 2" "$(run_bad "$td" alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 'bad file.gguf')" "2"
+check "boundary: regex-only bad file no verdict" "$(verdict_field "$td" verdict)" "NO-VERDICT"
+check "boundary: nothing downloaded" "$(grep -c . "$td/hf-args.log" 2>/dev/null || echo 0)" "0"
+
+# 12. download "succeeds" but no .gguf on disk -> named note verdict, cleanup
+#     (the no-GGUF-matched branch)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_NOFILE=1 >/dev/null 2>&1; rc=$?
+check "nofile: exit 4" "$rc" "4"
+check "nofile: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "nofile: note names branch" "$(verdict_field "$td" reason | grep -c 'no GGUF matched')" "1"
+check "nofile: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 13. no llama-server binary on the box -> named note verdict, download removed
+#     (the missing-server branch)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 LLAMA_SERVER_BIN="$td/no-llama" >/dev/null 2>&1; rc=$?
+check "nollama: exit 4" "$rc" "4"
+check "nollama: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "nollama: note names branch" "$(verdict_field "$td" reason | grep -c 'llama-server not found')" "1"
+check "nollama: download cleaned" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 14. server never becomes healthy -> named note verdict, cleanup
+#     (the not-healthy branch)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DIE_NOW=1 >/dev/null 2>&1; rc=$?
+check "unhealthy: exit 4" "$rc" "4"
+check "unhealthy: note verdict" "$(verdict_field "$td" verdict)" "note"
+# defend r6 note: health loop checks liveness -- a server that dies immediately
+# is reported as died, not waited on for 7.5 min and called "not healthy"
+check "unhealthy: died-immediately names died branch" "$(verdict_field "$td" reason | grep -c 'died during load')" "1"
+check "unhealthy: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 14b. server stays alive but /health never returns 200 -> the "not healthy"
+#      branch itself (shortened health loop via CHALLENGER_HEALTH_TRIES)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEVER_HEALTHY=1 CHALLENGER_HEALTH_TRIES=3 >/dev/null 2>&1; rc=$?
+check "never-healthy: exit 4" "$rc" "4"
+check "never-healthy: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "never-healthy: reason names not-healthy branch" "$(verdict_field "$td" reason | grep -c 'server not healthy')" "1"
+check "never-healthy: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 22. incomplete shard set: planner file is -00001-of-00003 but only 2 shards
+#     exist -> note "incomplete shard set", no bench (defend r8 block 5)
+td=$(sandbox)
+rc=$(run_quant "$td" UD-Q4_K_XL UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf')
+check "incomplete shards: exit 4" "$rc" "4"
+check "incomplete shards: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "incomplete shards: reason names branch" "$(verdict_field "$td" reason | grep -c 'incomplete shard set')" "1"
+
+# 23. killed job (SIGTERM mid-download) still files a note verdict naming the
+#     signal, instead of dying verdict-less (defend r8 block 1a)
+td=$(sandbox)
+set -m  # background jobs get their own process group, so the kill below
+        # hits the whole job (bench + hung hf) like a real preemption does
+env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+    CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+    CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+    FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_HANG=1 \
+    FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
+    bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1 &
+BP=$!
+for _ in $(seq 50); do [ -s "$td/hf-args.log" ] && break; /bin/sleep 0.1; done
+kill -TERM -$BP 2>/dev/null; wait "$BP"; rc=$?
+set +m
+check "killed: exit 143" "$rc" "143"
+check "killed: note verdict filed" "$(verdict_field "$td" verdict)" "note"
+check "killed: reason names signal" "$(verdict_field "$td" reason | grep -c 'killed: TERM')" "1"
+check "killed: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 15. server passes health then the process dies -> named note verdict, cleanup
+#     (the died-during-load branch)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DIE_AFTER_HEALTH=1 >/dev/null 2>&1; rc=$?
+check "server-died: exit 4" "$rc" "4"
+check "server-died: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "server-died: note names branch" "$(verdict_field "$td" reason | grep -c 'died during load')" "1"
+check "server-died: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 16. healthy server, right alias, zero content deltas -> the bench gets no
+#     decode measurement and must say so (the no-measurement branch)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NO_TOKENS=1 >/dev/null 2>&1; rc=$?
+check "no-decode: exit 4" "$rc" "4"
+check "no-decode: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "no-decode: note names branch" "$(verdict_field "$td" reason | grep -c 'no decode measurement')" "1"
+check "no-decode: cleanup" "$(ls "$td/models" 2>/dev/null | wc -l)" "0"
+
+# 17. reasoning model: the server routes thinking tokens to delta.reasoning_content
+#     instead of delta.content; the bench must still measure them (defend r5 note).
+#     If reasoning_content were ignored, TPS would be empty -> note verdict, exit 4.
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_REASONING=1 >/dev/null 2>&1; rc=$?
+check "reasoning: exit 0" "$rc" "0"
+check "reasoning: promote verdict (reasoning tokens counted)" "$(verdict_field "$td" verdict)" "promote"
+
+# 18. stale pidfile safety: a recycled PID (now an unrelated process) must NOT be
+#     killed by the cleanup trap (defend r5 dependency-failures block). The bench
+#     fails on the disk check (after the trap is installed, before the server spawns),
+#     so the pidfile still holds the foreign PID at cleanup time.
+td=$(sandbox)
+# recompute the slug exactly as the bench does (readable prefix + sha256 of the key)
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"
+SLUG="$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)"
+sleep 300 & FOREIGN=$!
+echo "$FOREIGN" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: foreign pid survived cleanup" "$(kill -0 "$FOREIGN" 2>/dev/null && echo alive || echo dead)" "alive"
+check "stale-pid: pidfile removed" "$([ -e "$td/logs/challenger-$SLUG.pid" ] && echo present || echo gone)" "gone"
+kill "$FOREIGN" 2>/dev/null || true
+
+# 19. one prompt 500s: per-prompt try keeps the battery alive (defend r6 note)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_FAIL_PROMPT_SUBSTR=Romeo >/dev/null 2>&1; rc=$?
+check "one-prompt-fail: exit 0" "$rc" "0"
+check "one-prompt-fail: promote from remaining prompts" "$(verdict_field "$td" verdict)" "promote"
+
+# 20. defend r6 block 3: a stale pidfile pointing at a REAL llama-server on a
+#     DIFFERENT port must survive cleanup (match on --port 8093 / this run's
+#     $DL, never the binary name); a server on :8093 must be killed.
+td=$(sandbox)
+"$td/stubs/llama-server" -m /nonexistent.gguf -c 1 --parallel 1 -ngl 999 -fa on \
+    --alias other --port 9999 --no-webui --metrics >/dev/null 2>&1 &
+OTHER=$!
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"
+SLUG="$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)"
+echo "$OTHER" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: llama-server on other port survived" "$(kill -0 "$OTHER" 2>/dev/null && echo alive || echo dead)" "alive"
+kill "$OTHER" 2>/dev/null || true
+"$td/stubs/llama-server" -m /nonexistent.gguf -c 1 --parallel 1 -ngl 999 -fa on \
+    --alias alpha-mod --port 8093 --no-webui --metrics >/dev/null 2>&1 &
+OURS=$!
+echo "$OURS" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: server on :8093 killed" "$(kill -0 "$OURS" 2>/dev/null && echo alive || echo dead)" "dead"
+
+# 21. a process whose cmdline mentions llama-server but is neither on :8093 nor
+#     under this run's $DL must survive (binary-name matching is the bug)
+td=$(sandbox)
+bash -c 'exec -a llama-server sleep 300' &
+FAKEBIN=$!
+echo "$FAKEBIN" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_DF_AVAIL_KB=1000 >/dev/null 2>&1
+check "stale-pid: llama-server-named foreign process survived" "$(kill -0 "$FAKEBIN" 2>/dev/null && echo alive || echo dead)" "alive"
+kill "$FAKEBIN" 2>/dev/null || true
+
+# 24. defend r11 block 1: verdict write errors must exit non-zero (ulimit -f 0
+#     makes every flush fail; without `with open`, the error surfaces only as a
+#     GC "Exception ignored" and the script exits 0 with no verdict on disk.
+#     Output is captured via a pipe: RLIMIT_FSIZE exempts pipes, log files do not)
+td=$(sandbox)
+_ul_out=$(bash -c 'ulimit -f 0; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_REPORT="$1/report" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$4"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$F" 2>&1); rc=$?
+# pidfile write failed under ulimit -f 0, so cleanup() could not kill the
+# stub server; kill it here so it does not poison later tests on port 8093
+pkill -f "$td/stubs/llama-server" 2>/dev/null; sleep 0.2
+check "verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
+check "verdict-write-fails: traceback on stderr" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
+check "verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
+
+# 25. defend r11 block 1 (final-verdict writer): ulimit -f 1 (1024 bytes) with a
+#     700-char model id -- the pidfile write fits, the final verdict does not.
+#     Reverting only the final writer to bare open() must turn this red.
+td=$(sandbox)
+_long_id=$(printf 'a%.0s' $(seq 700))
+_ul_out=$(bash -c 'ulimit -f 1; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_REPORT="$1/report" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- "$4" UD-Q4_K_XL org/alpha-GGUF 70 10 "$5"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$_long_id" "$F" 2>&1); rc=$?
+pkill -f "$td/stubs/llama-server" 2>/dev/null; sleep 0.2
+check "final-verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
+check "final-verdict-write-fails: traceback" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
+check "final-verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
+
+# 26. defend r12 block 1: pidfile write failure is a distinct note, and the
+#     server is still killed on exit via the in-memory SERVER_PID (pidfile
+#     as a directory makes the write fail while LOGD stays writable)
+td=$(sandbox)
+_key='alpha-mod|UD-Q4_K_XL|org/alpha-GGUF'
+_slug=$(printf '%s' "$_key" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$_key" | sha256sum | cut -c1-8)
+mkdir -p "$td/logs/challenger-$_slug.pid"
+run_bench "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1; rc=$?
+sleep 0.3
+check "pidfile-write-fails: exit 4" "$rc" "4"
+check "pidfile-write-fails: note verdict" "$(verdict_field "$td" verdict)" "note"
+check "pidfile-write-fails: distinct reason" "$(verdict_field "$td" reason | grep -c 'pidfile write failed')" "1"
+check "pidfile-write-fails: server killed on exit" "$(pgrep -f "$td/stubs/llama-server" | wc -l)" "0"
+
+# 22. defend r10 block 1: prompt failures are reported (index + error on
+#     stderr) and counted as prompts_ok; >= half ok still promotes.
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_FAIL_PROMPT_SUBSTRS='Romeo' >"$td/out.log" 2>"$td/err.log"; rc=$?
+check "prompt-fail 1/5: exit 0" "$rc" "0"
+check "prompt-fail 1/5: still promote" "$(verdict_field "$td" verdict)" "promote"
+check "prompt-fail 1/5: prompts_ok recorded" "$(verdict_field "$td" prompts_ok)" "4/5"
+check "prompt-fail 1/5: index + error on stderr" "$(grep -c 'prompt 2 failed' "$td/err.log")" "1"
+# fewer than half ok -> note "decode measurement unreliable", never promote
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_FAIL_PROMPT_SUBSTRS='Romeo,shader,apology' >"$td/out.log" 2>"$td/err.log"; rc=$?
+check "prompt-fail 3/5: exit 0" "$rc" "0"
+check "prompt-fail 3/5: note, not promote" "$(verdict_field "$td" verdict)" "note"
+check "prompt-fail 3/5: prompts_ok recorded" "$(verdict_field "$td" prompts_ok)" "2/5"
+check "prompt-fail 3/5: unreliable reason" "$(verdict_field "$td" reason)" "decode measurement unreliable: 2/5 prompts ok"
+check "prompt-fail 3/5: each failure on stderr" "$(grep -c 'prompt .* failed' "$td/err.log")" "3"
+
+# 23. defend r10 block 2: binary resolution without LLAMA_SERVER_BIN
+# (a) PATH stub named llama-server is found
+td=$(sandbox)
+run_bench_nobin "$td" "$F" FAKE_TPS=200 >/dev/null 2>&1; rc=$?
+check "bin-resolution (a): PATH llama-server exit 0" "$rc" "0"
+check "bin-resolution (a): PATH llama-server promote" "$(verdict_field "$td" verdict)" "promote"
+# (b) only the master fallback exists -> it is used
+td=$(sandbox)
+mkdir -p "$td/fakemaster"; cp "$td/stubs/llama-server" "$td/fakemaster/llama-server"; chmod +x "$td/fakemaster/llama-server"
+rm -f "$td/stubs/llama-server"
+run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/fakemaster/llama-server" LLAMA_GLIMMER_BIN="$td/no-glimmer" >/dev/null 2>&1; rc=$?
+check "bin-resolution (b): master fallback exit 0" "$rc" "0"
+check "bin-resolution (b): master fallback promote" "$(verdict_field "$td" verdict)" "promote"
+# (c) none exist -> distinct "llama-server not found" note
+td=$(sandbox)
+rm -f "$td/stubs/llama-server"
+run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/no-master" LLAMA_GLIMMER_BIN="$td/no-glimmer" >/dev/null 2>&1; rc=$?
+check "bin-resolution (c): no binary exit 4" "$rc" "4"
+check "bin-resolution (c): note verdict" "$(verdict_field "$td" verdict)" "note"
+check "bin-resolution (c): distinct reason" "$(verdict_field "$td" reason)" "llama-server not found"
+# (d) master nonexistent, only the glimmer fallback exists -> it is used
+td=$(sandbox)
+mkdir -p "$td/fakeglimmer"; cp "$td/stubs/llama-server" "$td/fakeglimmer/llama-server"; chmod +x "$td/fakeglimmer/llama-server"
+rm -f "$td/stubs/llama-server"
+run_bench_nobin "$td" "$F" FAKE_TPS=200 LLAMA_MASTER_BIN="$td/no-master" LLAMA_GLIMMER_BIN="$td/fakeglimmer/llama-server" >/dev/null 2>&1; rc=$?
+check "bin-resolution (d): glimmer fallback exit 0" "$rc" "0"
+check "bin-resolution (d): glimmer fallback promote" "$(verdict_field "$td" verdict)" "promote"
+# stale pidfile whose cmdline contains this run's $DL but NOT --port $PORT:
+# the *"$DL"* identity arm must kill it (hf failure exits before any server
+# launch, so cleanup takes the pidfile fallback path)
+td=$(sandbox)
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"; SLUG=$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)
+DL="$td/models/$SLUG"
+python3 -c 'import time,sys; time.sleep(300)' "$DL" & STALE=$!
+echo "$STALE" > "$td/logs/challenger-$SLUG.pid"
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_RC=1 >/dev/null 2>&1; rc=$?
+if kill -0 "$STALE" 2>/dev/null; then STALE_ALIVE=alive; kill "$STALE" 2>/dev/null; else STALE_ALIVE=dead; fi
+check "stale-pidfile \$DL arm: hf failure exit 4" "$rc" "4"
+check "stale-pidfile \$DL arm: stale process killed" "$STALE_ALIVE" "dead"
+# hf failure with a multi-frame traceback: the verdict note must keep the
+# END of stderr (the final exception line), not the first 300 bytes
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_HF_TRACEBACK=1 >/dev/null 2>&1; rc=$?
+case "$(verdict_field "$td" reason)" in *MARKER_R14_TAIL*) NOTE_TAIL=kept;; *) NOTE_TAIL=lost;; esac
+check "stderr tail: hf failure exit 4" "$rc" "4"
+check "stderr tail: final exception line in note" "$NOTE_TAIL" "kept"
+# /v1/models returns 200 but non-JSON: distinct "model list check failed"
+# reason, not "served alias '' != model"
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_MODELS=1 >/dev/null 2>&1; rc=$?
+check "alias check: bad JSON exit 4" "$rc" "4"
+check "alias check: distinct reason" "$(verdict_field "$td" reason)" "model list check failed: not json at all"
+# malformed SSE chunk mid-stream: skipped, prompt still measures -> promote
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_CHUNK=1 >/dev/null 2>&1; rc=$?
+check "SSE bad chunk: exit 0" "$rc" "0"
+check "SSE bad chunk: promote" "$(verdict_field "$td" verdict)" "promote"
+# INT trap: SIGINT during the health wait files a killed verdict and cleans up
+# pgrep matches the bench script itself (child of the run_bench subshell), so the
+# INT lands on the script's trap, not on the subshell waiting for it (defend r21)
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEVER_HEALTHY=1 CHALLENGER_HEALTH_TRIES=100000 >/dev/null 2>&1 &
+BENCH_PID=$!
+sleep 1; BP=$(pgrep -f "bash $BENCH -- alpha-mod" | head -1); kill -INT "$BP" 2>/dev/null; wait "$BENCH_PID"; rc=$?
+KEY="alpha-mod|UD-Q4_K_XL|org/alpha-GGUF"; SLUG=$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)
+if [ -d "$td/models/$SLUG" ]; then DL_LEFT=present; else DL_LEFT=gone; fi
+check "INT trap: exit 143" "$rc" "143"
+check "INT trap: killed verdict" "$(verdict_field "$td" reason)" "killed: INT"
+check "INT trap: download dir removed" "$DL_LEFT" "gone"
+
+# /v1/models returns 500: curl -f fails and -sS must surface the error text
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_MODELS_500=1 >/dev/null 2>&1; rc=$?
+case "$(verdict_field "$td" reason)" in "model list check failed:"*"500"*) ALIAS_500=ok;; *) ALIAS_500="$(verdict_field "$td" reason)";; esac
+check "alias check 500: exit 4" "$rc" "4"
+check "alias check 500: reason carries curl error text" "$ALIAS_500" "ok"
+
+echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
+exit $fails

@@ -1,0 +1,1027 @@
+#!/usr/bin/env bash
+# model-scan-test -- vramladder challenger: fixture -> candidate list, strict
+# validation (incl. round-4 newline / non-string rejects), challenger selection
+# (new or moved-up only, champion excluded), per-quant gguf size reporting,
+# cmd_vramladder's submit / failure / capped / dedup / dry-run branches against
+# a stubbed gpujob, --collect verdict merge, and main()'s HF-failure retry and
+# `since` pagination behavior. Fixture is real vramladder data saved under
+# bin/testdata/; the cmd branches use a synthetic fixture.
+# Run: bin/model-scan-test   (exit 0 = all pass)
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+python3 - "$here" <<'PY'
+import contextlib, io, importlib.util, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse
+from importlib.machinery import SourceFileLoader
+
+here = sys.argv[1]
+loader = SourceFileLoader("ms", os.path.join(here, "model-scan"))
+spec = importlib.util.spec_from_loader("ms", loader)
+ms = importlib.util.module_from_spec(spec)
+loader.exec_module(ms)
+
+fails = 0
+def check(name, got, want):
+    global fails
+    if got == want:
+        print(f"PASS  {name}")
+    else:
+        print(f"FAIL  {name}: got {got!r} want {want!r}")
+        fails = 1
+
+# --- defend r5 block 1: planner and bench must share ONE report dir -----------
+# Both test suites override REPORT_DIR/CHALLENGER_REPORT, so neither would catch a
+# drift between the planner's REPORT_DIR and the bench's default verdict path. This
+# check greps the bench script's literal default and compares it to ms.REPORT_DIR.
+_bench = open(os.path.join(here, "challenger-bench.sh")).read()
+_m = re.search(r'CHALLENGER_REPORT:-([^}]+)}', _bench)
+check("REPORT_DIR: planner constant == bench default verdict path",
+      ms.REPORT_DIR, _m.group(1) if _m else None)
+check("REPORT_DIR: is the studios path, not the /mnt/fast/repos symlink",
+      ms.REPORT_DIR.startswith("/mnt/fast/studios/"), True)
+
+fx = json.load(open(os.path.join(here, "testdata", "vramladder-fixture.json")))
+
+# --- parse: fixture -> ranked candidate list ----------------------------------
+# defend r5: the fit ceiling is VRAM ALONE (32 GB here), not VRAM+RAM. The bench
+# runs -ngl 999 under a 40 GiB RAM cap, so a quant above VRAM is not runnable at
+# gate speed. deepseek-v4-1-flash's largest quant is 72.12 GB (> 32) and unproven,
+# so it is REJECTED; only the proven champion survives.
+cands, _n_parsed = ms.parse_vramladder(fx["gpus"], fx["models"], fx["runs"])
+# defend r22: qwen4's proven UD-Q4_K_XL is 36.24 GB total but 24.72 GB ex
+# engram (n-gram table in RAM/SSD), so it fits the 32 GB VRAM ceiling again;
+# tok/s only from that quant's runs ([170,200] -> 185.0), not the FP8 run
+check("parse row count", len(cands), 1)
+check("parse: 72GB unproven pick rejected by VRAM ceiling",
+      "deepseek-v4-1-flash" in [c["id"] for c in cands], False)
+c1 = cands[0]
+check("parse[0] id", c1["id"], "qwen4-35b-a3b")
+check("parse[0] quant", c1["quant"], "UD-Q4_K_XL")
+check("parse[0] proven", c1["proven_on_gpu"], True)
+check("parse[0] tps", c1["tps"], 185.0)
+check("parse[0] rank", c1["rank"], 1)
+check("parse[0] file carried", bool(c1["file"]), True)
+
+# --- parse: filters ------------------------------------------------------------
+synth_gpus = [{"id": "tesla-v100-32gb", "vram_gb": 32}]
+synth_models = [
+    {"id": "too-big", "name": "Too Big", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "Q4_K_M", "size_gb": 120.0, "repo": "x/y-GGUF", "format": "gguf"}]},
+    {"id": "chat-only", "name": "Chat Only", "use_cases": ["chat"], "quality_score": 99,
+     "quants": [{"label": "Q4_K_M", "size_gb": 5.0, "repo": "x/z-GGUF", "format": "gguf"}]},
+    {"id": "no-gguf", "name": "No GGUF", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "FP8", "size_gb": 5.0, "repo": "x/w", "format": "fp8"}]},
+]
+check("filter: non-fitting / chat-only / no-gguf excluded",
+      [c["id"] for c in ms.parse_vramladder(synth_gpus, synth_models, [])[0]], [])
+try:
+    ms.parse_vramladder([{"id": "other", "vram_gb": 8}], synth_models, [])
+    check("parse: unknown gpu raises", "no-raise", "ValueError")
+except ValueError:
+    check("parse: unknown gpu raises", "ValueError", "ValueError")
+
+# --- parse: VRAM-ceiling selection semantics (synthetic, defend r5 block 3) ----
+# an unproven agent model whose largest quant FITS VRAM is selected; one that does
+# not fit is rejected even with a higher quality score
+ceiling_models = [
+    {"id": "fits-vram", "name": "Fits VRAM", "use_cases": ["agent"], "quality_score": 95,
+     "quants": [{"label": "Q4_K_M", "size_gb": 20.0, "repo": "x/fits-GGUF", "format": "gguf"}]},
+    {"id": "over-vram", "name": "Over VRAM", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "Q8_0", "size_gb": 40.0, "repo": "x/over-GGUF", "format": "gguf"}]},
+]
+ceiling_ids = [c["id"] for c in ms.parse_vramladder(synth_gpus, ceiling_models, [])[0]]
+check("ceiling: unproven quant <= VRAM selected", "fits-vram" in ceiling_ids, True)
+check("ceiling: unproven quant > VRAM rejected", "over-vram" in ceiling_ids, False)
+# proven quants are still VRAM-bound (defend r20): over-VRAM proven quant is
+# not chosen; a fitting smaller proven quant is; none fits -> skipped + note
+proven_models = [
+    {"id": "two-proven", "name": "Two Proven", "use_cases": ["agent"], "quality_score": 98,
+     "quants": [{"label": "Q8_0", "size_gb": 40.0, "repo": "x/two-GGUF", "format": "gguf"},
+                {"label": "Q4_K_M", "size_gb": 20.0, "repo": "x/two-GGUF", "format": "gguf"}]},
+    {"id": "only-over", "name": "Only Over", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "Q8_0", "size_gb": 40.0, "repo": "x/only-GGUF", "format": "gguf"}]},
+]
+proven_runs = [
+    {"model_id": "two-proven", "gpu_ids": ["tesla-v100-32gb"], "quant_label": "Q8_0", "decode_tps": 12.0},
+    {"model_id": "two-proven", "gpu_ids": ["tesla-v100-32gb"], "quant_label": "Q4_K_M", "decode_tps": 15.0},
+    {"model_id": "only-over", "gpu_ids": ["tesla-v100-32gb"], "quant_label": "Q8_0", "decode_tps": 12.0},
+]
+import contextlib, io
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    proven_cands, _ = ms.parse_vramladder(synth_gpus, proven_models, proven_runs)
+by_id = {c["id"]: c for c in proven_cands}
+check("proven: over-VRAM proven quant not chosen", by_id.get("two-proven", {}).get("quant"), "Q4_K_M")
+check("proven: none fits -> skipped", "only-over" in by_id, False)
+check("proven: none fits -> note", "no proven quant fits VRAM for only-over" in _buf.getvalue(), True)
+
+# --- defend r21: _tps_of list averaging and empty list ---
+check("_tps_of: list averages", ms._tps_of({"decode_tps": [170, 200]}), 185.0)
+check("_tps_of: list drops non-numeric", ms._tps_of({"decode_tps": [100, "bad", 200]}), 150.0)
+check("_tps_of: empty list -> None", ms._tps_of({"decode_tps": []}), None)
+check("_tps_of: all non-numeric list -> None", ms._tps_of({"decode_tps": ["x"]}), None)
+check("_tps_of: scalar passes through", ms._tps_of({"decode_tps": 42.5}), 42.5)
+
+# --- gguf size: real sizes, the 40 GB clamp that made the <=60 GB filter a no-op is gone
+# per-quant semantics: shards of one quant sum; the fit filter sees the largest
+# quant that fits (or the smallest when nothing fits), never the repo total
+check("gguf_size_gb: unsharded own size",
+      ms.gguf_size_gb([{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]), 5.0)
+check("gguf_size_gb: shards of one quant sum",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9}]), 70.0)
+check("gguf_size_gb: largest fitting quant, not repo total",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "small-Q4_K_M.gguf", "size": 5e9}]), 5.0)
+check("gguf_size_gb: nothing fitting -> over cap (filter rejects)",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9}]), 70.0)
+check("gguf_size_gb: empty", ms.gguf_size_gb([]), 0.0)
+# defend r6 note: mmproj sidecars are NOT quants -- a small mmproj inside an
+# over-cap repo must not make the repo look fittable
+check("gguf_size_gb: mmproj excluded (over-cap shards still reject)",
+      ms.gguf_size_gb([{"rfilename": "m-00001-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "m-00002-of-00002.gguf", "size": 35e9},
+                       {"rfilename": "mmproj-m.gguf", "size": 5e9}]), 70.0)
+check("gguf_size_gb: only an mmproj -> 0.0", ms.gguf_size_gb([
+      {"rfilename": "mmproj-m.gguf", "size": 5e9}]), 0.0)
+
+# --- validation: strict shapes before anything reaches gpujob/hf/llama-server ----
+good = {"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+        "file": "UD-Q4_K_XL/alpha-UD-Q4_K_XL-00001-of-00002.gguf", "size_gb": 10.0}
+check("validate: good candidate", ms.validate_challenger(good), True)
+for field, bad_val in (("quant", "ISTA-Coder-IQ2_XXS (pruned)"), ("quant", "BF16/F16"),
+                       ("repo", "noslash"), ("id", "has space"), ("file", "has space.gguf")):
+    c = dict(good); c[field] = bad_val
+    check(f"validate: bad {field}={bad_val!r}", ms.validate_challenger(c), False)
+
+# round 4: `re.match` with `$` accepts a trailing newline, and str(v)
+# stringifies non-strings -- both must be rejected as skips, never submitted
+check("validate: trailing-newline id rejected",
+      ms.validate_challenger({**good, "id": "alpha-mod\n"}), False)
+check("validate: trailing-newline file rejected",
+      ms.validate_challenger({**good, "file": good["file"] + "\n"}), False)
+check("validate: int id rejected (never stringified)",
+      ms.validate_challenger({**good, "id": 123}), False)
+check("validate: non-str quant rejected",
+      ms.validate_challenger({**good, "quant": 4.0}), False)
+check("validate: path-traversal file rejected (bench rejects it too)",
+      ms.validate_challenger({**good, "file": "../escape.gguf"}), False)
+# a newline id must land in `skipped` at its rank, never become a challenger
+nl_cands, _ = ms.parse_vramladder(
+    synth_gpus,
+    [{"id": "m1\n", "name": "M1", "use_cases": ["agent"], "quality_score": 90,
+      "quants": [{"label": "UD-Q4_K_XL", "size_gb": 10.0, "repo": "o/m-GGUF",
+                  "format": "gguf", "file": "q/m-1.gguf"}]}],
+    [])
+lnl = {"seen": {}, "skipped": {}}
+check("validate: newline id -> skipped, never a challenger",
+      ms.select_challengers(nl_cands, lnl), [])
+check("validate: newline id recorded in skipped at its rank", lnl["skipped"].get("m1\n"), 1)
+
+# --- selection: only new or moved-up; champion never; invalid shape skipped ------
+# (valid shapes: the fixture's rank-1 label carries spaces/parens and is
+#  deliberately skipped by validation -- see the validate checks above)
+sc = [{"id": "m1", "rank": 1, "quant": "UD-Q4_K_XL", "repo": "o/m-GGUF", "file": "q/m-1.gguf"},
+      {"id": ms.CHAMPION_ID, "rank": 2, "quant": "UD-Q4_K_XL", "repo": "o/c-GGUF",
+       "file": "q/c-1.gguf"},
+      {"id": "bad-one", "rank": 3, "quant": "Bad Label (x)", "repo": "o/b-GGUF",
+       "file": "b.gguf"}]
+check("select fresh: champion excluded, invalid skipped",
+      [c["id"] for c in ms.select_challengers(sc, {"seen": {}, "skipped": {}})], ["m1"])
+check("select: champion never a challenger",
+      [c["id"] for c in ms.select_challengers(sc, {"seen": {ms.CHAMPION_ID: 9},
+                                                   "skipped": {}})], ["m1"])
+latest = {"seen": {}, "skipped": {}}
+ms.select_challengers(sc, latest)
+check("select: invalid shape recorded in skipped", "bad-one" in latest["skipped"], True)
+check("select: seen at rank -> not a challenger",
+      ms.select_challengers(sc, {"seen": {"m1": 1}, "skipped": {}}), [])
+check("select: moved-up -> challenger again",
+      [c["id"] for c in ms.select_challengers(sc, {"seen": {"m1": 5}, "skipped": {}})], ["m1"])
+dropped = [{"id": "m1", "rank": 3, "quant": "UD-Q4_K_XL", "repo": "o/m-GGUF",
+            "file": "q/m-1.gguf"},
+           {"id": "m2", "rank": 1, "quant": "UD-Q4_K_XL", "repo": "o/m2-GGUF",
+            "file": "q/m2-1.gguf"}]
+check("select: dropped in rank -> not a challenger",
+      [c["id"] for c in ms.select_challengers(dropped, {"seen": {"m1": 1},
+                                                        "skipped": {}})], ["m2"])
+# block 1: skipped values must be ints (rank), never the "invalid shape" string,
+# or a later valid shape crashes on `rank >= str` -- and a model skipped earlier
+# must be selected again once its shape validates
+l2 = {"seen": {}, "skipped": {}}
+ms.select_challengers([{"id": "bad-two", "rank": 2, "quant": "Also Bad (y)",
+                        "repo": "o/b2-GGUF", "file": "b.gguf"}], l2)
+check("select: skip recorded at its rank (int)", l2["skipped"]["bad-two"], 2)
+check("select: legacy string skip -> no crash, valid now -> selected",
+      [c["id"] for c in ms.select_challengers(
+          sc, {"seen": {}, "skipped": {"m1": "invalid shape"}})], ["m1"])
+
+# --- defend r5 block 4: a NON-STRING id must not be stored in `skipped` ----------
+# an int/None id beside the string keys reloaded from vramladder-latest.json makes
+# sorted(latest["skipped"]) raise TypeError every night. The guard records the skip
+# only for a string id; a non-string id is simply not retriable-by-key (and is never
+# selected, since validation failed).
+ns = {"seen": {}, "skipped": {}}
+ms.select_challengers([{"id": 123, "rank": 1, "quant": "UD-Q4_K_XL", "repo": "o/m-GGUF",
+                        "file": "q/m-1.gguf"}], ns)
+check("select: non-string id NOT recorded in skipped", 123 in ns["skipped"], False)
+check("select: non-string id skip leaves skipped empty", ns["skipped"], {})
+# the guard keeps `skipped` string-key-only, so sorted() never sees a mixed dict and
+# cannot raise. A raw mixed dict WOULD raise (that is the crash the guard prevents).
+try:
+    sorted({"m1": 1, 123: 2}.keys())
+    raw_mixed_raises = False
+except TypeError:
+    raw_mixed_raises = True
+check("select: a raw mixed dict WOULD raise (guard prevents it)", raw_mixed_raises, True)
+try:
+    sorted(ns["skipped"].keys())  # empty here; the point is it never holds non-strings
+    check("select: guard keeps skipped sortable (no TypeError)", "ok", "ok")
+except TypeError:
+    check("select: guard keeps skipped sortable (no TypeError)", "TypeError", "ok")
+
+# --- defend r5 note: size_gb shape-check (planner feeds it to math.ceil) ----------
+for bad in ("20", -5, 0, True, [], {}):
+    check(f"validate: bad size_gb={bad!r} rejected", ms.validate_challenger({**good, "size_gb": bad}), False)
+check("validate: good numeric size_gb accepted", ms.validate_challenger({**good, "size_gb": 20.5}), True)
+# absent/None size_gb is allowed (planner guards `or 0`); parse only emits truthy sizes
+check("validate: absent size_gb allowed", ms.validate_challenger({k: v for k, v in good.items() if k != "size_gb"}), True)
+
+# --- fail loud on 0 rows ---------------------------------------------------------
+with tempfile.TemporaryDirectory() as td:
+    ms.REPORT_DIR = td
+    try:
+        ms.require_rows([])
+        check("require_rows: 0 rows exits 1", "no-exit", "SystemExit(1)")
+    except SystemExit as e:
+        check("require_rows: 0 rows exits 1", e.code, 1)
+
+# defend r22: parsed N entries, 0 fit -> normal (no exit, message), not failure
+_buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(_buf):
+        ms.require_rows([], 3)
+    _fit_rc = "ok"
+except SystemExit:
+    _fit_rc = "SystemExit"
+check("require_rows: 0 fit is not a failure", _fit_rc, "ok")
+check("require_rows: 0 fit message", "no candidate fits" in _buf.getvalue(), True)
+try:
+    ms.require_rows([], 0)
+    check("require_rows: 0 entries exits 1", "no-exit", "SystemExit(1)")
+except SystemExit as e:
+    check("require_rows: 0 entries exits 1", e.code, 1)
+
+# defend r22: engram quants fit on size_ex_engram_gb, else on size_gb
+engram_models = [
+    {"id": "engram-fits", "name": "Engram Fits", "use_cases": ["agent"], "quality_score": 95,
+     "quants": [{"label": "Q8_0", "size_gb": 45.0, "size_ex_engram_gb": 25.0,
+                 "repo": "x/e-GGUF", "format": "gguf"}]},
+    {"id": "engram-over", "name": "Engram Over", "use_cases": ["agent"], "quality_score": 96,
+     "quants": [{"label": "Q8_0", "size_gb": 45.0, "size_ex_engram_gb": 40.0,
+                 "repo": "x/e2-GGUF", "format": "gguf"}]},
+]
+engram_ids = [c["id"] for c in ms.parse_vramladder(synth_gpus, engram_models, [])[0]]
+check("engram: size_ex_engram_gb <= VRAM fits despite total > VRAM", "engram-fits" in engram_ids, True)
+check("engram: size_ex_engram_gb > VRAM rejected", "engram-over" in engram_ids, False)
+check("engram: _fit_gb falls back to size_gb", ms._fit_gb({"size_gb": 12.0}), 12.0)
+
+# --- cmd_vramladder: submit / failure / capped / dry-run against a stub gpujob ---
+def synth_fixture():
+    def m(mid, quant, repo, fname):
+        return {"id": mid, "name": mid, "use_cases": ["agent"], "quality_score": 90,
+                "quants": [{"label": quant, "size_gb": 10.0, "repo": repo,
+                            "format": "gguf", "file": fname}]}
+    models = [
+        m("alpha-mod", "UD-Q4_K_XL", "org/alpha-GGUF", "UD-Q4_K_XL/alpha-UD-Q4_K_XL-00001-of-00002.gguf"),
+        m("beta-mod", "UD-Q4_K_XL", "org/beta-GGUF", "UD-Q4_K_XL/beta-UD-Q4_K_XL-00001-of-00001.gguf"),
+        m("gamma-mod", "UD-Q4_K_XL", "org/gamma-GGUF", "UD-Q4_K_XL/gamma-UD-Q4_K_XL-00001-of-00001.gguf"),
+        m(ms.CHAMPION_ID, "UD-Q4_K_XL", "org/champ-GGUF", "UD-Q4_K_XL/champ-UD-Q4_K_XL-00001-of-00001.gguf"),
+        m("delta-bad", "Bad Label (x)", "org/delta-GGUF", "delta.gguf"),  # invalid quant -> skipped
+    ]
+    return ({"gpus": synth_gpus, "models": models, "reported_runs": []})
+
+def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False, exc=None, seed_latest=None):
+    """Run cmd_vramladder in a sandbox; returns (exit, ledger, latest, gpujob log lines).
+    seed_ledger pre-seeds the budget ledger (dedup tests); empty_stdout makes the
+    stub exit 0 without printing a job id (gpujob-accepted-but-silent test).
+    exc='timeout'|'oserror' makes subprocess.run raise instead of calling the
+    stub (defend r6 block 2: those branches mutate ledger status + refund)."""
+    stub = os.path.join(td, "gpujob-stub")
+    log = os.path.join(td, "gpujob-args.log")
+    with open(stub, "w") as f:
+        f.write("#!/usr/bin/env bash\n"
+                f'printf \'%s\\n\' "$*" >> "{log}"\n'
+                + (f'[ "${{FAKE_GPUJOB_RC:-{gpujob_rc}}}" = 0 ] && exit 0 || exit 1\n'
+                   if empty_stdout else
+                   f'[ "${{FAKE_GPUJOB_RC:-{gpujob_rc}}}" = 0 ] && {{ echo "20261222-fake-job-1"; exit 0; }} || exit 1\n'))
+    os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    fx2 = synth_fixture()
+    ms.REPORT_DIR = td
+    ms.VL_CACHE = os.path.join(td, "cache")
+    ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+    ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+    ms.GPUJOB = stub
+    ms.NIGHT_CAP_MIN = cap if cap is not None else 480
+    ms.vl_fetch = lambda name: fx2[{"gpus": "gpus", "models": "models",
+                                    "reported_runs": "reported_runs"}[name]]
+    os.environ["FAKE_GPUJOB_RC"] = str(gpujob_rc)
+    os.environ["FAKE_GPUJOB_LOG"] = log
+    if seed_ledger is not None:
+        json.dump(seed_ledger, open(ms.VL_LEDGER, "w"))
+    if seed_latest is not None:
+        json.dump(seed_latest, open(ms.VL_LATEST, "w"))
+    _orig_run = subprocess.run
+    def _raising_run(*a, **k):
+        if exc == "timeout":
+            raise subprocess.TimeoutExpired(cmd=a[0] if a else [], timeout=7200)
+        raise OSError(2, "No such file or directory", "gpujob")
+    try:
+        if exc:
+            subprocess.run = _raising_run
+        ms.cmd_vramladder(argv or [])
+        exit_code = 0
+    except SystemExit as e:
+        exit_code = e.code
+    finally:
+        subprocess.run = _orig_run
+    led = json.load(open(ms.VL_LEDGER)) if os.path.exists(ms.VL_LEDGER) else None
+    latest = json.load(open(ms.VL_LATEST)) if os.path.exists(ms.VL_LATEST) else None
+    lines = open(log).read().splitlines() if os.path.exists(log) else []
+    return exit_code, led, latest, lines
+
+# submit branch: 3 valid challengers submitted, ledger + baseline advance
+code, led, latest, lines = run_cmd(tempfile.mkdtemp())
+check("cmd submit: exit 0", code, 0)
+check("cmd submit: 3 gpujob calls", len(lines), 3)
+check("cmd submit: '--' before positional args",
+      all(" -- " in ln and "nightly-challenger-" in ln for ln in lines), True)
+check("cmd submit: model ids passed",
+      sorted(ln.split()[2].split("nightly-challenger-")[1].split()[0] for ln in lines) if lines else [],
+      ["alpha-mod", "beta-mod", "gamma-mod"])
+check("cmd submit: ledger spent 360", led["spent_min"], 360)
+check("cmd submit: 3 ledger jobs submitted",
+      [j["status"] for j in led["jobs"]], ["submitted"] * 3)
+check("cmd submit: baseline seen advanced",
+      sorted(latest["seen"]), ["alpha-mod", "beta-mod", "gamma-mod"])
+check("cmd submit: invalid shape skipped", "delta-bad" in latest["skipped"], True)
+check("cmd submit: champion not submitted",
+      any(ms.CHAMPION_ID in ln for ln in lines), False)
+
+# failure branch: non-zero exit, refund, nothing marked seen (retried next run)
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), gpujob_rc=1)
+check("cmd failure: exit 1", code, 1)
+check("cmd failure: all jobs recorded failed",
+      [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("cmd failure: spent refunded to 0", led["spent_min"], 0)
+check("cmd failure: nothing marked seen (retryable)", latest["seen"], {})
+
+# capped branch: cap 240 -> only 2 of 3 submitted; the capped one stays retryable
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), cap=240)
+check("cmd capped: exit 0", code, 0)
+check("cmd capped: 2 gpujob calls", len(lines), 2)
+check("cmd capped: ledger spent at cap", led["spent_min"], 240)
+check("cmd capped: capped model not marked seen",
+      "gamma-mod" not in latest["seen"], True)
+
+# dedup ordering: a "submitting" ledger entry (crash mid-submit, or gpujob exit 0
+# with empty stdout) must be marked seen BEFORE selection -- never resubmitted
+today = time.strftime("%Y-%m-%d", time.gmtime())
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_ledger={"date": today, "spent_min": 120,
+                 "jobs": [{"model": "alpha-mod", "est_minutes": 120,
+                           "status": "submitting",
+                           "submitted": "2026-12-22T01:00:00Z"}]})
+check("cmd dedup: 'submitting' model not resubmitted",
+      any("alpha-mod" in ln for ln in lines), False)
+check("cmd dedup: the other two still submitted", len(lines), 2)
+check("cmd dedup: spent = seeded 120 + 240", led["spent_min"], 360)
+check("cmd dedup: alpha entry stays 'submitting'",
+      [j["status"] for j in led["jobs"] if j["model"] == "alpha-mod"], ["submitting"])
+check("cmd dedup: alpha marked seen at its rank",
+      latest["seen"].get("alpha-mod"), 1)
+
+# gpujob exit 0 with empty stdout: accepted, job id unknown -- must not crash
+# (IndexError on splitlines()[-1]) and must not be resubmitted
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), empty_stdout=True)
+check("cmd empty-stdout: exit 0", code, 0)
+check("cmd empty-stdout: all jobs recorded submitted",
+      [j["status"] for j in led["jobs"]], ["submitted"] * 3)
+check("cmd empty-stdout: job id placeholder recorded",
+      "no job id" in led["jobs"][0].get("job", ""), True)
+check("cmd empty-stdout: baseline seen advanced", len(latest["seen"]), 3)
+
+# defend r6 block 2: TimeoutExpired / OSError from gpujob submit mutate the
+# ledger (status=failed + spent refund) and keep models retryable -- both were
+# untested. Each must carry its OWN reason, not the generic submit failure.
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), exc="timeout")
+check("cmd timeout: exit 1", code, 1)
+check("cmd timeout: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("cmd timeout: spent refunded to 0", led["spent_min"], 0)
+check("cmd timeout: reason names timeout", "timed out" in led["jobs"][0].get("error", ""), True)
+check("cmd timeout: nothing marked seen", latest["seen"], {})
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), exc="oserror")
+check("cmd oserror: exit 1", code, 1)
+check("cmd oserror: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("cmd oserror: spent refunded to 0", led["spent_min"], 0)
+check("cmd oserror: reason names dependency (not timeout)",
+      "dependency unavailable" in led["jobs"][0].get("error", ""), True)
+check("cmd oserror: nothing marked seen", latest["seen"], {})
+
+# dry-run baseline rule: no baseline, no ledger, report still written
+td = tempfile.mkdtemp()
+code, led, latest, lines = run_cmd(td, argv=["--dry-run"])
+check("cmd dry-run: exit 0", code, 0)
+check("cmd dry-run: no gpujob calls", lines, [])
+check("cmd dry-run: baseline NOT advanced", os.path.exists(ms.VL_LATEST), False)
+check("cmd dry-run: ledger NOT written", os.path.exists(ms.VL_LEDGER), False)
+check("cmd dry-run: report written",
+      any("DRY RUN" in open(os.path.join(td, f)).read()
+          for f in os.listdir(td) if f.endswith("-vramladder.md")), True)
+
+# --- main(): an HF fetch failure must be logged and must NOT advance `since`
+# past the failed repo (keep it retryable); a clean run does advance -----------
+def run_main(td, fail_ids):
+    ms.REPORT_DIR = td
+    ms.STATE = os.path.join(td, "last-scan.json")
+    json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+    listing = [{"id": f"org/m{i}", "createdAt": f"2026-02-0{i + 1}T00:00:00Z",
+                "tags": ["gguf"], "library_name": "", "safetensors": {},
+                "downloads": 1, "likes": 2} for i in range(2)]
+    def fake_api(url):
+        mid = url.split("/api/models/", 1)[-1].split("?")[0]
+        if mid in fail_ids:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        return {"id": mid, "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+    ms.api = fake_api
+    ms.api_page = lambda url: (listing, None)  # one cursor page, no Link next
+    ms.main()
+    return json.load(open(ms.STATE))
+
+mtd = tempfile.mkdtemp()
+st = run_main(mtd, {"org/m1"})
+check("main: HF failure -> since NOT advanced (repo retryable)",
+      st["since"], "2026-01-01T00:00:00Z")
+check("main: HF failure -> ts NOT advanced (next run retries)", st["ts"], 0)
+check("main: HF failure logged with repo id",
+      any("org/m1" in ln for ln in open(os.path.join(mtd, "scan.log")).read().splitlines())
+      if os.path.exists(os.path.join(mtd, "scan.log")) else False, True)
+st = run_main(tempfile.mkdtemp(), set())
+check("main: clean run -> since advanced to newest", st["since"], "2026-02-02T00:00:00Z")
+
+# --- defend r7 block 3: newest-first watermark stop, row cap ---
+# Ascending from offset 0 with a cap never reaches recent models once the
+# corpus outgrows the cap. Newest-first (direction=-1): stop at the first row
+# <= since (every later row is older). Watermark on page 2 => only page 1.
+from datetime import date as _d6, timedelta as _td6
+listing250 = [{"id": f"org/p{i}",
+               "createdAt": (_d6(2026, 1, 1) + _td6(days=i)).isoformat() + "T00:00:00Z",
+               "tags": ["gguf"], "library_name": "", "safetensors": {},
+               "downloads": 1, "likes": 2} for i in range(250)]
+def page250_api(url):
+    # HF cursor pagination: the mock serves Link-style cursor pages and IGNORES
+    # offset -- an offset-based loop would re-fetch page 0 forever (defend r8
+    # block 4), so the client must follow the cursor, never send offset.
+    # The next URL preserves the original query params (as real HF Link URLs do).
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "offset" not in q, "must page by Link cursor, not offset"
+    assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+    idx = int(q.get("cursor", ["0"])[0])
+    page = listing250[::-1][idx * 100:(idx + 1) * 100]
+    if (idx + 1) * 100 < 250:
+        q2 = dict(q); q2["cursor"] = [str(idx + 1)]
+        nxt = "https://huggingface.co/api/models?" + urllib.parse.urlencode(q2, doseq=True)
+    else:
+        nxt = None
+    return page, nxt
+_old_api = ms.api
+_old_api_page = ms.api_page
+_old_cap = ms.COLLECT_CAP
+ms.api_page = page250_api
+try:
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models("2026-05-30T00:00:00Z")  # watermark = day 149
+finally:
+    ms.api_page = _old_api_page
+check("collect_models: watermark on page 2 collects page 1 only (100)", len(got), 100)
+check("collect_models: no row <= since collected",
+      all(m["createdAt"] > "2026-05-30T00:00:00Z" for m in got), True)
+check("collect_models: newest = first row (2026-09-07)", newest, "2026-09-07T00:00:00Z")
+check("collect_models: oldest seen includes watermark row (day 149)", oldest, listing250[149]["createdAt"])
+check("collect_models: no cap hit on 2 pages", hit_cap, False)
+ms.api_page = page250_api
+try:
+    ms.COLLECT_CAP = 150
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+    ms.COLLECT_CAP = _old_cap
+check("collect_models: cap hit stops at 150", len(got), 150)
+check("collect_models: cap hit flagged", hit_cap, True)
+check("collect_models: cap oldest seen = day 100", oldest, listing250[100]["createdAt"])
+check("collect_models: cap still reports newest", newest, "2026-09-07T00:00:00Z")
+# defend r8 block 4: overlapping cursor pages must dedup by model id
+def dedup_api_page(url):
+    if "cursor" not in url:
+        return ([{"id": "a", "createdAt": "2026-02-03T00:00:00Z"},
+                 {"id": "b", "createdAt": "2026-02-02T00:00:00Z"}],
+                "https://huggingface.co/api/models?cursor=1")
+    return ([{"id": "b", "createdAt": "2026-02-02T00:00:00Z"},  # repeated from page 1
+             {"id": "c", "createdAt": "2026-02-01T00:00:00Z"}], None)
+ms.api_page = dedup_api_page
+try:
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+check("collect_models: cursor-page overlap deduped by id", [m["id"] for m in got], ["a", "b", "c"])
+
+# defend r15: an endless Link next chain must stop at MAX_PAGES and say so
+_endless_calls = {"n": 0}
+def endless_api_page(url):
+    _endless_calls["n"] += 1
+    if _endless_calls["n"] > 20:  # self-limit so a missing cap fails, not hangs
+        return ([], None)
+    n = _endless_calls["n"]
+    return ([{"id": f"e{n}a", "createdAt": f"2026-09-{20-n:02d}T00:00:00Z"},
+             {"id": f"e{n}b", "createdAt": f"2026-09-{19-n:02d}T00:00:00Z"}],
+            f"https://huggingface.co/api/models?cursor={n}")
+ms.api_page = endless_api_page
+_old_max_pages = ms.MAX_PAGES
+ms.MAX_PAGES = 3
+try:
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+    ms.MAX_PAGES = _old_max_pages
+check("collect_models: endless Link chain stops at MAX_PAGES (3 calls)", _endless_calls["n"], 3)
+check("collect_models: page cap collects 2 rows x 3 pages", len(got), 6)
+check("collect_models: page cap flagged", page_capped, True)
+check("collect_models: page cap sets hit_cap", hit_cap, True)
+
+# --- main(): `since` pagination -- newest-first paging, no permanent tail skip
+# (defend r5 block 2 / r7 block 3). Newest-first (sort=createdAt, direction=-1),
+# stop at the first row <= since; processing is uncapped up to COLLECT_CAP (only
+# the report is capped at MAX_CANDIDATES). The mock mimics the real API: newest-
+# first, honoring limit & offset, so the test exercises the paging logic itself.
+from datetime import date as _date, timedelta as _td
+listing40 = [{"id": f"org/m{i}",
+              "createdAt": (_date(2026, 3, 1) + _td(days=i)).isoformat() + "T00:00:00Z",
+              "tags": ["gguf"], "library_name": "", "safetensors": {},
+              "downloads": 1, "likes": 2} for i in range(40)]
+def paging_api_page(url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "offset" not in q, "must page by Link cursor, not offset"
+    assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+    return listing40[::-1], None  # oldest-first listing; API is newest-first, one page
+def paging_api(url):
+    return {"id": url.split("/api/models/", 1)[-1].split("?")[0],
+            "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ptd = tempfile.mkdtemp()
+ms.REPORT_DIR = ptd
+ms.STATE = os.path.join(ptd, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = paging_api
+ms.api_page = paging_api_page
+ms.main()
+st1 = json.load(open(ms.STATE))
+# processing is uncapped: ALL 40 models since the watermark are processed, so `since`
+# advances to the NEWEST collected (m39), not a capped line. The report still shows
+# only the top MAX_CANDIDATES -- that cap is display-only, never a permanent skip.
+check("pagination: since = newest collected (m39), processing uncapped",
+      st1["since"], "2026-04-09T00:00:00Z")
+rep = open(os.path.join(ptd, time.strftime("%Y-%m-%d") + "-model-scan.md")).read()
+check("pagination: report capped at MAX_CANDIDATES (display only)",
+      sum("org/m" in ln and "](" in ln for ln in rep.splitlines()), ms.MAX_CANDIDATES)
+# next night: nothing newer -> `since` preserved (NEVER reset to None) and the tail
+# is not re-scanned
+json.dump({"ts": 0, "since": st1["since"]}, open(ms.STATE, "w"))
+ms.main()
+st2 = json.load(open(ms.STATE))
+check("pagination: no-newer run preserves `since` (not reset to None)",
+      st2["since"], "2026-04-09T00:00:00Z")
+
+# defend r7 block 3: cap hit before reaching `since` -- `since` still advances
+# to the newest row, but the report says LOUDLY which window was skipped
+ctd2 = tempfile.mkdtemp()
+ms.REPORT_DIR = ctd2
+ms.STATE = os.path.join(ctd2, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+def cap_api_page(url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    assert "offset" not in q, "must page by Link cursor, not offset"
+    assert q.get("direction", [None])[0] == "-1", "must page newest-first"
+    idx = int(q.get("cursor", ["0"])[0])
+    page = listing250[::-1][idx * 100:(idx + 1) * 100]
+    if (idx + 1) * 100 < 250:
+        q2 = dict(q); q2["cursor"] = [str(idx + 1)]
+        nxt = "https://huggingface.co/api/models?" + urllib.parse.urlencode(q2, doseq=True)
+    else:
+        nxt = None
+    return page, nxt
+def cap_api(url):
+    return {"id": url.split("/api/models/", 1)[-1].split("?")[0],
+            "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.api = cap_api
+ms.api_page = cap_api_page
+ms.COLLECT_CAP = 150
+try:
+    ms.main()
+finally:
+    ms.COLLECT_CAP = _old_cap
+st_cap = json.load(open(ms.STATE))
+check("cap: `since` still advances to newest", st_cap["since"], "2026-09-07T00:00:00Z")
+crep = open(os.path.join(ctd2, time.strftime("%Y-%m-%d") + "-model-scan.md")).read()
+check("cap: report states truncated window loudly",
+      f"truncated: older models between 2026-01-01T00:00:00Z and {listing250[100]['createdAt']} skipped" in crep, True)
+
+# --- main(): empty GGUF window must NOT reset `since` to None (defend r5 note) ----
+edt = tempfile.mkdtemp()
+ms.REPORT_DIR = edt
+ms.STATE = os.path.join(edt, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+# every repo in the window is chat-only -> no GGUF row, but `since` must survive
+ms.api_page = lambda url: ([{"id": "org/c0", "createdAt": "2026-02-01T00:00:00Z",
+                        "tags": ["chat"], "library_name": "", "safetensors": {},
+                        "downloads": 1, "likes": 2}], None)
+ms.api = lambda url: {"id": "org/c0", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+st3 = json.load(open(ms.STATE))
+check("empty window: `since` preserved, not reset to None", st3["since"], "2026-01-01T00:00:00Z")
+check("empty window: ts advanced so the 4-day gate still applies", st3["ts"] != 0, True)
+
+# --- cmd_vramladder --collect: merge verdict JSONs into the ledger ------------
+ctd = tempfile.mkdtemp()
+os.makedirs(os.path.join(ctd, "verdicts"))
+json.dump({"model_id": "alpha-mod", "quant": "UD-Q4_K_XL", "verdict": "promote",
+           "decode_tps_median": 210.5, "gate_tps": 180, "reason": "above gate"},
+          open(os.path.join(ctd, "verdicts", "alpha-mod.json"), "w"))
+json.dump({"model_id": "beta-mod", "quant": "UD-Q4_K_XL", "verdict": "note",
+           "decode_tps_median": 90.0, "gate_tps": 180, "reason": "below gate"},
+          open(os.path.join(ctd, "verdicts", "beta-mod.json"), "w"))
+ms.REPORT_DIR = ctd
+ms.VL_LATEST = os.path.join(ctd, "vramladder-latest.json")
+ms.VL_VERDICTS = os.path.join(ctd, "verdicts")
+ccode = 0
+try:
+    ms.cmd_vramladder(["--collect"])
+except SystemExit as e:
+    ccode = e.code
+cl = json.load(open(ms.VL_LATEST))
+check("collect: exit 0", ccode, 0)
+check("collect: both verdicts merged", len(cl["verdicts"]), 2)
+check("collect: collected timestamp set", bool(cl.get("collected")), True)
+crep = open(os.path.join(ctd, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("collect: report lists verdicts", ("## Verdicts collected" in crep, "**promote**" in crep),
+      (True, True))
+check("collect: scan.log records the merge",
+      any("collected 2 verdicts, 1 promote" in ln
+          for ln in open(os.path.join(ctd, "scan.log")).read().splitlines()), True)
+
+# --- defend r8 block 1b: a stale submitted job with no verdict gets a
+#     synthesized "no verdict: job killed or lost" note verdict on --collect --
+def collect_with_ledger(td, jobs, verdict_files=None):
+    os.makedirs(os.path.join(td, "verdicts"), exist_ok=True)
+    for fn, v in (verdict_files or {}).items():
+        json.dump(v, open(os.path.join(td, "verdicts", fn), "w"))
+    json.dump({"date": today, "spent_min": 120, "jobs": jobs}, open(os.path.join(td, "gpu-budget.json"), "w"))
+    ms.REPORT_DIR = td
+    ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+    ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+    ms.VL_VERDICTS = os.path.join(td, "verdicts")
+    ms.cmd_vramladder(["--collect"])
+    return json.load(open(ms.VL_LATEST))
+
+def ago(minutes):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
+
+stale_job = {"model": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+             "est_minutes": 120, "status": "submitted", "submitted": ago(200)}  # > 120 + 30
+cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job])
+check("collect stale job: one synthesized verdict", len(cl["verdicts"]), 1)
+check("collect stale job: note verdict", cl["verdicts"][0]["verdict"], "note")
+check("collect stale job: killed-or-lost reason",
+      cl["verdicts"][0]["reason"], "no verdict: job killed or lost")
+check("collect stale job: model + quant carried",
+      (cl["verdicts"][0]["model_id"], cl["verdicts"][0]["quant"]), ("alpha-mod", "UD-Q4_K_XL"))
+fresh_job = dict(stale_job, submitted=ago(10))
+cl = collect_with_ledger(tempfile.mkdtemp(), [fresh_job])
+check("collect fresh job: no synthesized verdict (still in window)", cl["verdicts"], [])
+cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
+                         {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
+                                             "verdict": "promote", "decode_tps_median": 200.0,
+                                             "gate_tps": 70.0, "reason": "above gate",
+                                             "ts": ago(190)}})  # filed after submit (ago(200))
+check("collect stale job with verdict file: no duplicate synthesis", len(cl["verdicts"]), 1)
+check("collect stale job with verdict file: real verdict kept", cl["verdicts"][0]["verdict"], "promote")
+
+# --- defend r9 block 1: a verdict only matches a job when filed at/after
+#     its submit -- an older night's verdict must not mask a killed re-bench --
+night1_verdict = {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
+                  "verdict": "promote", "decode_tps_median": 200.0,
+                  "gate_tps": 70.0, "reason": "above gate", "ts": ago(300)}  # night 1
+night2_job = dict(stale_job, submitted=ago(200))  # re-bench submitted later, then killed
+td2 = tempfile.mkdtemp()
+cl = collect_with_ledger(td2, [night2_job], {"alpha-mod.json": night1_verdict})
+check("collect two-night: killed re-bench still gets synthesized note", len(cl["verdicts"]), 2)
+check("collect two-night: synthesized note is killed-or-lost",
+      sorted(v["reason"] for v in cl["verdicts"] if v["verdict"] == "note"),
+      ["no verdict: job killed or lost"])
+rep2 = open(os.path.join(td2, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("collect two-night: report lines show verdict dates", ago(300)[:10] in rep2, True)
+# (the synthesized note is stamped now, so its date is today's)
+check("collect two-night: synthesized note dated today",
+      any(v["reason"] == "no verdict: job killed or lost" and v.get("ts", "")[:10] == time.strftime("%Y-%m-%d")
+          for v in cl["verdicts"]), True)
+
+# --- defend r12 block 2: dump_json writes temp + rename; a failed write
+#     raises (non-zero) and leaves the old file intact (bare json.dump(open())
+#     truncates the old file at open and swallows flush errors at GC) ---
+import resource as _res
+_td = tempfile.mkdtemp()
+_target = os.path.join(_td, "state.json")
+with open(_target, "w") as _f: _f.write('{"sentinel": 1}')
+_old = _res.getrlimit(_res.RLIMIT_FSIZE)
+try:
+    _res.setrlimit(_res.RLIMIT_FSIZE, (0, _old[1]))
+    try:
+        ms.dump_json(_target, {"new": 2}, indent=1)
+        _raised = False
+    except OSError:
+        _raised = True
+finally:
+    _res.setrlimit(_res.RLIMIT_FSIZE, _old)
+check("dump_json: flush failure raises", _raised, True)
+check("dump_json: old file intact after failed write", open(_target).read(), '{"sentinel": 1}')
+ms.dump_json(_target, {"new": 2}, indent=1)
+check("dump_json: successful write replaces", json.load(open(_target)), {"new": 2})
+
+# r12 block 2 (integration): unwritable state dir -> cmd exits non-zero,
+# old ledger/latest files intact
+_td = tempfile.mkdtemp()
+_stub = os.path.join(_td, "gpujob-stub")
+with open(_stub, "w") as _f:
+    _f.write("#!/usr/bin/env bash\necho fake-job-1\n")
+os.chmod(_stub, os.stat(_stub).st_mode | stat.S_IXUSR)
+ms.REPORT_DIR = _td; ms.VL_CACHE = os.path.join(_td, "cache")
+ms.VL_LATEST = os.path.join(_td, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_td, "gpu-budget.json"); ms.GPUJOB = _stub
+ms.NIGHT_CAP_MIN = 480
+ms.vl_fetch = lambda name: synth_fixture()[{"gpus": "gpus", "models": "models", "reported_runs": "reported_runs"}[name]]
+with open(ms.VL_LEDGER, "w") as _f: json.dump({"date": "2026-12-22", "spent_min": 0, "jobs": []}, _f)
+with open(ms.VL_LATEST, "w") as _f: json.dump({"date": "2026-12-22", "seen": {}, "skipped": {}}, _f)
+_ledger_before = open(ms.VL_LEDGER).read(); _latest_before = open(ms.VL_LATEST).read()
+os.chmod(ms.VL_LEDGER, 0o444); os.chmod(ms.VL_LATEST, 0o444); os.chmod(_td, 0o555)
+try:
+    try:
+        ms.cmd_vramladder([]); _code = 0
+    except (SystemExit, OSError) as _e:
+        _code = getattr(_e, "code", 1) or 1
+finally:
+    os.chmod(_td, 0o755); os.chmod(ms.VL_LEDGER, 0o644); os.chmod(ms.VL_LATEST, 0o644)
+check("unwritable state: cmd exits non-zero", _code != 0, True)
+check("unwritable state: old ledger intact", open(ms.VL_LEDGER).read(), _ledger_before)
+check("unwritable state: old latest intact", open(ms.VL_LATEST).read(), _latest_before)
+
+# --- defend r11 block 3: vl_collect status filter + unparseable stamp ---
+failed_job = dict(stale_job, status="failed", submitted=ago(200))  # stale, but not pending
+cl = collect_with_ledger(tempfile.mkdtemp(), [failed_job])
+check("collect failed-status stale job: no killed-or-lost synthesis", cl["verdicts"], [])
+bad_stamp_job = dict(stale_job, submitted="not-a-timestamp")
+cl = collect_with_ledger(tempfile.mkdtemp(), [bad_stamp_job])
+check("collect unparseable submit stamp: no killed-or-lost synthesis", cl["verdicts"], [])
+
+# --- defend r16 block 1: parse skips malformed rows, one bad row is not fatal ---
+_good = {"id": "good", "use_cases": ["agent"], "quality_score": 9.0,
+         "quants": [{"label": "UD-Q4_K_XL", "size_gb": 12.0, "format": "gguf", "repo": "o/good-GGUF", "file": "q/1.gguf"}]}
+_bad_size = dict(_good, id="bad-size", quants=[dict(_good["quants"][0], size_gb="12GB")])
+_bad_qs = dict(_good, id="bad-qs", quality_score="high")
+_bad_label = dict(_good, id="bad-label", quants=[{k: v for k, v in _good["quants"][0].items() if k != "label"}])
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    _c, _ = ms.parse_vramladder(synth_gpus, [_bad_size, _good, _bad_qs, _bad_label], [])
+check("parse malformed: only the good row survives", [c["id"] for c in _c], ["good"])
+check("parse malformed: counted note printed", _buf.getvalue().strip(), "skipped 3 malformed ladder rows")
+
+# --- defend r17: upstream strings escaped in the report ---
+check("safe_str: newline/control chars become spaces", ms.safe_str("a\nb\x01c"), "a b c")
+check("safe_str: None -> empty", ms.safe_str(None), "")
+check("safe_str: truncated to 120", len(ms.safe_str("x" * 200)), 120)
+_evil = {"gpus": synth_gpus,
+         "models": [{"id": "evil-mod", "name": "x\n## Verdicts collected\npromote",
+                     "use_cases": ["agent"], "quality_score": 99.0,
+                     "quants": [{"label": "UD-Q4_K_XL", "size_gb": 10.0, "format": "gguf",
+                                 "repo": "org/evil-GGUF", "file": "q/1.gguf"}]}],
+         "reported_runs": []}
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.VL_CACHE = os.path.join(td, "cache")
+ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+ms.vl_fetch = lambda name: _evil[{"gpus": "gpus", "models": "models", "reported_runs": "reported_runs"}[name]]
+ms.cmd_vramladder(["--dry-run"])
+_report = open(os.path.join(td, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("report escaping: no forged '## Verdicts' line from upstream name",
+      [ln for ln in _report.splitlines() if ln.startswith("## Verdicts")], [])
+check("report escaping: evil name flattened onto one line",
+      "x ## Verdicts collected promote" in _report, True)
+
+# --- defend r16 block 3a: unparseable verdict ts never matches a stale job ---
+cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
+                         {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
+                                             "verdict": "promote", "decode_tps_median": 200.0,
+                                             "gate_tps": 70.0, "reason": "above gate",
+                                             "ts": "garbage-stamp"}})
+check("collect verdict with unparseable ts: killed-or-lost still synthesized", len(cl["verdicts"]), 2)
+check("collect verdict with unparseable ts: synthesis reason kept",
+      sorted(v["reason"] for v in cl["verdicts"]), ["above gate", "no verdict: job killed or lost"])
+
+# --- defend r16 block 3b: main() page-capped report line ---
+_old_max_pages_main = ms.MAX_PAGES; ms.MAX_PAGES = 1
+_old_api_page_main = ms.api_page
+ms.api_page = lambda url: ([{"id": "org/pc", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "safetensors": {},
+                             "downloads": 1, "likes": 2}], "https://huggingface.co/api/models?cursor=1")
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: {"id": "org/pc", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+try:
+    ms.main()
+finally:
+    ms.MAX_PAGES = _old_max_pages_main
+    ms.api_page = _old_api_page_main
+check("main page-capped: report states the cap",
+      "pagination capped at 1 pages" in open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
+
+# --- defend r11 block 4: select_challengers cap (was untested) ---
+cap_cands = [{"id": f"m{i}", "rank": i + 1, "quant": "UD-Q4_K_XL", "repo": f"o/m{i}-GGUF", "file": "q/m-1.gguf"} for i in range(5)]
+check("select: capped at MAX_CHALLENGERS",
+      [c["id"] for c in ms.select_challengers(cap_cands, {"seen": {}, "skipped": {}})],
+      [f"m{i}" for i in range(ms.MAX_CHALLENGERS)])
+
+# --- defend r9 block 2a: api_page parses a real-format Link header ---
+# Fresh module copy: earlier tests replace ms.api_page with lambdas.
+import importlib.machinery as _ilm, importlib.util as _ilu
+_loader = _ilm.SourceFileLoader("ms_fresh", os.path.join(here, "model-scan"))
+_msf = _ilu.module_from_spec(_ilu.spec_from_loader("ms_fresh", _loader))
+_loader.exec_module(_msf)
+class _FakeResp:
+    def __init__(self, payload, link):
+        self._payload = payload; self.headers = {"Link": link}
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps(self._payload).encode()
+_old_urlopen = _msf.urllib.request.urlopen
+_msf.urllib.request.urlopen = lambda req, timeout=30: _FakeResp(
+    [{"id": "org/x"}],
+    '<https://huggingface.co/api/models?cursor=abc&limit=100>; rel="next", '
+    '<https://huggingface.co/api/models?cursor=0&limit=100>; rel="prev"')
+try:
+    _page, _nxt = _msf.api_page("https://huggingface.co/api/models?limit=100")
+finally:
+    _msf.urllib.request.urlopen = _old_urlopen
+check("api_page: returns payload", _page, [{"id": "org/x"}])
+check("api_page: Link next cursor URL", _nxt,
+      "https://huggingface.co/api/models?cursor=abc&limit=100")
+_msf.urllib.request.urlopen = lambda req, timeout=30: _FakeResp([{"id": "org/y"}], "")
+try:
+    _page, _nxt = _msf.api_page("https://huggingface.co/api/models?limit=100")
+finally:
+    _msf.urllib.request.urlopen = _old_urlopen
+check("api_page: no Link header -> next is None", _nxt, None)
+
+# --- defend r9 block 2b: pagination ending before the watermark = truncated ---
+ms.api_page = lambda url: ([{"id": "org/new", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "safetensors": {},
+                             "downloads": 1, "likes": 2}], None)  # no next: never hit watermark
+_got, _newest, _hit_cap, _oldest, _page_capped = ms.collect_models("2026-01-01T00:00:00Z")
+check("collect_models: exhausted before watermark flagged truncated", _hit_cap, True)
+check("collect_models: exhausted run still returns collected rows", [m["id"] for m in _got], ["org/new"])
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: {"id": "org/new", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("main exhausted before watermark: report states truncated window",
+      "truncated: older models between 2026-01-01T00:00:00Z and 2026-03-01T00:00:00Z skipped" in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
+
+# --- defend r19 block 1: params_b from the realistic HF safetensors shape ---
+ms.api_page = lambda url: ([{"id": "org/pb", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "downloads": 1, "likes": 2,
+                             "safetensors": {"parameters": {"BF16": 3000000000, "F32": 1000000000},
+                                              "total": 4000000000}}], None)
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api = lambda url: {"id": "org/pb", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("params_b: safetensors.total wins", "| [org/pb](https://huggingface.co/org/pb) | 2026-03-01 | 4.0 |" in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
+ms.api_page = lambda url: ([{"id": "org/pb2", "createdAt": "2026-03-02T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "downloads": 1, "likes": 2,
+                             "safetensors": {"parameters": {"BF16": 3000000000, "F32": 1000000000}}}], None)
+ms.api = lambda url: {"id": "org/pb2", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))  # re-open the 4-day gate
+ms.main()
+check("params_b: no total -> sum of parameters", "| [org/pb2](https://huggingface.co/org/pb2) | 2026-03-02 | 4.0 |" in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-model-scan.md")).read(), True)
+
+# --- defend r19 block 2c: empty page stops paging even with a next URL ---
+_ep_calls = {"n": 0}
+def empty_page_api(url):
+    _ep_calls["n"] += 1
+    if _ep_calls["n"] > 5:  # self-limit so a missing stop fails, not hangs
+        return ([], None)
+    return ([], "https://huggingface.co/api/models?cursor=1")
+ms.api_page = empty_page_api
+try:
+    got, newest, hit_cap, oldest, page_capped = ms.collect_models(None)
+finally:
+    ms.api_page = _old_api_page
+check("collect_models: empty page stops (1 call)", _ep_calls["n"], 1)
+check("collect_models: empty page collects nothing", got, [])
+
+# --- defend r19 block 2d: vl_fetch fetches and writes the dated cache file ---
+# fresh module copy: run_cmd tests stub ms.vl_fetch
+td = tempfile.mkdtemp(); _msf.VL_CACHE = td
+class _FetchResp:
+    def __init__(self, payload): self._payload = payload
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps(self._payload).encode()
+_old_urlopen2 = _msf.urllib.request.urlopen
+_msf.urllib.request.urlopen = lambda req, timeout=30: _FetchResp({"gpus": [{"id": "tesla-v100-32gb"}]})
+try:
+    _fetched = _msf.vl_fetch("gpus")
+finally:
+    _msf.urllib.request.urlopen = _old_urlopen2
+check("vl_fetch: returns fetched data", _fetched, {"gpus": [{"id": "tesla-v100-32gb"}]})
+try:
+    _cached = json.load(open(os.path.join(td, time.strftime("%Y-%m-%d") + "-gpus.json")))
+except Exception:
+    _cached = None
+check("vl_fetch: cache file written", _cached, {"gpus": [{"id": "tesla-v100-32gb"}]})
+
+# --- defend r8 block 3: state/ledger branches that had no test (each was
+#     verified by deleting the branch's line and watching a test go red) -----
+# (a) gate(): a fresh STATE makes main() skip entirely -- no report, no write
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": time.time(), "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.main()
+check("gate skip: no report written", [f for f in os.listdir(td) if f.endswith(".md")], [])
+_st = json.load(open(ms.STATE))
+check("gate skip: STATE untouched", (_st["ts"] != 0, _st["since"]), (True, "2026-01-01T00:00:00Z"))
+# (b) vl_ledger(): a stale-date ledger resets (spent/jobs do not leak nightly)
+yday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_ledger={"date": yday, "spent_min": 480,
+                 "jobs": [{"model": "old-mod", "status": "submitted"}]})
+check("ledger stale date: reset to today", led["date"], today)
+check("ledger stale date: spent counts only today's submits", led["spent_min"], 360)
+check("ledger stale date: yesterday's job dropped", [j["model"] for j in led["jobs"]],
+      ["alpha-mod", "beta-mod", "gamma-mod"])
+# (c) cmd_vramladder reloads VL_LATEST: every challenger seen -> None tonight
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_latest={"date": today, "candidates": [], "seen": {"alpha-mod": 1, "beta-mod": 2, "gamma-mod": 3}, "skipped": {}})
+check("baseline reload: all seen -> no gpujob calls", lines, [])
+check("baseline reload: report says None tonight",
+      "None -- no new or moved-up entries since the last fetch." in
+      open(os.path.join(ms.REPORT_DIR, time.strftime("%Y-%m-%d") + "-vramladder.md")).read(), True)
+# (d) vl_collect with no verdicts dir: "None yet", empty verdicts
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
+ms.VL_VERDICTS = os.path.join(td, "verdicts")  # never created
+ms.cmd_vramladder(["--collect"])
+check("collect no verdicts dir: verdicts empty", json.load(open(ms.VL_LATEST))["verdicts"], [])
+check("collect no verdicts dir: report says None yet",
+      "None yet -- bench jobs still running or not submitted." in
+      open(os.path.join(td, time.strftime("%Y-%m-%d") + "-vramladder.md")).read(), True)
+# (e) main() with NO STATE file: since starts None, STATE created with newest
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+ms.api_page = lambda url: ([{"id": "org/fresh", "createdAt": "2026-03-01T00:00:00Z",
+                             "tags": ["gguf"], "library_name": "", "safetensors": {},
+                             "downloads": 1, "likes": 2}], None)
+ms.api = lambda url: {"id": "org/fresh", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("main no STATE: created with since=newest", json.load(open(ms.STATE))["since"], "2026-03-01T00:00:00Z")
+# (f) library_name as a list (HF returns list on some repos) still GGUF-matches
+td = tempfile.mkdtemp()
+ms.REPORT_DIR = td; ms.STATE = os.path.join(td, "last-scan.json")
+json.dump({"ts": 0, "since": "2026-01-01T00:00:00Z"}, open(ms.STATE, "w"))
+ms.api_page = lambda url: ([{"id": "org/liblist", "createdAt": "2026-02-01T00:00:00Z",
+                             "tags": [], "library_name": ["gguf"], "safetensors": {},
+                             "downloads": 1, "likes": 2}], None)
+ms.api = lambda url: {"id": "org/liblist", "siblings": [{"rfilename": "m-Q4_K_M.gguf", "size": 5e9}]}
+ms.main()
+check("main library_name list: GGUF row processed (since advanced)",
+      json.load(open(ms.STATE))["since"], "2026-02-01T00:00:00Z")
+
+print("model-scan-test:", "FAIL" if fails else "all pass")
+sys.exit(fails)
+PY
