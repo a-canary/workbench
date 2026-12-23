@@ -80,6 +80,10 @@ ticket escape '.metadata.workflow="../outside"'
 ok "nothing ineligible is dispatched" '[ "$(runs)" = 0 ]'
 ok "unlabelled backlog is never touched" '[ "$(status no-label)" = open ] && ! grep -q no-label "$T/out"'
 
+reset; ticket noroots
+env -u BR_ROOTS HOME="$T/outside" "$here/bead-run" tick >/dev/null 2>&1
+ok "no allowlist configured: nothing runs" '[ "$(runs)" = 0 ]'
+
 reset; touch "$FAKE_HERDR/hold"
 for i in 1 2 3 4 5 6; do ticket "t-$i"; done
 "$here/bead-run" tick >/dev/null 2>&1 & "$here/bead-run" tick >/dev/null 2>&1 & "$here/bead-run" tick >/dev/null 2>&1 & wait

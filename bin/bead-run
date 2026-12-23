@@ -5,7 +5,7 @@
 #   bead-run work BEAD          inside that pane: one ticket until its check passes or its time runs out
 #
 # A ticket is dispatched only with ALL of: label auto-dispatch; metadata
-#   repo       absolute path under BR_ROOTS (never llc, trading or vault)
+#   repo       absolute path under BR_ROOTS or ~/.config/workbench/bead-run-roots (never llc, trading or vault)
 #   workflow   folder relative to repo, with CONTEXT.md and check.sh committed at HEAD
 #   model      v100/<id> (local) or ollama-cloud/<id>
 #   budget_min 1..75 (below throttled-dispatch's 80/90 min notice/kill)
@@ -14,7 +14,7 @@ set -uo pipefail
 self=$(readlink -f "$0") here=$(dirname "$(readlink -f "$0")")
 S=${BR_STATE:-$HOME/vault/director/state/bead-run}
 BD_REPO=${BR_BD_REPO:-$HOME/repos}
-ROOTS=${BR_ROOTS:-/mnt/fast/studios/workbench:/mnt/fast/studios/ml-rnd:/mnt/fast/studios/ndivisible}
+ROOTS=${BR_ROOTS:-$(cat "$HOME/.config/workbench/bead-run-roots" 2>/dev/null)}  # a:b:c; unset = nothing runs
 CAP=${BR_CAP:-4}; [[ $CAP =~ ^[0-4]$ ]] || CAP=4   # at most 4 workers, lower is allowed
 SANDBOX=${BR_SANDBOX:-$here/worker-sandbox}
 HERDR=${BR_HERDR:-herdr} BD=${BR_BD:-bd}
@@ -103,7 +103,7 @@ launch() {
   rm -f "$S/panes/$bead"
   cmd="env"
   for v in BR_STATE="$S" BR_BD_REPO="$BD_REPO" BR_ROOTS="$ROOTS" BR_CAP="$CAP" BR_SANDBOX="$SANDBOX" \
-    BR_HERDR="$HERDR" BR_BD="$BD" BR_PANE="$pane" PATH="$PATH"; do cmd+=" $(printf '%q' "$v")"; done
+    BR_HERDR="$HERDR" BR_BD="$BD" BR_PANE="$pane" BR_WORKSPACE="${BR_WORKSPACE:-}" PATH="$PATH"; do cmd+=" $(printf '%q' "$v")"; done
   "$HERDR" pane run "$pane" "$cmd bash $(printf '%q' "$self") work $bead" >/dev/null
   for _ in $(seq 100); do [ -s "$S/panes/$bead" ] && break; sleep 0.1; done
   if [ ! -s "$S/panes/$bead" ]; then "$HERDR" pane close "$pane" >/dev/null 2>&1; return 1; fi
