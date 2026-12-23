@@ -295,8 +295,9 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
     quality_score desc, then reported decode tok/s desc. Pure; returns a list.
     The fit ceiling is VRAM, not VRAM+RAM: the bench launches with -ngl 999 (full
     GPU offload) under a 40 GiB job-RAM cap, so a quant above VRAM either fails to
-    load or runs mostly from DDR4, far below the gate (defend r5). A proven run
-    outranks the ceiling: it is evidence the quant actually runs on this GPU."""
+    load or runs mostly from DDR4, far below the gate (defend r5). Proven runs do
+    not outrank the ceiling: the bench runs -ngl 999 -c 16384, so a proven quant
+    above VRAM still fails to load or crawls from DDR4 (defend r20)."""
     gpu = next((g for g in gpus if g.get("id") == gpu_id), None)
     if gpu is None:
         raise ValueError(f"vramladder gpus.json has no {gpu_id}")
@@ -327,8 +328,13 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
         proven_qs = [by_label[r["quant_label"]] for r in mruns
                      if r.get("quant_label") in by_label]
         if proven_qs:
-            # a reported run on this GPU used this GGUF quant: proven to fit/run
-            q, proven = max(proven_qs, key=lambda q: q["size_gb"]), True
+            # proven to run on this GPU, but still VRAM-bound (defend r20):
+            # pick the largest proven quant that fits, else skip the model
+            fitting = [q for q in proven_qs if q["size_gb"] <= vram]
+            if not fitting:
+                print(f"no proven quant fits VRAM for {m.get('id')}")
+                continue
+            q, proven = max(fitting, key=lambda q: q["size_gb"]), True
         else:
             fitting = [q for q in quants if q["size_gb"] <= vram]
             if not fitting:

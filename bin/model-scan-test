@@ -47,19 +47,12 @@ fx = json.load(open(os.path.join(here, "testdata", "vramladder-fixture.json")))
 # gate speed. deepseek-v4-1-flash's largest quant is 72.12 GB (> 32) and unproven,
 # so it is REJECTED; only the proven champion survives.
 cands = ms.parse_vramladder(fx["gpus"], fx["models"], fx["runs"])
-check("parse row count", len(cands), 1)
+# defend r20: qwen4's only V100-proven GGUF quant (UD-Q4_K_XL, 36.24 GB) now
+# exceeds the VRAM ceiling, so the fixture yields no candidates at all
+check("parse row count", len(cands), 0)
 check("parse: 72GB unproven pick rejected by VRAM ceiling",
       "deepseek-v4-1-flash" in [c["id"] for c in cands], False)
-# rank 1: champion -- proven on the V100 by a UD-Q4_K_XL run; tok/s only from that
-# quant's runs ([170,200] -> 185.0), not from the model's FP8 run. Proven outranks
-# the VRAM ceiling: a reported run is evidence the quant actually runs on this GPU.
-c1 = cands[0]
-check("parse[0] id", c1["id"], "qwen4-35b-a3b")
-check("parse[0] quant", c1["quant"], "UD-Q4_K_XL")
-check("parse[0] proven", c1["proven_on_gpu"], True)
-check("parse[0] tps", c1["tps"], 185.0)
-check("parse[0] rank", c1["rank"], 1)
-check("parse[0] file carried", bool(c1["file"]), True)
+check("parse: proven over-VRAM quant rejected", "qwen4-35b-a3b" in [c["id"] for c in cands], False)
 
 # --- parse: filters ------------------------------------------------------------
 synth_gpus = [{"id": "tesla-v100-32gb", "vram_gb": 32}]
@@ -91,11 +84,28 @@ ceiling_models = [
 ceiling_ids = [c["id"] for c in ms.parse_vramladder(synth_gpus, ceiling_models, [])]
 check("ceiling: unproven quant <= VRAM selected", "fits-vram" in ceiling_ids, True)
 check("ceiling: unproven quant > VRAM rejected", "over-vram" in ceiling_ids, False)
-# a PROVEN model is selected even when its quant exceeds VRAM (a run is evidence)
-proven_runs = [{"model_id": "over-vram", "gpu_ids": ["tesla-v100-32gb"],
-                "quant_label": "Q8_0", "decode_tps": 12.0}]
-check("ceiling: proven model selected despite quant > VRAM",
-      "over-vram" in [c["id"] for c in ms.parse_vramladder(synth_gpus, ceiling_models, proven_runs)], True)
+# proven quants are still VRAM-bound (defend r20): over-VRAM proven quant is
+# not chosen; a fitting smaller proven quant is; none fits -> skipped + note
+proven_models = [
+    {"id": "two-proven", "name": "Two Proven", "use_cases": ["agent"], "quality_score": 98,
+     "quants": [{"label": "Q8_0", "size_gb": 40.0, "repo": "x/two-GGUF", "format": "gguf"},
+                {"label": "Q4_K_M", "size_gb": 20.0, "repo": "x/two-GGUF", "format": "gguf"}]},
+    {"id": "only-over", "name": "Only Over", "use_cases": ["agent"], "quality_score": 99,
+     "quants": [{"label": "Q8_0", "size_gb": 40.0, "repo": "x/only-GGUF", "format": "gguf"}]},
+]
+proven_runs = [
+    {"model_id": "two-proven", "gpu_ids": ["tesla-v100-32gb"], "quant_label": "Q8_0", "decode_tps": 12.0},
+    {"model_id": "two-proven", "gpu_ids": ["tesla-v100-32gb"], "quant_label": "Q4_K_M", "decode_tps": 15.0},
+    {"model_id": "only-over", "gpu_ids": ["tesla-v100-32gb"], "quant_label": "Q8_0", "decode_tps": 12.0},
+]
+import contextlib, io
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    proven_cands = ms.parse_vramladder(synth_gpus, proven_models, proven_runs)
+by_id = {c["id"]: c for c in proven_cands}
+check("proven: over-VRAM proven quant not chosen", by_id.get("two-proven", {}).get("quant"), "Q4_K_M")
+check("proven: none fits -> skipped", "only-over" in by_id, False)
+check("proven: none fits -> note", "no proven quant fits VRAM for only-over" in _buf.getvalue(), True)
 
 # --- gguf size: real sizes, the 40 GB clamp that made the <=60 GB filter a no-op is gone
 # per-quant semantics: shards of one quant sum; the fit filter sees the largest
