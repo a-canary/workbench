@@ -280,6 +280,12 @@ def vl_fetch(name):
         json.dump(data, f)
     return data
 
+def _fit_gb(q):
+    # VRAM need: engram quants offload the n-gram table to RAM/SSD, so the
+    # fast-memory need is size_ex_engram_gb when present (defend r22)
+    v = q.get("size_ex_engram_gb")
+    return v if isinstance(v, (int, float)) else q["size_gb"]
+
 def _tps_of(run):
     t = run.get("decode_tps")
     if isinstance(t, list):
@@ -292,7 +298,10 @@ def _tps_of(run):
 def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use=VL_USE):
     """Ranked candidates for this hardware: agent-use models that have a reported run
     on this GPU (proven to fit) or whose largest quant fits VRAM alone. Rank is
-    quality_score desc, then reported decode tok/s desc. Pure; returns a list.
+    quality_score desc, then reported decode tok/s desc. Pure; returns
+    (candidates, n_parsed) -- n_parsed is the number of ladder entries seen, so a
+    caller can tell 'parsed 0 entries' (real parse failure) from 'parsed N, 0 fit'
+    (normal zero-fit night, defend r22).
     The fit ceiling is VRAM, not VRAM+RAM: the bench launches with -ngl 999 (full
     GPU offload) under a 40 GiB job-RAM cap, so a quant above VRAM either fails to
     load or runs mostly from DDR4, far below the gate (defend r5). Proven runs do
@@ -330,13 +339,15 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
         if proven_qs:
             # proven to run on this GPU, but still VRAM-bound (defend r20):
             # pick the largest proven quant that fits, else skip the model
-            fitting = [q for q in proven_qs if q["size_gb"] <= vram]
+            # engram-bundled quants keep the n-gram table in RAM/SSD: the
+            # fast-memory (VRAM) need is size_ex_engram_gb when present (defend r22)
+            fitting = [q for q in proven_qs if _fit_gb(q) <= vram]
             if not fitting:
                 print(f"no proven quant fits VRAM for {m.get('id')}")
                 continue
             q, proven = max(fitting, key=lambda q: q["size_gb"]), True
         else:
-            fitting = [q for q in quants if q["size_gb"] <= vram]
+            fitting = [q for q in quants if _fit_gb(q) <= vram]
             if not fitting:
                 continue  # nothing GGUF-runnable fits this hardware's VRAM
             q, proven = max(fitting, key=lambda q: q["size_gb"]), False
@@ -355,7 +366,7 @@ def parse_vramladder(gpus, models, runs, gpu_id=VL_GPU_ID, ram_gb=VL_RAM_GB, use
         c["rank"] = i + 1
     if skipped:
         print(f"skipped {skipped} malformed ladder rows")
-    return cands
+    return cands, len(models)
 
 # Strict shape checks before any vramladder-supplied string reaches gpujob,
 # `hf download` or llama-server. Quant labels with spaces/parens (display labels)
@@ -413,10 +424,13 @@ def select_challengers(cands, latest):
         out.append(c)
     return out[:MAX_CHALLENGERS]
 
-def require_rows(cands):
-    if not cands:
-        vl_log("parse returned 0 rows -- refusing to plan (no silent fallback)")
+def require_rows(cands, n_parsed=0):
+    if not cands and n_parsed == 0:
+        vl_log("parse returned 0 entries -- refusing to plan (no silent fallback)")
         raise SystemExit(1)
+    if not cands:  # parsed fine, nothing fits tonight: normal, not a failure
+        print(f"no candidate fits {VL_GPU_ID} tonight")
+        vl_log(f"parsed {n_parsed} entries, 0 fit {VL_GPU_ID}")
 
 def vl_ledger(date):
     if os.path.exists(VL_LEDGER):
@@ -430,8 +444,8 @@ def cmd_vramladder(argv):
     if "--collect" in argv:
         return vl_collect(date)
     gpus, models, runs = vl_fetch("gpus"), vl_fetch("models"), vl_fetch("reported_runs")
-    cands = parse_vramladder(gpus, models, runs)
-    require_rows(cands)
+    cands, n_parsed = parse_vramladder(gpus, models, runs)
+    require_rows(cands, n_parsed)
     latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
               else {"date": date, "candidates": [], "seen": {}, "skipped": {}})
     latest["date"] = date

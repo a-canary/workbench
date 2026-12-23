@@ -46,13 +46,20 @@ fx = json.load(open(os.path.join(here, "testdata", "vramladder-fixture.json")))
 # runs -ngl 999 under a 40 GiB RAM cap, so a quant above VRAM is not runnable at
 # gate speed. deepseek-v4-1-flash's largest quant is 72.12 GB (> 32) and unproven,
 # so it is REJECTED; only the proven champion survives.
-cands = ms.parse_vramladder(fx["gpus"], fx["models"], fx["runs"])
-# defend r20: qwen4's only V100-proven GGUF quant (UD-Q4_K_XL, 36.24 GB) now
-# exceeds the VRAM ceiling, so the fixture yields no candidates at all
-check("parse row count", len(cands), 0)
+cands, _n_parsed = ms.parse_vramladder(fx["gpus"], fx["models"], fx["runs"])
+# defend r22: qwen4's proven UD-Q4_K_XL is 36.24 GB total but 24.72 GB ex
+# engram (n-gram table in RAM/SSD), so it fits the 32 GB VRAM ceiling again;
+# tok/s only from that quant's runs ([170,200] -> 185.0), not the FP8 run
+check("parse row count", len(cands), 1)
 check("parse: 72GB unproven pick rejected by VRAM ceiling",
       "deepseek-v4-1-flash" in [c["id"] for c in cands], False)
-check("parse: proven over-VRAM quant rejected", "qwen4-35b-a3b" in [c["id"] for c in cands], False)
+c1 = cands[0]
+check("parse[0] id", c1["id"], "qwen4-35b-a3b")
+check("parse[0] quant", c1["quant"], "UD-Q4_K_XL")
+check("parse[0] proven", c1["proven_on_gpu"], True)
+check("parse[0] tps", c1["tps"], 185.0)
+check("parse[0] rank", c1["rank"], 1)
+check("parse[0] file carried", bool(c1["file"]), True)
 
 # --- parse: filters ------------------------------------------------------------
 synth_gpus = [{"id": "tesla-v100-32gb", "vram_gb": 32}]
@@ -65,7 +72,7 @@ synth_models = [
      "quants": [{"label": "FP8", "size_gb": 5.0, "repo": "x/w", "format": "fp8"}]},
 ]
 check("filter: non-fitting / chat-only / no-gguf excluded",
-      [c["id"] for c in ms.parse_vramladder(synth_gpus, synth_models, [])], [])
+      [c["id"] for c in ms.parse_vramladder(synth_gpus, synth_models, [])[0]], [])
 try:
     ms.parse_vramladder([{"id": "other", "vram_gb": 8}], synth_models, [])
     check("parse: unknown gpu raises", "no-raise", "ValueError")
@@ -81,7 +88,7 @@ ceiling_models = [
     {"id": "over-vram", "name": "Over VRAM", "use_cases": ["agent"], "quality_score": 99,
      "quants": [{"label": "Q8_0", "size_gb": 40.0, "repo": "x/over-GGUF", "format": "gguf"}]},
 ]
-ceiling_ids = [c["id"] for c in ms.parse_vramladder(synth_gpus, ceiling_models, [])]
+ceiling_ids = [c["id"] for c in ms.parse_vramladder(synth_gpus, ceiling_models, [])[0]]
 check("ceiling: unproven quant <= VRAM selected", "fits-vram" in ceiling_ids, True)
 check("ceiling: unproven quant > VRAM rejected", "over-vram" in ceiling_ids, False)
 # proven quants are still VRAM-bound (defend r20): over-VRAM proven quant is
@@ -101,7 +108,7 @@ proven_runs = [
 import contextlib, io
 _buf = io.StringIO()
 with contextlib.redirect_stdout(_buf):
-    proven_cands = ms.parse_vramladder(synth_gpus, proven_models, proven_runs)
+    proven_cands, _ = ms.parse_vramladder(synth_gpus, proven_models, proven_runs)
 by_id = {c["id"]: c for c in proven_cands}
 check("proven: over-VRAM proven quant not chosen", by_id.get("two-proven", {}).get("quant"), "Q4_K_M")
 check("proven: none fits -> skipped", "only-over" in by_id, False)
@@ -161,7 +168,7 @@ check("validate: non-str quant rejected",
 check("validate: path-traversal file rejected (bench rejects it too)",
       ms.validate_challenger({**good, "file": "../escape.gguf"}), False)
 # a newline id must land in `skipped` at its rank, never become a challenger
-nl_cands = ms.parse_vramladder(
+nl_cands, _ = ms.parse_vramladder(
     synth_gpus,
     [{"id": "m1\n", "name": "M1", "use_cases": ["agent"], "quality_score": 90,
       "quants": [{"label": "UD-Q4_K_XL", "size_gb": 10.0, "repo": "o/m-GGUF",
@@ -249,6 +256,36 @@ with tempfile.TemporaryDirectory() as td:
         check("require_rows: 0 rows exits 1", "no-exit", "SystemExit(1)")
     except SystemExit as e:
         check("require_rows: 0 rows exits 1", e.code, 1)
+
+# defend r22: parsed N entries, 0 fit -> normal (no exit, message), not failure
+_buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(_buf):
+        ms.require_rows([], 3)
+    _fit_rc = "ok"
+except SystemExit:
+    _fit_rc = "SystemExit"
+check("require_rows: 0 fit is not a failure", _fit_rc, "ok")
+check("require_rows: 0 fit message", "no candidate fits" in _buf.getvalue(), True)
+try:
+    ms.require_rows([], 0)
+    check("require_rows: 0 entries exits 1", "no-exit", "SystemExit(1)")
+except SystemExit as e:
+    check("require_rows: 0 entries exits 1", e.code, 1)
+
+# defend r22: engram quants fit on size_ex_engram_gb, else on size_gb
+engram_models = [
+    {"id": "engram-fits", "name": "Engram Fits", "use_cases": ["agent"], "quality_score": 95,
+     "quants": [{"label": "Q8_0", "size_gb": 45.0, "size_ex_engram_gb": 25.0,
+                 "repo": "x/e-GGUF", "format": "gguf"}]},
+    {"id": "engram-over", "name": "Engram Over", "use_cases": ["agent"], "quality_score": 96,
+     "quants": [{"label": "Q8_0", "size_gb": 45.0, "size_ex_engram_gb": 40.0,
+                 "repo": "x/e2-GGUF", "format": "gguf"}]},
+]
+engram_ids = [c["id"] for c in ms.parse_vramladder(synth_gpus, engram_models, [])[0]]
+check("engram: size_ex_engram_gb <= VRAM fits despite total > VRAM", "engram-fits" in engram_ids, True)
+check("engram: size_ex_engram_gb > VRAM rejected", "engram-over" in engram_ids, False)
+check("engram: _fit_gb falls back to size_gb", ms._fit_gb({"size_gb": 12.0}), 12.0)
 
 # --- cmd_vramladder: submit / failure / capped / dry-run against a stub gpujob ---
 def synth_fixture():
@@ -762,7 +799,7 @@ _bad_qs = dict(_good, id="bad-qs", quality_score="high")
 _bad_label = dict(_good, id="bad-label", quants=[{k: v for k, v in _good["quants"][0].items() if k != "label"}])
 _buf = io.StringIO()
 with contextlib.redirect_stdout(_buf):
-    _c = ms.parse_vramladder(synth_gpus, [_bad_size, _good, _bad_qs, _bad_label], [])
+    _c, _ = ms.parse_vramladder(synth_gpus, [_bad_size, _good, _bad_qs, _bad_label], [])
 check("parse malformed: only the good row survives", [c["id"] for c in _c], ["good"])
 check("parse malformed: counted note printed", _buf.getvalue().strip(), "skipped 3 malformed ladder rows")
 
