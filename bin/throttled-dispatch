@@ -513,7 +513,8 @@ else
           dispatched=1
         else
           # contract: --dispatch-cmd prints "sid=<id>" or "sid=<id> kind=paseo caller=<uuid>" last
-          out=$(eval "$cmd" 2>/dev/null | tail -1)
+          out=$(eval "$cmd" 2>"$STATE_DIR/launch.err" | tail -1)
+          cat "$STATE_DIR/launch.err" >&2
           sid=""; kind=pid; caller=""
           case "$out" in sid=*) sid=${out#sid=}; sid=${sid%% *};; esac
           case "$out" in *kind=paseo*) kind=paseo;; esac
@@ -527,7 +528,8 @@ else
             consume=1
           else
             # no sid: leave the line in place for a retry next tick (do not consume)
-            echo "throttled-dispatch: WARN dispatch produced no sid, leaving bead queued" >&2
+            echo "throttled-dispatch: WARN dispatch of $bead produced no sid, leaving bead queued: $(tail -n 1 "$STATE_DIR/launch.err")" |
+              tee -a "$STATUS_FILE" >&2
           fi
         fi
       fi

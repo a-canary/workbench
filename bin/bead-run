@@ -4,11 +4,14 @@
 #   bead-run launch BEAD BRIEF  throttled-dispatch --dispatch-cmd: one herdr pane, prints sid=pid:N
 #   bead-run work BEAD          inside that pane: one ticket until its check passes or its time runs out
 #
-# A ticket is dispatched only with ALL of: label auto-dispatch; metadata
+# A ticket is dispatched only with ALL of: label auto-dispatch and no llc/trading label; metadata
 #   repo       absolute path under BR_ROOTS or ~/.config/workbench/bead-run-roots (never llc, trading or vault)
 #   workflow   folder relative to repo, with CONTEXT.md and check.sh committed at HEAD
 #   model      v100/<id> (local) or ollama-cloud/<id>
 #   budget_min 1..75 (below throttled-dispatch's 80/90 min notice/kill)
+# Ticket text is never read to decide eligibility: only the labels and metadata above.
+# After TD_MAX_ATTEMPTS (3) dispatches a ticket is skipped. Reset: rm <state>/attempts/<id>
+# (state = ~/vault/director/state/bead-run), then re-add the auto-dispatch label if it was removed.
 # pi only ever runs through worker-sandbox; there is no unsandboxed fallback.
 set -uo pipefail
 self=$(readlink -f "$0") here=$(dirname "$(readlink -f "$0")")
@@ -23,6 +26,7 @@ mkdir -p "$S/briefs" "$S/panes" "$S/wt" "$S/sessions" "$S/held"
 
 bd_() { (cd "$BD_REPO" && "$BD" "$@"); }
 no() { echo "bead-run: $bead refused: $*" >&2; return 1; }
+loud() { echo "bead-run: $*" | tee -a "$S/status.log" >&2; }
 
 # vet BEAD: sets title desc repo wf lane model budget from the ticket, or refuses. Never trusts the queue.
 vet() {
@@ -32,8 +36,7 @@ vet() {
   [ ! -e "$S/held/$bead" ] || { no "held after a failed bd write (see $S/status.log)"; return 1; }
   j=$(bd_ show "$bead" --json 2>/dev/null) && j=$(jq -c '.[0] // .' <<<"$j") || { no "unreadable"; return 1; }
   jq -e '(.labels // []) | index("auto-dispatch")' <<<"$j" >/dev/null || { no "no auto-dispatch label"; return 1; }
-  jq -r '[.title, .description, (.labels // [] | join(" ")), (.metadata // {} | tostring)] | join(" ")' <<<"$j" |
-    grep -qiE 'llc|trad|portfolio' && { no "mentions llc or trading"; return 1; }
+  jq -e '.labels | map(ascii_downcase) | index("llc") or index("trading")' <<<"$j" >/dev/null && { no "llc or trading label"; return 1; }
   title=$(jq -r .title <<<"$j") desc=$(jq -r '.description // ""' <<<"$j")
   repo=$(jq -r '.metadata.repo // ""' <<<"$j") wf=$(jq -r '.metadata.workflow // ""' <<<"$j")
   m=$(jq -r '.metadata.model // ""' <<<"$j") budget=$(jq -r '.metadata.budget_min // ""' <<<"$j")
@@ -43,6 +46,10 @@ vet() {
   for r in "${roots[@]}"; do r=$(readlink -e -- "$r") && [[ $repo/ = "$r"/* ]] && ok=1; done
   [ -n "$ok" ] || { no "repo $repo is outside BR_ROOTS"; return 1; }
   [[ ${repo,,} =~ llc|trad|vault|/\. ]] && { no "forbidden repo path"; return 1; }
+  # a linked worktree or a symlinked .git keeps its history elsewhere: that place must be allowed too
+  local common
+  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
+    common=$(readlink -e -- "$common") && [[ ! ${common,,} =~ llc|trad|vault ]] || { no "no git dir, or a forbidden one"; return 1; }
   [[ $wf =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && $wf != *..* ]] || { no "bad metadata workflow"; return 1; }
   git -C "$repo" cat-file -e "HEAD:$wf/CONTEXT.md" 2>/dev/null &&
     git -C "$repo" cat-file -e "HEAD:$wf/check.sh" 2>/dev/null || { no "workflow needs committed CONTEXT.md and check.sh"; return 1; }
@@ -54,16 +61,20 @@ vet() {
 # queue.txt is rebuilt from the tracker every tick, so an edited or withdrawn ticket can never
 # sit at the head and block the queue; requeue.txt (crashed workers) is pruned the same way
 fill() {
-  local id ids line
+  local id ids line n
   : > "$S/queue.txt"
+  ids=$(bd_ ready --label auto-dispatch --limit 0 --json 2>"$S/ready.err" | jq -r '.[].id' 2>>"$S/ready.err") ||
+    { loud "BD READY FAILED: $(cat "$S/ready.err")"; return 1; }
   if [ -f "$S/requeue.txt" ]; then
     while read -r line; do vet "${line%%|*}" && echo "$line"; done < "$S/requeue.txt" > "$S/requeue.tmp"
     mv "$S/requeue.tmp" "$S/requeue.txt"
   fi
-  ids=$(bd_ ready --label auto-dispatch --limit 0 --json 2>/dev/null | jq -r '.[].id' 2>/dev/null)
   for id in $ids; do
     [ -e "$S/sessions/$id.env" ] && continue
     grep -qF "$id|" "$S/requeue.txt" 2>/dev/null && continue
+    n=$(cat "$S/attempts/$id" 2>/dev/null)  # exhausted tickets take no slot
+    [[ $n =~ ^[0-9]+$ ]] || n=0
+    [ "$n" -lt "${TD_MAX_ATTEMPTS:-3}" ] || { loud "$id exhausted ($n dispatches); reset: rm $S/attempts/$id"; continue; }
     vet "$id" || continue
     printf '%s\n' "$title" > "$S/briefs/$id.md"
     echo "$id|$S/briefs/$id.md" >> "$S/queue.txt"
@@ -84,13 +95,14 @@ reap_panes() {
 tick() {
   exec 8>"$S/tick.lock"
   flock -w 120 8 || { echo "bead-run: tick lock busy" >&2; return 1; }
-  reap_panes; fill
-  local q; q=$(printf '%q' "$self")
+  local rc=0 q; q=$(printf '%q' "$self")
+  reap_panes; fill || rc=1
   for _ in 1 2 3 4; do  # the dispatcher starts at most one per call
     TD_BD="$BD" "$here/throttled-dispatch" --state-dir "$S" --queue "$S/queue.txt" --status-file "$S/status.log" \
       --bd-repo "$BD_REPO" --cap "$CAP" --count-sessions --dispatch-cmd "bash $q launch {bead} {brief}"
   done
   exec 8>&-
+  return $rc
 }
 
 launch() {
@@ -107,7 +119,10 @@ launch() {
     BR_HERDR="$HERDR" BR_BD="$BD" BR_PANE="$pane" BR_WORKSPACE="${BR_WORKSPACE:-}" PATH="$PATH"; do cmd+=" $(printf '%q' "$v")"; done
   "$HERDR" pane run "$pane" "$cmd bash $(printf '%q' "$self") work $bead" >/dev/null
   for _ in $(seq 100); do [ -s "$S/panes/$bead" ] && break; sleep 0.1; done
-  if [ ! -s "$S/panes/$bead" ]; then "$HERDR" pane close "$pane" >/dev/null 2>&1; return 1; fi
+  if [ ! -s "$S/panes/$bead" ]; then
+    echo "bead-run: worker for $bead did not start in pane $pane" >&2
+    "$HERDR" pane close "$pane" >/dev/null 2>&1; return 1
+  fi
   read -r v _ < "$S/panes/$bead"
   echo "sid=pid:$v"
 }

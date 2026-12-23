@@ -384,6 +384,13 @@ session repos-aaa agent-v paseo "$(( $(cat "$T/now") - 3*3600 ))"
 run_dispatch
 check "T24 session kept and not requeued when stop fails" bash -c '[ -e "$T/state/sessions/repos-aaa.env" ] && ! grep -q repos-aaa "$T/state/requeue.txt" 2>/dev/null'
 
+# T25: never double-claim
+setup
+printf 'repos-aaa|%s/briefs/aaa.md\n' "$T" > "$T/queue.txt"
+session repos-aaa "pid:$$" pid "$(cat "$T/now")"
+run_dispatch --cap 4 --dispatch-cmd 'touch "$T/ran"; echo sid=pid:1'
+check "T25 a tracked bead is not dispatched twice" test ! -e "$T/ran"
+
 # ---------- summary ----------
 echo
 echo "throttled-dispatch-test: $PASS passed, $FAIL failed"
