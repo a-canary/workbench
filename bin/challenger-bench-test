@@ -116,6 +116,8 @@ class H(BaseHTTPRequestHandler):
             if os.environ.get("FAKE_BAD_MODELS"):
                 self.send_response(200); self.end_headers()
                 self.wfile.write(b"not json at all"); return
+            if os.environ.get("FAKE_MODELS_500"):
+                self.send_response(500); self.end_headers(); return
             alias = args[args.index("--alias") + 1] if "--alias" in args else ""
             alias = os.environ.get("FAKE_ALIAS", alias)
             body = json.dumps({"object": "list", "data": [{"id": alias}]}).encode()
@@ -584,6 +586,12 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=200 FAKE_BAD_MODELS=1 >/dev/null 2>&1; rc=$?
 check "alias check: bad JSON exit 4" "$rc" "4"
 check "alias check: distinct reason" "$(verdict_field "$td" reason)" "model list check failed: not json at all"
+# /v1/models returns 500: curl -f fails and -sS must surface the error text
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_MODELS_500=1 >/dev/null 2>&1; rc=$?
+case "$(verdict_field "$td" reason)" in "model list check failed:"*"500"*) ALIAS_500=ok;; *) ALIAS_500="$(verdict_field "$td" reason)";; esac
+check "alias check 500: exit 4" "$rc" "4"
+check "alias check 500: reason carries curl error text" "$ALIAS_500" "ok"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails

@@ -219,7 +219,7 @@ kill -0 "$SERVER_PID" 2>/dev/null || fail_note "server process died during load"
 # the served alias must be the model we meant to bench (a stale server on the port
 # would otherwise bench the wrong model)
 ALIAS_BODY="$LOGD/alias-$SLUG.json"; ALIAS_ERR="$LOGD/alias-err-$SLUG"
-if ! curl -s -m5 -f "http://127.0.0.1:$PORT/v1/models" -o "$ALIAS_BODY" 2>"$ALIAS_ERR"; then
+if ! curl -sS -m5 -f "http://127.0.0.1:$PORT/v1/models" -o "$ALIAS_BODY" 2>"$ALIAS_ERR"; then
   fail_note "model list check failed: $(tail -c 600 "$ALIAS_ERR" | tr '\n' ' ')"
 fi
 ALIAS=$(python3 -c '
