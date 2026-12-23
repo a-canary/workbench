@@ -107,6 +107,13 @@ check("proven: over-VRAM proven quant not chosen", by_id.get("two-proven", {}).g
 check("proven: none fits -> skipped", "only-over" in by_id, False)
 check("proven: none fits -> note", "no proven quant fits VRAM for only-over" in _buf.getvalue(), True)
 
+# --- defend r21: _tps_of list averaging and empty list ---
+check("_tps_of: list averages", ms._tps_of({"decode_tps": [170, 200]}), 185.0)
+check("_tps_of: list drops non-numeric", ms._tps_of({"decode_tps": [100, "bad", 200]}), 150.0)
+check("_tps_of: empty list -> None", ms._tps_of({"decode_tps": []}), None)
+check("_tps_of: all non-numeric list -> None", ms._tps_of({"decode_tps": ["x"]}), None)
+check("_tps_of: scalar passes through", ms._tps_of({"decode_tps": 42.5}), 42.5)
+
 # --- gguf size: real sizes, the 40 GB clamp that made the <=60 GB filter a no-op is gone
 # per-quant semantics: shards of one quant sum; the fit filter sees the largest
 # quant that fits (or the smallest when nothing fits), never the repo total
