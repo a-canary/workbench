@@ -19,7 +19,7 @@ site's own JSON data endpoints are read instead. GPU work goes ONLY through the
 gpu-jobs queue; a promote verdict is filed here and never switches the serving
 champion -- that stays the operator's RUNBOOK model swap (workbench/inference/RUNBOOK.md).
 """
-import json, math, os, re, shlex, shutil, subprocess, sys, time, urllib.request, urllib.parse
+import contextlib, fcntl, json, math, os, re, shlex, shutil, subprocess, sys, time, urllib.request, urllib.parse
 from datetime import datetime, timezone
 
 ROOT = os.path.expanduser("~/.local/state/model-scan")
@@ -31,6 +31,15 @@ STATE = os.path.join(ROOT, "last-scan.json")
 REPORT_DIR = "/mnt/fast/studios/workbench/repos/workbench/results/model-scan"
 INTERVAL_S = 4 * 86400
 MAX_CANDIDATES = 12
+
+@contextlib.contextmanager
+def vl_ledger_lock():
+    """Exclusive flock on the budget-ledger lock file, shared by the submit
+    loop and --collect, so their ledger read-modify-writes never interleave."""
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    with open(VL_LEDGER + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 def dump_json(path, obj, indent=None):
     """Write JSON atomically: temp file with `with`, then os.replace. A flush
@@ -261,7 +270,7 @@ GPUJOBS_HOME = os.path.dirname(os.path.dirname(GPUJOB))
 GPU_RESULTS = os.path.join(GPUJOBS_HOME, "results")  # gpu-results copies work folders home here
 # Next to this file, wherever the checkout lives -- the trainer has no /mnt/fast
 # and no workbench repo, so the script must ship inside the recipe (see below).
-BENCH_SCRIPT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "challenger-bench.sh"))
+BENCH_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "challenger-bench.sh")
 VL_CACHE = os.path.join(REPORT_DIR, "vramladder-cache")
 VL_LATEST = os.path.join(REPORT_DIR, "vramladder-latest.json")
 VL_LEDGER = os.path.join(REPORT_DIR, "gpu-budget.json")
@@ -311,7 +320,7 @@ def build_challenger_recipe(c):
                 "# An inconclusive bench (exit 2/4) writes its note verdict BEFORE\n"
                 "# exiting, so a verdict file means the job did its work: exit 0.\n"
                 "# Only a verdict-less run fails the job.\n"
-                "if ls ./*.json >/dev/null 2>&1; then exit 0; fi\n"
+                "if ls ./????-??-??-[a-z0-9-]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json >/dev/null 2>&1; then exit 0; fi\n"
                 "exit ${rc:-1}\n")
     os.chmod(os.path.join(d, "recipe.sh"), 0o755)
     return d
@@ -324,12 +333,29 @@ _GPU_STATE_DIRS = (("done", "done"), ("failed", "failed"), ("running", "running"
 # gpu-jobs ids are date-prefixed slugs; anything else ("../", a placeholder
 # string, a newline) must never reach a path join.
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# challenger-bench.sh verdict files: $DATE-$SLUG.json, SLUG = up to 24 chars
+# of [a-z0-9-] plus "-" plus the first 8 hex chars of the model-id hash.
+_VERDICT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,24}-[0-9a-f]{8}\.json$")
+
+def _gpu_job_finished(job_id):
+    """Epoch of the job's "finished" stamp, or None if unknown/unparseable."""
+    if not job_id or not _JOB_ID_RE.fullmatch(job_id):
+        return None
+    for dir_name, _ in _GPU_STATE_DIRS:
+        p = os.path.join(GPUJOBS_HOME, dir_name, job_id + ".json")
+        if os.path.exists(p):
+            try:
+                fin = json.load(open(p)).get("finished")
+                return datetime.strptime(fin, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                return None
+    return None
 
 def _gpu_job_state(job_id):
     """(state, exit_code) from the gpu-jobs job JSON, or (None, None) if absent.
     State is normalised to the JSON vocabulary (queued/running/done/failed/
     killed/cancelled); a corrupt or state-less JSON falls back to the dir name."""
-    if not job_id or not _JOB_ID_RE.match(job_id):
+    if not job_id or not _JOB_ID_RE.fullmatch(job_id):
         return None, None
     for dir_name, dir_state in _GPU_STATE_DIRS:
         p = os.path.join(GPUJOBS_HOME, dir_name, job_id + ".json")
@@ -528,7 +554,8 @@ def cmd_vramladder(argv):
               else {"date": date, "candidates": [], "seen": {}, "skipped": {}})
     latest["date"] = date
     latest["candidates"] = cands
-    led = vl_ledger(date)
+    with vl_ledger_lock():
+        led = vl_ledger(date)
     # dedup BEFORE selection: models with a today job already submitted/submitting
     # are marked seen, so a crash mid-submit (or gpujob exit 0 with empty stdout)
     # can never double-submit
@@ -574,7 +601,10 @@ def cmd_vramladder(argv):
             c = j["cand"]
             print(f"  would submit: {c['name']} {c['quant']} {c['size_gb']}GB "
                   f"est {j['est_minutes']}min mem {j['mem_gib']}G")
-            print(f"    recipe: {challenger_recipe_dir(c)} (challenger-bench.sh + recipe.sh)")
+            try:
+                print(f"    recipe: {challenger_recipe_dir(c)} (challenger-bench.sh + recipe.sh)")
+            except (ValueError, OSError) as e:
+                print(f"    recipe: <unavailable: {e}>")
         print(f"  GPU-minute plan: {led['spent_min']} spent tonight of {NIGHT_CAP_MIN} cap")
         vl_log(f"dry run: {len(cands)} candidates, {len(challengers)} challengers, plan in {path}")
         # the dry run deliberately does NOT advance the diff baseline
@@ -654,11 +684,20 @@ def cmd_vramladder(argv):
         raise SystemExit(1)
 
 def vl_collect(date):
+    with vl_ledger_lock():
+        _vl_collect_inner(date)
+
+def _vl_collect_inner(date):
     """Merge verdict JSONs from finished gpu-jobs recipe jobs into the ledger.
     A verdict is read only from results/<job-id>/ (gpu-results copies the job's
     work folder home). A submitted job with no verdict there is FAILED, never a
     synthesized verdict -- counting a missing verdict as collected is what hid
     the 12-23 exit-127 failures behind "collected 3 verdicts, 0 promote".
+    A queued or running job is never terminal: it stays pending. A done,
+    failed or killed job with no verdict stays pending for up to 24 h after
+    the job finished (results may still be copied home), then is failed --
+    never on first sight. Verdicts accumulate in vramladder-latest.json for
+    the night, so a second --collect does not wipe them.
     A promote verdict is FILED here; it never switches the serving champion --
     that stays the operator's RUNBOOK model swap."""
     latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
@@ -669,14 +708,14 @@ def vl_collect(date):
         if j.get("status") not in ("submitted", "submitting"):
             continue  # already terminal (collected/failed): never re-reported
         job_id = j.get("job") or ""
-        bad_id = bool(job_id) and not _JOB_ID_RE.match(job_id)
+        bad_id = bool(job_id) and not _JOB_ID_RE.fullmatch(job_id)
         have_id = bool(job_id) and not bad_id
         found, bad_verdict = [], False
         if have_id:
             rdir = os.path.join(GPU_RESULTS, job_id)
             if os.path.isdir(rdir):
                 for fn in sorted(os.listdir(rdir)):
-                    if fn.endswith(".json"):
+                    if _VERDICT_RE.match(fn):
                         try:
                             v = json.load(open(os.path.join(rdir, fn)))
                         except Exception:
@@ -697,22 +736,30 @@ def vl_collect(date):
             j["status"] = "collected"  # terminal: not carried, not re-reported
             j["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             continue
-        # No verdict: pending only while the job is provably still within its window.
+        # No verdict: queued/running jobs are never terminal. A finished
+        # job gets a 24 h grace after finishing -- results may still be
+        # copied home -- and only then is marked failed.
         state, exit_code = _gpu_job_state(job_id) if have_id else (None, None)
         if state in ("queued", "running"):
-            try:
-                sub = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ") \
-                    .replace(tzinfo=timezone.utc).timestamp()
-            except Exception:
-                continue  # unparseable stamp: cannot judge, do not call it failed yet
-            if time.time() - sub <= (BENCH_TIMEOUT_MIN + 30) * 60:
-                continue  # still within its window: the job may yet file a verdict
-            reason = "no verdict: job still running past its timeout"
+            continue  # gpu-jobs has not finished the job: leave it pending
+        if state in ("done", "failed", "killed", "cancelled"):
+            fin = _gpu_job_finished(job_id)
+            if fin is None:
+                try:
+                    fin = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ") \
+                        .replace(tzinfo=timezone.utc).timestamp()
+                except Exception:
+                    fin = None  # unparseable stamp: cannot judge, do not fail yet
+            if fin is None or time.time() - fin <= 24 * 3600:
+                continue  # within the 24 h grace: never fail on first sight
+            if bad_verdict:
+                reason = "bad verdict: unparseable or malformed verdict JSON in results/"
+            elif exit_code is not None:
+                reason = f"no verdict: exit {exit_code}"
+            else:
+                reason = f"no verdict: job {state}"
         elif bad_verdict:
             reason = "bad verdict: unparseable or malformed verdict JSON in results/"
-        elif state in ("done", "failed", "killed", "cancelled"):
-            reason = (f"no verdict: exit {exit_code}" if exit_code is not None
-                      else f"no verdict: job {state}")
         elif bad_id:
             reason = "no verdict: invalid job id recorded"
         elif not have_id:
@@ -724,8 +771,18 @@ def vl_collect(date):
         j["error"] = reason
     if os.path.exists(VL_LEDGER):
         dump_json(VL_LEDGER, led, indent=1)  # persist terminal statuses
-    latest["verdicts"] = verdicts
-    latest["failed"] = failures
+    # Cumulative for the night: a second --collect must not wipe verdicts
+    # (or failures) collected earlier.
+    prev_v = latest.get("verdicts") if isinstance(latest.get("verdicts"), list) else []
+    prev_f = latest.get("failed") if isinstance(latest.get("failed"), list) else []
+    seen_v = {(v.get("model_id"), v.get("quant"), v.get("ts"), v.get("verdict"))
+              for v in prev_v if isinstance(v, dict)}
+    latest["verdicts"] = prev_v + [v for v in verdicts
+        if (v.get("model_id"), v.get("quant"), v.get("ts"), v.get("verdict")) not in seen_v]
+    seen_f = {(f.get("model"), f.get("quant"), f.get("reason"))
+              for f in prev_f if isinstance(f, dict)}
+    latest["failed"] = prev_f + [f for f in failures
+        if (f.get("model"), f.get("quant"), f.get("reason")) not in seen_f]
     latest["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     dump_json(VL_LATEST, latest, indent=1)
     path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
