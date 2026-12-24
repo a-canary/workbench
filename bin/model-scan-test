@@ -337,6 +337,8 @@ def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout
     _orig_run = subprocess.run
     _orig_recipe = ms.build_challenger_recipe
     def _raising_recipe(c):
+        if recipe_exc == "valueerror":
+            raise ValueError("recipe dir escapes challenger-recipes/")
         raise OSError(28, "No space left on device")
     def _raising_run(*a, **k):
         if exc == "timeout":
@@ -379,6 +381,33 @@ check("cmd submit: recipe.sh downloads under $GPU_CACHE",
 check("cmd submit: recipe.sh declares disk + cache",
       ("# disk: 14" in _recipe, "# cache: workbench/challengers workbench/hf" in _recipe), (True, True))
 check("cmd submit: no /mnt/fast path in recipe.sh", "/mnt/fast" in _recipe, False)
+check("cmd submit: recipe.sh logs inside the work folder",
+      'export CHALLENGER_LOGD="$PWD/challenger-logs"' in _recipe, True)
+check("cmd submit: recipe.sh exits 0 when a verdict file landed",
+      ("if ls ./*.json >/dev/null 2>&1; then exit 0; fi" in _recipe,
+       "|| rc=$?" in _recipe), (True, True))
+# Live recipe.sh: a verdict-writing bench exiting 4 must yield recipe exit 0
+# (logs land in ./challenger-logs); a verdict-less bench propagates its code.
+_rtd = tempfile.mkdtemp(); ms.REPORT_DIR = _rtd
+ms.build_challenger_recipe({"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+                            "size_gb": 10.0, "file": "f.gguf"})
+_rdir = os.path.join(_rtd, "challenger-recipes", "alpha-mod")
+for _mode, _want in (("note4", 0), ("fail1", 1)):
+    with open(os.path.join(_rdir, "challenger-bench.sh"), "w") as _f:
+        _f.write("#!/usr/bin/env bash\nmkdir -p \"$CHALLENGER_LOGD\"\n"
+                 + ("echo '{\"verdict\": \"note\"}' > ./v.json; exit 4\n" if _mode == "note4"
+                    else "exit 1\n"))
+    os.chmod(os.path.join(_rdir, "challenger-bench.sh"), 0o755)
+    _env = dict(os.environ, GPU_CACHE=os.path.join(_rtd, "gpu-cache"))
+    _r = subprocess.run(["bash", "./recipe.sh"], cwd=_rdir, env=_env,
+                        capture_output=True, text=True)
+    check(f"recipe.sh {_mode}: exit {_want}", _r.returncode, _want)
+    if _mode == "note4":
+        check("recipe.sh note4: verdict kept in work folder",
+              os.path.isfile(os.path.join(_rdir, "v.json")), True)
+        check("recipe.sh note4: log dir inside work folder",
+              os.path.isdir(os.path.join(_rdir, "challenger-logs")), True)
+    os.unlink(os.path.join(_rdir, "v.json")) if os.path.exists(os.path.join(_rdir, "v.json")) else None
 check("cmd submit: model ids passed",
       sorted(ln.split()[2].split("nightly-challenger-")[1].split()[0] for ln in lines) if lines else [],
       ["alpha-mod", "beta-mod", "gamma-mod"])
@@ -462,6 +491,15 @@ check("recipe build failure: reason names recipe build",
       "recipe build failed" in led["jobs"][0].get("error", ""), True)
 check("recipe build failure: no gpujob call", lines, [])
 check("recipe build failure: nothing marked seen", latest["seen"], {})
+# defend R2 block 3: build_challenger_recipe raising ValueError (unsafe id /
+# bad size for math.ceil) must refund, mark failed, and not crash the loop
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), recipe_exc="valueerror")
+check("recipe ValueError: exit 1", code, 1)
+check("recipe ValueError: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("recipe ValueError: spent refunded to 0", led["spent_min"], 0)
+check("recipe ValueError: reason names recipe build",
+      "recipe build failed" in led["jobs"][0].get("error", ""), True)
+check("recipe ValueError: no gpujob call", lines, [])
 
 # defend block 5: a new night's ledger reset must not lose previous-day
 # uncollected (submitted) jobs -- --collect reads this ledger next run
@@ -796,6 +834,45 @@ check("collect missing verdict: reason names exit", cl["failed"][0]["reason"], "
 check("collect missing verdict: model carried", cl["failed"][0]["model"], "alpha-mod")
 check("collect missing verdict: log line says failed",
       "collected 0 verdicts, 0 promote, 1 failed (no verdict: exit 127)" in cout, True)
+# defend R2 block 1: collect marks jobs terminal in the ledger, so a
+# collected/failed job is not carried to the next night nor re-reported
+_ctd = tempfile.mkdtemp()
+cl, cout = collect_with_ledger(_ctd, [dict(stale_job, job="job-term-ok"),
+                                      dict(stale_job, model="beta-mod", job="job-term-127")],
+    results={"job-term-ok": {"alpha-mod.json": _v("alpha-mod", "promote", "above gate")}},
+    job_states={"job-term-127": ("failed", 127)})
+_led = json.load(open(os.path.join(_ctd, "gpu-budget.json")))
+check("collect terminal: verdict job marked collected", _led["jobs"][0]["status"], "collected")
+check("collect terminal: failed job marked failed", _led["jobs"][1]["status"], "failed")
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])  # ms.* still point at _ctd
+cl2 = json.load(open(ms.VL_LATEST))
+check("collect terminal: second collect re-reports nothing",
+      (cl2["verdicts"], cl2["failed"]), ([], []))
+# defend R2 block 4: corrupt verdict JSON is "bad verdict", not "no verdict"
+_btd = tempfile.mkdtemp()
+_brdir = os.path.join(_btd, "gpu-results", "job-corrupt"); os.makedirs(_brdir)
+open(os.path.join(_brdir, "v.json"), "w").write("{not json")
+ms.GPU_RESULTS = os.path.join(_btd, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_btd, "gpu-jobs")
+_fd = os.path.join(ms.GPUJOBS_HOME, "failed"); os.makedirs(_fd)
+json.dump({"id": "job-corrupt", "state": "failed", "exit_code": 127},
+          open(os.path.join(_fd, "job-corrupt.json"), "w"))
+ms.REPORT_DIR = _btd; ms.VL_LATEST = os.path.join(_btd, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_btd, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-corrupt")]}, open(ms.VL_LEDGER, "w"))
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])
+_cl = json.load(open(ms.VL_LATEST))
+check("collect corrupt verdict: bad verdict reason",
+      _cl["failed"][0]["reason"], "bad verdict: unparseable or malformed verdict JSON in results/")
+check("collect corrupt verdict: no verdict synthesized", _cl["verdicts"], [])
+# defend R2 block 7: job ids are regex-validated before any path join
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="../escape")])
+check("collect invalid job id: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
+check("collect invalid job id: reason", cl["failed"][0]["reason"], "no verdict: invalid job id recorded")
+check("_gpu_job_state: invalid id never touches the filesystem", ms._gpu_job_state("../escape"), (None, None))
 
 # 1 verdict + 2 failed (exit 127): the exact truthful summary for a 12-23 rerun
 cl, cout = collect_with_ledger(tempfile.mkdtemp(),

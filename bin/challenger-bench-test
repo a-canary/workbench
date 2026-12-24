@@ -627,5 +627,32 @@ check "cwd default: exit 0" "$rc" "0"
 check "cwd default: verdict in current folder" "$(ls "$td/cwdwork"/*.json 2>/dev/null | wc -l)" "1"
 check "cwd default: verdict is promote" "$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'$td'/cwdwork/*.json")[0]))["verdict"])' 2>/dev/null || echo NO-VERDICT)" "promote"
 
+# GPU_CACHE fallback: no CHALLENGER_MODELS_DIR -> $GPU_CACHE/workbench/challengers
+td=$(sandbox)
+env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+  CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
+  GPU_CACHE="$td/gpucache" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+  FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_RC=1 \
+  FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
+  bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1; rc=$?
+check "GPU_CACHE fallback: exit 4 (hf fail)" "$rc" "4"
+check "GPU_CACHE fallback: downloads under \$GPU_CACHE/workbench/challengers" \
+  "$(grep -c -- "--local-dir $td/gpucache/workbench/challengers" "$td/hf-args.log" 2>/dev/null || echo 0)" "1"
+# Precedence: CHALLENGER_MODELS_DIR wins over GPU_CACHE
+td=$(sandbox)
+env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+  CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
+  CHALLENGER_MODELS_DIR="$td/models" GPU_CACHE="$td/gpucache" \
+  LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+  FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_RC=1 \
+  FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
+  bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1; rc=$?
+check "precedence: CHALLENGER_MODELS_DIR beats GPU_CACHE" \
+  "$(grep -c -- "--local-dir $td/models" "$td/hf-args.log" 2>/dev/null || echo 0)" "1"
+# Home fallback is the else branch, after both env checks (not live-run: it
+# would mkdir under /home/aaron/models)
+check "home fallback: else branch present" \
+  "$(grep -c 'MODELS=/home/aaron/models/challengers' "$BENCH")" "1"
+
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails
