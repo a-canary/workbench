@@ -797,7 +797,8 @@ def collect_with_ledger(td, jobs, results=None, job_states=None, finished=None):
         d = os.path.join(ms.GPUJOBS_HOME, _dir); os.makedirs(d, exist_ok=True)
         _rec = {"id": jid, "state": state, "exit_code": code}
         if finished is not None and jid in finished:
-            _rec["finished"] = ago(finished[jid])
+            if finished[jid] is not None:
+                _rec["finished"] = ago(finished[jid])
         elif state in ("done", "failed", "killed", "cancelled"):
             _rec["finished"] = ago(2000)  # past the 24 h grace
         json.dump(_rec, open(os.path.join(d, jid + ".json"), "w"))
@@ -1021,6 +1022,63 @@ check("collect unparseable stamp, failed job: still failed by exit code",
 cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(bad_stamp_job, job="job-badstamp-run")],
                             job_states={"job-badstamp-run": ("running", None)})
 check("collect unparseable stamp, running job: pending, not failed", cl["failed"], [])
+
+# --- defend R4: unknown job state + bad verdict -> bad verdict reason ---
+_ud = tempfile.mkdtemp(); _udir = os.path.join(_ud, "gpu-results", "job-unknown")
+os.makedirs(_udir)
+open(os.path.join(_udir, "2026-12-23-job-unknown-deadbeef.json"), "w").write("{not json")
+ms.GPU_RESULTS = os.path.join(_ud, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_ud, "gpu-jobs")
+ms.REPORT_DIR = _ud; ms.VL_LATEST = os.path.join(_ud, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_ud, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-unknown")]}, open(ms.VL_LEDGER, "w"))
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])
+_cl = json.load(open(ms.VL_LATEST))
+check("collect unknown state + bad verdict: bad verdict reason",
+      _cl["failed"][0]["reason"], "bad verdict: unparseable or malformed verdict JSON in results/")
+check("collect unknown state + bad verdict: no verdict synthesized", _cl["verdicts"], [])
+
+# --- defend R4: missing "finished" falls back to the submitted stamp ---
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, submitted=ago(2000), job="job-nofin-old")],
+                            job_states={"job-nofin-old": ("failed", 127)}, finished={"job-nofin-old": None})
+check("collect missing finished, old submitted: failed by exit code",
+      cl["failed"][0]["reason"], "no verdict: exit 127")
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(fresh_job, job="job-nofin-fresh")],
+                            job_states={"job-nofin-fresh": ("failed", 127)}, finished={"job-nofin-fresh": None})
+check("collect missing finished, fresh submitted: pending", (cl["verdicts"], cl["failed"]), ([], []))
+
+# --- defend R4: rmtree fence via a symlinked challenger-recipes/<id> ---
+_sfd = tempfile.mkdtemp(); _outside = os.path.join(_sfd, "outside"); os.makedirs(_outside)
+with open(os.path.join(_outside, "keep.txt"), "w") as _f: _f.write("keep")
+_recipes = os.path.join(_sfd, "challenger-recipes"); os.makedirs(_recipes)
+os.symlink(_outside, os.path.join(_recipes, "alpha-mod"))
+ms.REPORT_DIR = _sfd
+try:
+    ms.build_challenger_recipe({"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+                                "size_gb": 10.0, "file": "f.gguf"})
+    _fence_raised = False
+except ValueError:
+    _fence_raised = True
+check("recipe fence: symlinked recipe dir raises ValueError", _fence_raised, True)
+check("recipe fence: outside dir untouched",
+      (open(os.path.join(_outside, "keep.txt")).read(), os.path.islink(os.path.join(_recipes, "alpha-mod"))), ("keep", True))
+
+# --- defend R4: a second run waits on vl_ledger_lock ---
+import threading as _threading
+_ltd = tempfile.mkdtemp(); ms.REPORT_DIR = _ltd
+ms.VL_LATEST = os.path.join(_ltd, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_ltd, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 0, "jobs": []}, open(ms.VL_LEDGER, "w"))
+_done = _threading.Event()
+def _second_collect():
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms.cmd_vramladder(["--collect"])
+    _done.set()
+with ms.vl_ledger_lock():
+    _t = _threading.Thread(target=_second_collect, daemon=True); _t.start()
+    check("ledger lock: second collect waits while first holds it", _done.wait(0.4), False)
+check("ledger lock: second collect proceeds once released", _done.wait(5), True)
 
 # --- defend r16 block 1: parse skips malformed rows, one bad row is not fatal ---
 _good = {"id": "good", "use_cases": ["agent"], "quality_score": 9.0,

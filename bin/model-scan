@@ -34,8 +34,10 @@ MAX_CANDIDATES = 12
 
 @contextlib.contextmanager
 def vl_ledger_lock():
-    """Exclusive flock on the budget-ledger lock file, shared by the submit
-    loop and --collect, so their ledger read-modify-writes never interleave."""
+    """Exclusive flock on the budget-ledger lock file. Held for the whole of
+    cmd_vramladder (through the submit loop and its final dump_json) and for
+    the whole of --collect's read-modify-write, so a concurrent run waits
+    rather than interleaving ledger writes."""
     os.makedirs(REPORT_DIR, exist_ok=True)
     with open(VL_LEDGER + ".lock", "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -544,9 +546,13 @@ def vl_ledger(date):
     return {"date": date, "spent_min": 0, "jobs": []}
 
 def cmd_vramladder(argv):
+    with vl_ledger_lock():
+        _cmd_vramladder_inner(argv)
+
+def _cmd_vramladder_inner(argv):
     date = time.strftime("%Y-%m-%d", time.gmtime())
     if "--collect" in argv:
-        return vl_collect(date)
+        return _vl_collect_inner(date)
     gpus, models, runs = vl_fetch("gpus"), vl_fetch("models"), vl_fetch("reported_runs")
     cands, n_parsed = parse_vramladder(gpus, models, runs)
     require_rows(cands, n_parsed)
@@ -554,8 +560,7 @@ def cmd_vramladder(argv):
               else {"date": date, "candidates": [], "seen": {}, "skipped": {}})
     latest["date"] = date
     latest["candidates"] = cands
-    with vl_ledger_lock():
-        led = vl_ledger(date)
+    led = vl_ledger(date)
     # dedup BEFORE selection: models with a today job already submitted/submitting
     # are marked seen, so a crash mid-submit (or gpujob exit 0 with empty stdout)
     # can never double-submit
