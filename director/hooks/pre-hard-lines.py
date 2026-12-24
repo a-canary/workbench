@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 WRAPPERS = {"nohup", "env", "time", "timeout", "nice", "ionice", "sudo", "doas", "exec", "command",
@@ -257,6 +258,11 @@ def blocked(cmd, depth=0):
     return None
 
 
+# same list as the trading repo's bin/prod-check
+CODE_PATHS = ("bin", "src", "tools", "scripts", "prompts", "vetoed-names.txt", "package.json",
+              "package-lock.json", "tsconfig.json")
+
+
 def studio_allows(cmd):
     """True only for the trading studio's gated wrapper (trading-zt4lw). Any doubt means False.
     The studio's policy file switches this one command on or off; it cannot add another."""
@@ -268,9 +274,21 @@ def studio_allows(cmd):
         studio = os.path.realpath(os.path.join(home, "studios", "trading"))
         if os.path.commonpath([studio, os.path.realpath(project)]) != studio:
             return False
-        with open(os.path.join(studio, "main", ".claude", "hard-lines.json")) as f:
+        main_dir = os.path.join(studio, "main")
+        with open(os.path.join(main_dir, ".claude", "hard-lines.json")) as f:
             allow = json.load(f)["allow_exact"]
-        return isinstance(allow, list) and wrapper in allow
+        if not isinstance(allow, list) or wrapper not in allow:
+            return False
+        # The wrapper runs main/'s working tree. Catch the accident of running edits that are not on origin/main,
+        # as seen at submit time: ignored files and later edits are not covered.
+        if os.path.realpath(wrapper) != os.path.join(main_dir, "bin", "trade-rebalance-active"):
+            return False
+        git = ["git", "-C", main_dir]
+        subprocess.run(git + ["diff", "--quiet", "--no-ext-diff", "refs/remotes/origin/main","--", *CODE_PATHS],
+                       check=True, capture_output=True, timeout=30)
+        untracked = subprocess.run(git + ["ls-files", "--others", "--exclude-standard", "--", *CODE_PATHS],
+                                   check=True, capture_output=True, timeout=30)
+        return not untracked.stdout
     except Exception:
         return False
 

@@ -6,7 +6,7 @@
 import { test, expect } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const HOOK = join(import.meta.dirname, "pre-hard-lines.sh");
@@ -173,7 +173,20 @@ test("studio exception: only the exact gated wrapper, only from the trading stud
   const policy = join(studio, "main", ".claude", "hard-lines.json");
   mkdirSync(join(studio, "main", ".claude"), { recursive: true });
   const wrapper = join(home, "bin", "trade-rebalance-active");
-  const rc = (command: string, project = studio) =>
+  const main = join(studio, "main");
+  const git = (...args: string[]) =>
+    expect(spawnSync("git", ["-C", main, "-c", "user.name=t", "-c", "user.email=t@t", ...args]).status).toBe(0);
+  mkdirSync(join(main, "bin"));
+  mkdirSync(join(main, "tools"));
+  mkdirSync(join(home, "bin"));
+  writeFileSync(join(main, "bin", "trade-rebalance-active"), "reviewed\n");
+  writeFileSync(join(main, "tools", "a.ts"), "reviewed\n");
+  symlinkSync(join(main, "bin", "trade-rebalance-active"), wrapper);
+  git("init", "-q");
+  git("add", "bin", "tools");
+  git("commit", "-qm", "reviewed");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const rc =(command: string, project = studio) =>
     spawnSync("bash", [HOOK], {
       input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }),
       env: { PATH: process.env.PATH, HOME: home, CLAUDE_PROJECT_DIR: project },
@@ -199,6 +212,24 @@ test("studio exception: only the exact gated wrapper, only from the trading stud
   expect(rc(`HOME=/tmp ${wrapper}`)).toBe(2);
   expect(rc(`${wrapper} && rebalance-calc --execute`)).toBe(2);
   expect(rc(`${wrapper}\nm1-execute --execute`)).toBe(2);
+
+  // only code that matches origin/main
+  writeFileSync(join(main, "tools", "a.ts"), "edited\n");
+  expect(rc(wrapper)).toBe(2); // uncommitted
+  git("commit", "-qam", "local only");
+  expect(rc(wrapper)).toBe(2); // committed, not on origin/main
+  git("branch", "origin/main");
+  expect(rc(wrapper)).toBe(2); // a local branch of that name must not stand in for the remote ref
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  expect(rc(wrapper)).toBe(0);
+  writeFileSync(join(main, "tools", "new.ts"), "x\n");
+  expect(rc(wrapper)).toBe(2); // untracked
+  unlinkSync(join(main, "tools", "new.ts"));
+  writeFileSync(join(main, "notes.md"), "x\n");
+  expect(rc(wrapper)).toBe(0); // outside the code paths
+  unlinkSync(wrapper);
+  writeFileSync(wrapper, "something else\n");
+  expect(rc(wrapper)).toBe(2); // wrapper no longer points into main/
 });
 
 test("non-Bash tools and malformed input pass; unbalanced quotes fail closed", () => {
