@@ -2,7 +2,7 @@
 
 Blocks: --admin (gh), force push (git), repo visibility/access/deletion (gh),
 live order paths (rebalance-calc/m1-execute --execute, trade-rebalance-active,
-order tool with order verbs). Quote-aware shlex; follows wrappers, shell -c,
+order tool with order verbs; one studio exception, see studio_allows). Quote-aware shlex; follows wrappers, shell -c,
 eval, $(...)/`...`. Input the tokenizer rejects (unbalanced quotes, which bash rejects
 too) is checked by raw regex for the main spellings only.
 
@@ -14,6 +14,7 @@ a command run on another host or in another process (ssh host "...", docker exec
 screen -X, curl | bash), or a merge through the API (pulls/N/merge). Branch protection and the prose rule cover those.
 """
 import json
+import os
 import re
 import shlex
 import sys
@@ -256,6 +257,24 @@ def blocked(cmd, depth=0):
     return None
 
 
+def studio_allows(cmd):
+    """True only for the trading studio's gated wrapper (trading-zt4lw). Any doubt means False.
+    The studio's policy file switches this one command on or off; it cannot add another."""
+    try:  # a crash here would exit 1, which Claude Code does not treat as a block
+        home, project = os.environ["HOME"], os.environ["CLAUDE_PROJECT_DIR"]
+        wrapper = os.path.join(home, "bin", "trade-rebalance-active")
+        if not home or not project or cmd.strip() != wrapper:
+            return False
+        studio = os.path.realpath(os.path.join(home, "studios", "trading"))
+        if os.path.commonpath([studio, os.path.realpath(project)]) != studio:
+            return False
+        with open(os.path.join(studio, "main", ".claude", "hard-lines.json")) as f:
+            allow = json.load(f)["allow_exact"]
+        return isinstance(allow, list) and wrapper in allow
+    except Exception:
+        return False
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -265,7 +284,7 @@ def main():
         return 0
     ti = data.get("tool_input")
     cmd = ti.get("command") if isinstance(ti, dict) else None
-    if cmd != "":
+    if cmd != "" and not studio_allows(cmd):
         try:
             hit = blocked(cmd) if isinstance(cmd, str) else "command is not text"
         except Exception as e:  # a checker fault must not read as "allowed"

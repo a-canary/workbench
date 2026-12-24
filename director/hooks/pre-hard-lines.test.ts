@@ -6,6 +6,8 @@
 import { test, expect } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 const HOOK = join(import.meta.dirname, "pre-hard-lines.sh");
 
@@ -163,6 +165,40 @@ test("allows the same words as data, and the safe forms", () => {
   allowed("cat tools/order.ts");
   allowed("grep -n execute tools/rebalance-calc.ts");
   allowed("/usr/local/bin/trade-rebalance-shadow");
+});
+
+test("studio exception: only the exact gated wrapper, only from the trading studio, only while listed", () => {
+  const home = mkdtempSync(join(tmpdir(), "hl-"));
+  const studio = join(home, "studios", "trading");
+  const policy = join(studio, "main", ".claude", "hard-lines.json");
+  mkdirSync(join(studio, "main", ".claude"), { recursive: true });
+  const wrapper = join(home, "bin", "trade-rebalance-active");
+  const rc = (command: string, project = studio) =>
+    spawnSync("bash", [HOOK], {
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }),
+      env: { PATH: process.env.PATH, HOME: home, CLAUDE_PROJECT_DIR: project },
+    }).status;
+
+  expect(rc(wrapper)).toBe(2); // no policy file
+  writeFileSync(policy, "not json");
+  expect(rc(wrapper)).toBe(2);
+  for (const bad of [`"off: ${wrapper}"`, `{"${wrapper}": false}`]) {
+    writeFileSync(policy, `{"allow_exact": ${bad}}`);
+    expect(rc(wrapper)).toBe(2); // only a list switches it on
+  }
+  writeFileSync(policy, "[".repeat(100000));
+  expect(rc(wrapper)).toBe(2); // a RecursionError must block, not exit 1
+  writeFileSync(policy, JSON.stringify({ allow_exact: [wrapper, "rebalance-calc --execute"] }));
+  expect(rc(wrapper)).toBe(0);
+  expect(rc(wrapper, join(studio, "main"))).toBe(0);
+  expect(rc(wrapper, home)).toBe(2);
+  expect(rc(wrapper, studio + "-other")).toBe(2);
+  expect(rc(wrapper, "")).toBe(2);
+  expect(rc("rebalance-calc --execute")).toBe(2); // the policy cannot add commands
+  expect(rc("/tmp/trade-rebalance-active")).toBe(2);
+  expect(rc(`HOME=/tmp ${wrapper}`)).toBe(2);
+  expect(rc(`${wrapper} && rebalance-calc --execute`)).toBe(2);
+  expect(rc(`${wrapper}\nm1-execute --execute`)).toBe(2);
 });
 
 test("non-Bash tools and malformed input pass; unbalanced quotes fail closed", () => {
