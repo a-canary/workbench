@@ -28,16 +28,18 @@ def check(name, got, want):
         print(f"FAIL  {name}: got {got!r} want {want!r}")
         fails = 1
 
-# --- defend r5 block 1: planner and bench must share ONE report dir -----------
-# Both test suites override REPORT_DIR/CHALLENGER_REPORT, so neither would catch a
-# drift between the planner's REPORT_DIR and the bench's default verdict path. This
-# check greps the bench script's literal default and compares it to ms.REPORT_DIR.
+# --- bench verdict path: work folder, never the planner's REPORT_DIR --------
+# The trainer has no /mnt/fast and no workbench repo, so the bench must write
+# its verdict into the current (work) folder; --collect reads results/<id>/.
 _bench = open(os.path.join(here, "challenger-bench.sh")).read()
-_m = re.search(r'CHALLENGER_REPORT:-([^}]+)}', _bench)
-check("REPORT_DIR: planner constant == bench default verdict path",
-      ms.REPORT_DIR, _m.group(1) if _m else None)
-check("REPORT_DIR: is the studios path, not the /mnt/fast/repos symlink",
-      ms.REPORT_DIR.startswith("/mnt/fast/studios/"), True)
+_m = re.search(r'CHALLENGER_VERDICTS_DIR:-([^}]+)}', _bench)
+check("bench verdict default: current folder", _m.group(1) if _m else None, ".")
+check("bench verdict default: no /mnt/fast REPORT_DIR",
+      "/mnt/fast/studios/workbench/repos/workbench/results/model-scan" in _bench, False)
+check("bench script: resolved next to model-scan", os.path.isfile(ms.BENCH_SCRIPT), True)
+check("bench script: lives in bin/ beside model-scan",
+      os.path.dirname(os.path.realpath(ms.BENCH_SCRIPT)), os.path.realpath(here))
+check("bench script: realpath (symlink-resolved)", ms.BENCH_SCRIPT, os.path.realpath(ms.BENCH_SCRIPT))
 
 fx = json.load(open(os.path.join(here, "testdata", "vramladder-fixture.json")))
 
@@ -302,7 +304,7 @@ def synth_fixture():
     ]
     return ({"gpus": synth_gpus, "models": models, "reported_runs": []})
 
-def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False, exc=None, seed_latest=None):
+def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout=False, exc=None, seed_latest=None, recipe_exc=False):
     """Run cmd_vramladder in a sandbox; returns (exit, ledger, latest, gpujob log lines).
     seed_ledger pre-seeds the budget ledger (dedup tests); empty_stdout makes the
     stub exit 0 without printing a job id (gpujob-accepted-but-silent test).
@@ -333,6 +335,11 @@ def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout
     if seed_latest is not None:
         json.dump(seed_latest, open(ms.VL_LATEST, "w"))
     _orig_run = subprocess.run
+    _orig_recipe = ms.build_challenger_recipe
+    def _raising_recipe(c):
+        if recipe_exc == "valueerror":
+            raise ValueError("recipe dir escapes challenger-recipes/")
+        raise OSError(28, "No space left on device")
     def _raising_run(*a, **k):
         if exc == "timeout":
             raise subprocess.TimeoutExpired(cmd=a[0] if a else [], timeout=7200)
@@ -340,23 +347,69 @@ def run_cmd(td, gpujob_rc=0, cap=None, argv=None, seed_ledger=None, empty_stdout
     try:
         if exc:
             subprocess.run = _raising_run
+        if recipe_exc:
+            ms.build_challenger_recipe = _raising_recipe
         ms.cmd_vramladder(argv or [])
         exit_code = 0
     except SystemExit as e:
         exit_code = e.code
     finally:
         subprocess.run = _orig_run
+        ms.build_challenger_recipe = _orig_recipe
     led = json.load(open(ms.VL_LEDGER)) if os.path.exists(ms.VL_LEDGER) else None
     latest = json.load(open(ms.VL_LATEST)) if os.path.exists(ms.VL_LATEST) else None
     lines = open(log).read().splitlines() if os.path.exists(log) else []
     return exit_code, led, latest, lines
 
 # submit branch: 3 valid challengers submitted, ledger + baseline advance
-code, led, latest, lines = run_cmd(tempfile.mkdtemp())
+_submit_td = tempfile.mkdtemp()
+code, led, latest, lines = run_cmd(_submit_td)
 check("cmd submit: exit 0", code, 0)
 check("cmd submit: 3 gpujob calls", len(lines), 3)
-check("cmd submit: '--' before positional args",
-      all(" -- " in ln and "nightly-challenger-" in ln for ln in lines), True)
+check("cmd submit: --recipe, never --cmd (trainer has no /mnt/fast)",
+      (any("--recipe" in ln for ln in lines), any("--cmd" in ln for ln in lines)), (True, False))
+check("cmd submit: one recipe dir staged per challenger",
+      sorted(os.listdir(os.path.join(_submit_td, "challenger-recipes"))),
+      ["alpha-mod", "beta-mod", "gamma-mod"])
+_recipe = open(os.path.join(_submit_td, "challenger-recipes", "alpha-mod", "recipe.sh")).read()
+check("cmd submit: recipe ships a copy of challenger-bench.sh",
+      os.path.isfile(os.path.join(_submit_td, "challenger-recipes", "alpha-mod", "challenger-bench.sh")), True)
+check("cmd submit: recipe.sh calls the shipped script with validated args",
+      "bash ./challenger-bench.sh -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70.0 10.0" in _recipe, True)
+check("cmd submit: recipe.sh downloads under $GPU_CACHE",
+      'export CHALLENGER_MODELS_DIR="$GPU_CACHE/workbench/challengers"' in _recipe, True)
+check("cmd submit: recipe.sh declares disk + cache",
+      ("# disk: 14" in _recipe, "# cache: workbench/challengers workbench/hf" in _recipe), (True, True))
+check("cmd submit: no /mnt/fast path in recipe.sh", "/mnt/fast" in _recipe, False)
+check("cmd submit: recipe.sh logs inside the work folder",
+      'export CHALLENGER_LOGD="$PWD/challenger-logs"' in _recipe, True)
+check("cmd submit: recipe.sh exits 0 on a bench-shaped verdict file",
+      ("ls ./????-??-??-[a-z0-9-]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json" in _recipe,
+       "|| rc=$?" in _recipe), (True, True))
+# Live recipe.sh: a verdict-writing bench exiting 4 must yield recipe exit 0
+# (logs land in ./challenger-logs); a verdict-less bench propagates its code.
+_rtd = tempfile.mkdtemp(); ms.REPORT_DIR = _rtd
+ms.build_challenger_recipe({"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+                            "size_gb": 10.0, "file": "f.gguf"})
+_rdir = os.path.join(_rtd, "challenger-recipes", "alpha-mod")
+for _mode, _want in (("note4", 0), ("fail1", 1)):
+    with open(os.path.join(_rdir, "challenger-bench.sh"), "w") as _f:
+        _f.write("#!/usr/bin/env bash\nmkdir -p \"$CHALLENGER_LOGD\"\n"
+                 + ("echo '{\"verdict\": \"note\"}' > ./2026-12-23-alpha-mod-deadbeef.json; exit 4\n" if _mode == "note4"
+                    else "exit 1\n"))
+    os.chmod(os.path.join(_rdir, "challenger-bench.sh"), 0o755)
+    _env = {k: v for k, v in os.environ.items() if not k.startswith("CHALLENGER_")}
+    _env["GPU_CACHE"] = os.path.join(_rtd, "gpu-cache")
+    _r = subprocess.run(["bash", "./recipe.sh"], cwd=_rdir, env=_env,
+                        capture_output=True, text=True)
+    check(f"recipe.sh {_mode}: exit {_want}", _r.returncode, _want)
+    if _mode == "note4":
+        check("recipe.sh note4: verdict kept in work folder",
+              os.path.isfile(os.path.join(_rdir, "2026-12-23-alpha-mod-deadbeef.json")), True)
+        check("recipe.sh note4: log dir inside work folder",
+              os.path.isdir(os.path.join(_rdir, "challenger-logs")), True)
+    _vf = os.path.join(_rdir, "2026-12-23-alpha-mod-deadbeef.json")
+    os.unlink(_vf) if os.path.exists(_vf) else None
 check("cmd submit: model ids passed",
       sorted(ln.split()[2].split("nightly-challenger-")[1].split()[0] for ln in lines) if lines else [],
       ["alpha-mod", "beta-mod", "gamma-mod"])
@@ -429,6 +482,77 @@ check("cmd oserror: spent refunded to 0", led["spent_min"], 0)
 check("cmd oserror: reason names dependency (not timeout)",
       "dependency unavailable" in led["jobs"][0].get("error", ""), True)
 check("cmd oserror: nothing marked seen", latest["seen"], {})
+
+# defend block 2: recipe-build OSError refunds the estimate, records the
+# failure with its own reason, and leaves models retryable (no gpujob call)
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), recipe_exc=True)
+check("recipe build failure: exit 1", code, 1)
+check("recipe build failure: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("recipe build failure: spent refunded to 0", led["spent_min"], 0)
+check("recipe build failure: reason names recipe build",
+      "recipe build failed" in led["jobs"][0].get("error", ""), True)
+check("recipe build failure: no gpujob call", lines, [])
+check("recipe build failure: nothing marked seen", latest["seen"], {})
+# defend R2 block 3: build_challenger_recipe raising ValueError (unsafe id /
+# bad size for math.ceil) must refund, mark failed, and not crash the loop
+code, led, latest, lines = run_cmd(tempfile.mkdtemp(), recipe_exc="valueerror")
+check("recipe ValueError: exit 1", code, 1)
+check("recipe ValueError: all jobs failed", [j["status"] for j in led["jobs"]], ["failed"] * 3)
+check("recipe ValueError: spent refunded to 0", led["spent_min"], 0)
+check("recipe ValueError: reason names recipe build",
+      "recipe build failed" in led["jobs"][0].get("error", ""), True)
+check("recipe ValueError: no gpujob call", lines, [])
+
+# defend block 5: a new night's ledger reset must not lose previous-day
+# uncollected (submitted) jobs -- --collect reads this ledger next run
+yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+code, led, latest, lines = run_cmd(
+    tempfile.mkdtemp(),
+    seed_ledger={"date": yesterday, "spent_min": 120,
+                 "jobs": [{"model": "alpha-mod", "est_minutes": 120, "status": "submitted",
+                            "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 12000)), "job": "yesterday-alpha"},
+                          {"model": "beta-mod", "est_minutes": 120, "status": "failed",
+                            "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 12000)), "error": "submit failed"}]})
+check("ledger reset: uncollected previous-day job carried over",
+      [(j["model"], j.get("job"), j["status"]) for j in led["jobs"] if j["model"] == "alpha-mod"],
+      [("alpha-mod", "yesterday-alpha", "submitted")])
+check("ledger reset: failed previous-day job not carried (one fresh beta entry only)",
+      [(j["model"], j["status"]) for j in led["jobs"] if j["model"] == "beta-mod"],
+      [("beta-mod", "submitted")])
+check("ledger reset: carried job deduped, not resubmitted", any("alpha-mod" in ln for ln in lines), False)
+
+# defend block 3: challenger_recipe_dir rejects "."/".." and build never rmtree's outside
+_td = tempfile.mkdtemp(); ms.REPORT_DIR = _td
+for _bad in (".", ".."):
+    try:
+        ms.challenger_recipe_dir({"id": _bad}); _raised = False
+    except ValueError:
+        _raised = True
+    check(f"recipe dir: id {_bad!r} rejected", _raised, True)
+_keep = os.path.join(_td, "challenger-recipes", "keep"); os.makedirs(_keep)
+open(os.path.join(_keep, "sentinel"), "w").write("keep")
+try:
+    ms.build_challenger_recipe({"id": "..", "quant": "q", "repo": "o/r", "size_gb": 1.0, "file": "f.gguf"})
+    _raised = False
+except ValueError:
+    _raised = True
+check("recipe build: '..' id raises before rmtree", _raised, True)
+check("recipe build: sibling recipe dir untouched", os.path.isfile(os.path.join(_keep, "sentinel")), True)
+
+# defend block 6: _gpu_job_state normalises queue/ -> "queued" and falls back
+# on corrupt / state-less JSON (never returns the raw dir name)
+_gtd = tempfile.mkdtemp(); ms.GPUJOBS_HOME = _gtd
+for _d in ("queue", "running", "done", "failed"): os.makedirs(os.path.join(_gtd, _d))
+json.dump({"state": "queued", "exit_code": None}, open(os.path.join(_gtd, "queue", "j1.json"), "w"))
+open(os.path.join(_gtd, "running", "j2.json"), "w").write("{corrupt")
+json.dump({"exit_code": 3}, open(os.path.join(_gtd, "done", "j3.json"), "w"))
+check("_gpu_job_state: queue/ JSON state queued", ms._gpu_job_state("j1"), ("queued", None))
+check("_gpu_job_state: corrupt JSON falls back to dir state", ms._gpu_job_state("j2"), ("running", None))
+open(os.path.join(_gtd, "queue", "j4.json"), "w").write("{corrupt")
+check("_gpu_job_state: corrupt queue/ JSON falls back to 'queued', not 'queue'",
+      ms._gpu_job_state("j4"), ("queued", None))
+check("_gpu_job_state: missing state falls back to dir state", ms._gpu_job_state("j3"), ("done", 3))
+check("_gpu_job_state: absent job", ms._gpu_job_state("nope"), (None, None))
 
 # dry-run baseline rule: no baseline, no ledger, report still written
 td = tempfile.mkdtemp()
@@ -650,89 +774,195 @@ st3 = json.load(open(ms.STATE))
 check("empty window: `since` preserved, not reset to None", st3["since"], "2026-01-01T00:00:00Z")
 check("empty window: ts advanced so the 4-day gate still applies", st3["ts"] != 0, True)
 
-# --- cmd_vramladder --collect: merge verdict JSONs into the ledger ------------
-ctd = tempfile.mkdtemp()
-os.makedirs(os.path.join(ctd, "verdicts"))
-json.dump({"model_id": "alpha-mod", "quant": "UD-Q4_K_XL", "verdict": "promote",
-           "decode_tps_median": 210.5, "gate_tps": 180, "reason": "above gate"},
-          open(os.path.join(ctd, "verdicts", "alpha-mod.json"), "w"))
-json.dump({"model_id": "beta-mod", "quant": "UD-Q4_K_XL", "verdict": "note",
-           "decode_tps_median": 90.0, "gate_tps": 180, "reason": "below gate"},
-          open(os.path.join(ctd, "verdicts", "beta-mod.json"), "w"))
-ms.REPORT_DIR = ctd
-ms.VL_LATEST = os.path.join(ctd, "vramladder-latest.json")
-ms.VL_VERDICTS = os.path.join(ctd, "verdicts")
-ccode = 0
-try:
-    ms.cmd_vramladder(["--collect"])
-except SystemExit as e:
-    ccode = e.code
-cl = json.load(open(ms.VL_LATEST))
-check("collect: exit 0", ccode, 0)
-check("collect: both verdicts merged", len(cl["verdicts"]), 2)
-check("collect: collected timestamp set", bool(cl.get("collected")), True)
-crep = open(os.path.join(ctd, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
-check("collect: report lists verdicts", ("## Verdicts collected" in crep, "**promote**" in crep),
-      (True, True))
-check("collect: scan.log records the merge",
-      any("collected 2 verdicts, 1 promote" in ln
-          for ln in open(os.path.join(ctd, "scan.log")).read().splitlines()), True)
-
-# --- defend r8 block 1b: a stale submitted job with no verdict gets a
-#     synthesized "no verdict: job killed or lost" note verdict on --collect --
-def collect_with_ledger(td, jobs, verdict_files=None):
-    os.makedirs(os.path.join(td, "verdicts"), exist_ok=True)
-    for fn, v in (verdict_files or {}).items():
-        json.dump(v, open(os.path.join(td, "verdicts", fn), "w"))
-    json.dump({"date": today, "spent_min": 120, "jobs": jobs}, open(os.path.join(td, "gpu-budget.json"), "w"))
+# --- cmd_vramladder --collect: verdicts only from results/<job-id>/ --------
+# gpu-results copies a finished recipe job's work folder home to
+# results/<job-id>/; a submitted job with no verdict there is FAILED, never a
+# synthesized verdict (the 12-23 bug: 3 exit-127 jobs "collected 3 verdicts").
+def collect_with_ledger(td, jobs, results=None, job_states=None, finished=None):
+    """jobs carry "job" ids. results: {job_id: {filename: verdict}} written to
+    GPU_RESULTS/<job_id>/ under a bench-shaped verdict filename.
+    job_states: {job_id: (state, exit_code)} written to GPUJOBS_HOME/<state>/
+    with "finished" set (finished: {job_id: minutes ago}; default 2000 for
+    terminal states so the 24 h grace has expired, none for queued/running).
+    Returns (latest, stdout)."""
+    ms.GPU_RESULTS = os.path.join(td, "gpu-results")
+    ms.GPUJOBS_HOME = os.path.join(td, "gpu-jobs")
+    for jid, files in (results or {}).items():
+        d = os.path.join(ms.GPU_RESULTS, jid); os.makedirs(d, exist_ok=True)
+        for fn, v in files.items():
+            json.dump(v, open(os.path.join(d, f"2026-12-23-{jid}-deadbeef.json"), "w"))
+    for jid, (state, code) in (job_states or {}).items():
+        # killed/cancelled jobs live in failed/ with the state in the JSON
+        _dir = {"killed": "failed", "cancelled": "failed", "queued": "queue"}.get(state, state)
+        d = os.path.join(ms.GPUJOBS_HOME, _dir); os.makedirs(d, exist_ok=True)
+        _rec = {"id": jid, "state": state, "exit_code": code}
+        if finished is not None and jid in finished:
+            if finished[jid] is not None:
+                _rec["finished"] = ago(finished[jid])
+        elif state in ("done", "failed", "killed", "cancelled"):
+            _rec["finished"] = ago(2000)  # past the 24 h grace
+        json.dump(_rec, open(os.path.join(d, jid + ".json"), "w"))
+    json.dump({"date": today, "spent_min": 120, "jobs": jobs},
+              open(os.path.join(td, "gpu-budget.json"), "w"))
     ms.REPORT_DIR = td
     ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
     ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
-    ms.VL_VERDICTS = os.path.join(td, "verdicts")
-    ms.cmd_vramladder(["--collect"])
-    return json.load(open(ms.VL_LATEST))
+    _buf = io.StringIO()
+    with contextlib.redirect_stdout(_buf):
+        ms.cmd_vramladder(["--collect"])
+    return json.load(open(ms.VL_LATEST)), _buf.getvalue()
 
 def ago(minutes):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - minutes * 60))
 
-stale_job = {"model": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
-             "est_minutes": 120, "status": "submitted", "submitted": ago(200)}  # > 120 + 30
-cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job])
-check("collect stale job: one synthesized verdict", len(cl["verdicts"]), 1)
-check("collect stale job: note verdict", cl["verdicts"][0]["verdict"], "note")
-check("collect stale job: killed-or-lost reason",
-      cl["verdicts"][0]["reason"], "no verdict: job killed or lost")
-check("collect stale job: model + quant carried",
-      (cl["verdicts"][0]["model_id"], cl["verdicts"][0]["quant"]), ("alpha-mod", "UD-Q4_K_XL"))
-fresh_job = dict(stale_job, submitted=ago(10))
-cl = collect_with_ledger(tempfile.mkdtemp(), [fresh_job])
-check("collect fresh job: no synthesized verdict (still in window)", cl["verdicts"], [])
-cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
-                         {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
-                                             "verdict": "promote", "decode_tps_median": 200.0,
-                                             "gate_tps": 70.0, "reason": "above gate",
-                                             "ts": ago(190)}})  # filed after submit (ago(200))
-check("collect stale job with verdict file: no duplicate synthesis", len(cl["verdicts"]), 1)
-check("collect stale job with verdict file: real verdict kept", cl["verdicts"][0]["verdict"], "promote")
+def _v(model_id, verdict, reason, ts=None):
+    return {"model_id": model_id, "quant": "UD-Q4_K_XL", "verdict": verdict,
+            "decode_tps_median": 200.0, "gate_tps": 70.0, "reason": reason, "ts": ts or ago(190)}
 
-# --- defend r9 block 1: a verdict only matches a job when filed at/after
-#     its submit -- an older night's verdict must not mask a killed re-bench --
-night1_verdict = {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
-                  "verdict": "promote", "decode_tps_median": 200.0,
-                  "gate_tps": 70.0, "reason": "above gate", "ts": ago(300)}  # night 1
-night2_job = dict(stale_job, submitted=ago(200))  # re-bench submitted later, then killed
-td2 = tempfile.mkdtemp()
-cl = collect_with_ledger(td2, [night2_job], {"alpha-mod.json": night1_verdict})
-check("collect two-night: killed re-bench still gets synthesized note", len(cl["verdicts"]), 2)
-check("collect two-night: synthesized note is killed-or-lost",
-      sorted(v["reason"] for v in cl["verdicts"] if v["verdict"] == "note"),
-      ["no verdict: job killed or lost"])
-rep2 = open(os.path.join(td2, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
-check("collect two-night: report lines show verdict dates", ago(300)[:10] in rep2, True)
-# (the synthesized note is stamped now, so its date is today's)
-check("collect two-night: synthesized note dated today",
-      any(v["reason"] == "no verdict: job killed or lost" and v.get("ts", "")[:10] == time.strftime("%Y-%m-%d")
-          for v in cl["verdicts"]), True)
+stale_job = {"model": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+             "est_minutes": 120, "status": "submitted", "submitted": ago(200), "job": "job-alpha"}  # > 120 + 30
+fresh_job = dict(stale_job, submitted=ago(10), job="job-fresh")
+
+ctd = tempfile.mkdtemp()
+cl, cout = collect_with_ledger(ctd, [stale_job, dict(stale_job, model="beta-mod", job="job-beta")],
+    results={"job-alpha": {"alpha-mod.json": _v("alpha-mod", "promote", "above gate")},
+             "job-beta": {"beta-mod.json": _v("beta-mod", "note", "below gate")}})
+check("collect: exit via stdout, both verdicts merged", (len(cl["verdicts"]), bool(cl.get("collected"))), (2, True))
+check("collect: no failures", cl["failed"], [])
+crep = open(os.path.join(ctd, time.strftime("%Y-%m-%d") + "-vramladder.md")).read()
+check("collect: report lists verdicts", ("## Verdicts collected" in crep, "**promote**" in crep), (True, True))
+check("collect: log line records the merge",
+      any("collected 2 verdicts, 1 promote, 0 failed" in ln
+          for ln in open(os.path.join(ctd, "scan.log")).read().splitlines()), True)
+
+# REGRESSION: failed job (exit 127), no results/<id>/ -- FAILED, never a verdict
+cl, cout = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-127")],
+                               job_states={"job-127": ("failed", 127)})
+check("collect missing verdict: no verdict synthesized", cl["verdicts"], [])
+check("collect missing verdict: one failure", len(cl["failed"]), 1)
+check("collect missing verdict: reason names exit", cl["failed"][0]["reason"], "no verdict: exit 127")
+check("collect missing verdict: model carried", cl["failed"][0]["model"], "alpha-mod")
+check("collect missing verdict: log line says failed",
+      "collected 0 verdicts, 0 promote, 1 failed (no verdict: exit 127)" in cout, True)
+# defend R2 block 1: collect marks jobs terminal in the ledger, so a
+# collected/failed job is not carried to the next night nor re-reported
+_ctd = tempfile.mkdtemp()
+cl, cout = collect_with_ledger(_ctd, [dict(stale_job, job="job-term-ok"),
+                                      dict(stale_job, model="beta-mod", job="job-term-127")],
+    results={"job-term-ok": {"alpha-mod.json": _v("alpha-mod", "promote", "above gate")}},
+    job_states={"job-term-127": ("failed", 127)})
+_led = json.load(open(os.path.join(_ctd, "gpu-budget.json")))
+check("collect terminal: verdict job marked collected", _led["jobs"][0]["status"], "collected")
+check("collect terminal: failed job marked failed", _led["jobs"][1]["status"], "failed")
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])  # ms.* still point at _ctd
+cl2 = json.load(open(ms.VL_LATEST))
+check("collect terminal: second collect keeps verdicts cumulative",
+      (len(cl2["verdicts"]), len(cl2["failed"])), (1, 1))
+check("collect terminal: second collect re-reports nothing new",
+      _buf.getvalue().strip().splitlines()[-1] if _buf.getvalue() else "",
+      "model-scan vramladder: collected 0 verdicts, 0 promote, 0 failed")
+# defend R2 block 4: corrupt verdict JSON is "bad verdict", not "no verdict"
+_btd = tempfile.mkdtemp()
+_brdir = os.path.join(_btd, "gpu-results", "job-corrupt"); os.makedirs(_brdir)
+open(os.path.join(_brdir, "2026-12-23-job-corrupt-deadbeef.json"), "w").write("{not json")
+ms.GPU_RESULTS = os.path.join(_btd, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_btd, "gpu-jobs")
+_fd = os.path.join(ms.GPUJOBS_HOME, "failed"); os.makedirs(_fd)
+json.dump({"id": "job-corrupt", "state": "failed", "exit_code": 127, "finished": ago(2000)},
+          open(os.path.join(_fd, "job-corrupt.json"), "w"))
+ms.REPORT_DIR = _btd; ms.VL_LATEST = os.path.join(_btd, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_btd, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-corrupt")]}, open(ms.VL_LEDGER, "w"))
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])
+_cl = json.load(open(ms.VL_LATEST))
+check("collect corrupt verdict: bad verdict reason",
+      _cl["failed"][0]["reason"], "bad verdict: unparseable or malformed verdict JSON in results/")
+check("collect corrupt verdict: no verdict synthesized", _cl["verdicts"], [])
+# defend R2 block 7: job ids are regex-validated before any path join
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="../escape")])
+check("collect invalid job id: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
+check("collect invalid job id: reason", cl["failed"][0]["reason"], "no verdict: invalid job id recorded")
+check("_gpu_job_state: invalid id never touches the filesystem", ms._gpu_job_state("../escape"), (None, None))
+
+# 1 verdict + 2 failed (exit 127): the exact truthful summary for a 12-23 rerun
+cl, cout = collect_with_ledger(tempfile.mkdtemp(),
+    [dict(stale_job, job="job-ok"),
+     dict(stale_job, model="beta-mod", job="job-b1"),
+     dict(stale_job, model="gamma-mod", job="job-g1")],
+    results={"job-ok": {"alpha-mod.json": _v("alpha-mod", "note", "below gate")}},
+    job_states={"job-b1": ("failed", 127), "job-g1": ("failed", 127)})
+check("collect mixed: 1 verdict, 2 failed", (len(cl["verdicts"]), len(cl["failed"])), (1, 2))
+check("collect mixed: truthful summary line",
+      "collected 1 verdict, 0 promote, 2 failed (no verdict: exit 127)" in cout, True)
+
+# fresh running job within its window: pending -- neither verdict nor failed
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [fresh_job], job_states={"job-fresh": ("running", None)})
+check("collect fresh running job: pending, no verdict", cl["verdicts"], [])
+check("collect fresh running job: pending, no failure", cl["failed"], [])
+# running job, however stale: never terminal, stays pending
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-lost")],
+                            job_states={"job-lost": ("running", None)})
+check("collect stale running job: pending, no verdict", (cl["verdicts"], cl["failed"]), ([], []))
+# stale job with a verdict in its own results/<id>/ : collected, no failure
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-ok")],
+                            results={"job-ok": {"alpha-mod.json": _v("alpha-mod", "promote", "above gate", ago(190))}})
+check("collect stale job with verdict: real verdict kept", len(cl["verdicts"]), 1)
+check("collect stale job with verdict: no failure", cl["failed"], [])
+
+# defend block 1: a fresh QUEUED job is pending, not FAILED (queue/ dir
+# must normalise to "queued", the name vl_collect compares against)
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [fresh_job], job_states={"job-fresh": ("queued", None)})
+check("collect fresh queued job: pending, no verdict", cl["verdicts"], [])
+check("collect fresh queued job: pending, no failure", cl["failed"], [])
+# queued job, however stale: never terminal, stays pending
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-queued-lost")],
+                            job_states={"job-queued-lost": ("queued", None)})
+check("collect stale queued job: pending, no verdict", (cl["verdicts"], cl["failed"]), ([], []))
+# defend block 2: no-job-id and results-missing reasons
+no_id_job = {k: v for k, v in stale_job.items() if k != "job"}
+cl, cout = collect_with_ledger(tempfile.mkdtemp(), [no_id_job])
+check("collect no job id: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
+check("collect no job id: reason", cl["failed"][0]["reason"], "no verdict: no job id recorded")
+cl, cout = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, submitted=ago(2000), job="job-ghost")])
+check("collect unknown state, past 24 h from submitted: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
+check("collect unknown state, past 24 h from submitted: reason", cl["failed"][0]["reason"], "no verdict: results/job-ghost missing")
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(fresh_job, job="job-unknown-fresh")])
+check("collect unknown state, fresh: pending, no verdict", (cl["verdicts"], cl["failed"]), ([], []))
+# defend block 2: done/killed with exit_code None (and done exit 0) reasons,
+# past the 24 h grace -- and the same done/exit 0 inside the grace stays pending
+for _state, _code, _want in [("done", None, "no verdict: job done"),
+                             ("done", 0, "no verdict: exit 0"),
+                             ("killed", None, "no verdict: job killed"),
+                             ("failed", None, "no verdict: job failed")]:
+    _jid = f"job-{_state}-{_code}"
+    cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job=_jid)],
+                                job_states={_jid: (_state, _code)})
+    check(f"collect {_state} exit={_code}: reason", cl["failed"][0]["reason"], _want)
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-done-fresh")],
+                            job_states={"job-done-fresh": ("done", 0)}, finished={"job-done-fresh": 10})
+check("collect done exit 0 within 24 h grace: pending", (cl["verdicts"], cl["failed"]), ([], []))
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-failed-fresh")],
+                            job_states={"job-failed-fresh": ("failed", 127)}, finished={"job-failed-fresh": 10})
+check("collect failed exit 127 within 24 h grace: pending", (cl["verdicts"], cl["failed"]), ([], []))
+# defend block 4: only a dict with the bench's verdict keys counts -- junk
+# JSON in results/<id>/ (list, missing keys, bogus verdict) is skipped
+_jtd = tempfile.mkdtemp(); _jrdir = os.path.join(_jtd, "gpu-results", "job-junk"); os.makedirs(_jrdir)
+json.dump([1, 2], open(os.path.join(_jrdir, "2026-12-23-junk-11111111.json"), "w"))
+json.dump({"model_id": "alpha-mod", "verdict": "promote"}, open(os.path.join(_jrdir, "2026-12-23-junk-22222222.json"), "w"))
+json.dump(dict(_v("alpha-mod", "promote", "ok"), verdict="banana"), open(os.path.join(_jrdir, "2026-12-23-junk-33333333.json"), "w"))
+json.dump(_v("alpha-mod", "promote", "above gate"), open(os.path.join(_jrdir, "2026-12-23-junk-44444444.json"), "w"))
+ms.GPU_RESULTS = os.path.join(_jtd, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_jtd, "gpu-jobs")
+ms.REPORT_DIR = _jtd; ms.VL_LATEST = os.path.join(_jtd, "vramladder-latest.json"); ms.VL_LEDGER = os.path.join(_jtd, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-junk")]}, open(ms.VL_LEDGER, "w"))
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])
+_cl = json.load(open(ms.VL_LATEST))
+check("collect verdict shape: only the well-formed verdict counts", len(_cl["verdicts"]), 1)
+check("collect verdict shape: junk does not make the job failed", _cl["failed"], [])
 
 # --- defend r12 block 2: dump_json writes temp + rename; a failed write
 #     raises (non-zero) and leaves the old file intact (bare json.dump(open())
@@ -783,13 +1013,95 @@ check("unwritable state: cmd exits non-zero", _code != 0, True)
 check("unwritable state: old ledger intact", open(ms.VL_LEDGER).read(), _ledger_before)
 check("unwritable state: old latest intact", open(ms.VL_LATEST).read(), _latest_before)
 
-# --- defend r11 block 3: vl_collect status filter + unparseable stamp ---
-failed_job = dict(stale_job, status="failed", submitted=ago(200))  # stale, but not pending
-cl = collect_with_ledger(tempfile.mkdtemp(), [failed_job])
-check("collect failed-status stale job: no killed-or-lost synthesis", cl["verdicts"], [])
-bad_stamp_job = dict(stale_job, submitted="not-a-timestamp")
-cl = collect_with_ledger(tempfile.mkdtemp(), [bad_stamp_job])
-check("collect unparseable submit stamp: no killed-or-lost synthesis", cl["verdicts"], [])
+# --- vl_collect status filter + unparseable stamp ---
+failed_job = dict(stale_job, status="failed", submitted=ago(200))  # submit failed: already counted
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [failed_job])
+check("collect failed-status stale job: not collected, not failed again", (cl["verdicts"], cl["failed"]), ([], []))
+bad_stamp_job = dict(stale_job, submitted="not-a-timestamp", job="job-badstamp")
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [bad_stamp_job], job_states={"job-badstamp": ("failed", 127)})
+check("collect unparseable stamp, failed job: still failed by exit code",
+      cl["failed"][0]["reason"], "no verdict: exit 127")
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(bad_stamp_job, job="job-badstamp-run")],
+                            job_states={"job-badstamp-run": ("running", None)})
+check("collect unparseable stamp, running job: pending, not failed", cl["failed"], [])
+
+# --- defend R4: unknown job state + bad verdict -> bad verdict reason ---
+_ud = tempfile.mkdtemp(); _udir = os.path.join(_ud, "gpu-results", "job-unknown")
+os.makedirs(_udir)
+open(os.path.join(_udir, "2026-12-23-job-unknown-deadbeef.json"), "w").write("{not json")
+ms.GPU_RESULTS = os.path.join(_ud, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_ud, "gpu-jobs")
+ms.REPORT_DIR = _ud; ms.VL_LATEST = os.path.join(_ud, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_ud, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-unknown")]}, open(ms.VL_LEDGER, "w"))
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    ms.cmd_vramladder(["--collect"])
+_cl = json.load(open(ms.VL_LATEST))
+check("collect unknown state + bad verdict: bad verdict reason",
+      _cl["failed"][0]["reason"], "bad verdict: unparseable or malformed verdict JSON in results/")
+check("collect unknown state + bad verdict: no verdict synthesized", _cl["verdicts"], [])
+
+# --- defend R4: missing "finished" falls back to the submitted stamp ---
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, submitted=ago(2000), job="job-nofin-old")],
+                            job_states={"job-nofin-old": ("failed", 127)}, finished={"job-nofin-old": None})
+check("collect missing finished, old submitted: failed by exit code",
+      cl["failed"][0]["reason"], "no verdict: exit 127")
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(fresh_job, job="job-nofin-fresh")],
+                            job_states={"job-nofin-fresh": ("failed", 127)}, finished={"job-nofin-fresh": None})
+check("collect missing finished, fresh submitted: pending", (cl["verdicts"], cl["failed"]), ([], []))
+
+# --- defend R4: rmtree fence via a symlinked challenger-recipes/<id> ---
+_sfd = tempfile.mkdtemp(); _outside = os.path.join(_sfd, "outside"); os.makedirs(_outside)
+with open(os.path.join(_outside, "keep.txt"), "w") as _f: _f.write("keep")
+_recipes = os.path.join(_sfd, "challenger-recipes"); os.makedirs(_recipes)
+os.symlink(_outside, os.path.join(_recipes, "alpha-mod"))
+ms.REPORT_DIR = _sfd
+try:
+    ms.build_challenger_recipe({"id": "alpha-mod", "quant": "UD-Q4_K_XL", "repo": "org/alpha-GGUF",
+                                "size_gb": 10.0, "file": "f.gguf"})
+    _fence_raised = False
+except ValueError:
+    _fence_raised = True
+check("recipe fence: symlinked recipe dir raises ValueError", _fence_raised, True)
+check("recipe fence: outside dir untouched",
+      (open(os.path.join(_outside, "keep.txt")).read(), os.path.islink(os.path.join(_recipes, "alpha-mod"))), ("keep", True))
+
+# --- defend R4: a second run waits on vl_ledger_lock ---
+import threading as _threading
+_ltd = tempfile.mkdtemp(); ms.REPORT_DIR = _ltd
+ms.VL_LATEST = os.path.join(_ltd, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_ltd, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 0, "jobs": []}, open(ms.VL_LEDGER, "w"))
+_done = _threading.Event()
+def _second_collect():
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms.cmd_vramladder(["--collect"])
+    _done.set()
+with ms.vl_ledger_lock():
+    _t = _threading.Thread(target=_second_collect, daemon=True); _t.start()
+    check("ledger lock: second collect waits while first holds it", _done.wait(0.4), False)
+check("ledger lock: second collect proceeds once released", _done.wait(5), True)
+
+# --- defend R5: failed report write leaves ledger jobs uncollected ---
+_r5d = tempfile.mkdtemp()
+ms.GPU_RESULTS = os.path.join(_r5d, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_r5d, "gpu-jobs")
+_r5r = os.path.join(ms.GPU_RESULTS, "job-r5"); os.makedirs(_r5r)
+json.dump(_v("alpha-mod", "promote", "above gate"), open(os.path.join(_r5r, "2026-12-23-job-r5-deadbeef.json"), "w"))
+ms.REPORT_DIR = _r5d; ms.VL_LATEST = os.path.join(_r5d, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_r5d, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-r5")]}, open(ms.VL_LEDGER, "w"))
+os.makedirs(os.path.join(_r5d, today + "-vramladder.md"))  # report path is a dir: append raises
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms.cmd_vramladder(["--collect"])
+    _r5_raised = False
+except OSError:
+    _r5_raised = True
+check("collect report write fails: error propagates", _r5_raised, True)
+check("collect report write fails: ledger job still submitted",
+      json.load(open(ms.VL_LEDGER))["jobs"][0]["status"], "submitted")
+check("collect report write fails: latest already written",
+      len(json.load(open(ms.VL_LATEST)).get("verdicts", [])), 1)
 
 # --- defend r16 block 1: parse skips malformed rows, one bad row is not fatal ---
 _good = {"id": "good", "use_cases": ["agent"], "quality_score": 9.0,
@@ -825,15 +1137,11 @@ check("report escaping: no forged '## Verdicts' line from upstream name",
 check("report escaping: evil name flattened onto one line",
       "x ## Verdicts collected promote" in _report, True)
 
-# --- defend r16 block 3a: unparseable verdict ts never matches a stale job ---
-cl = collect_with_ledger(tempfile.mkdtemp(), [stale_job],
-                         {"alpha-mod.json": {"model_id": "alpha-mod", "quant": "UD-Q4_K_XL",
-                                             "verdict": "promote", "decode_tps_median": 200.0,
-                                             "gate_tps": 70.0, "reason": "above gate",
-                                             "ts": "garbage-stamp"}})
-check("collect verdict with unparseable ts: killed-or-lost still synthesized", len(cl["verdicts"]), 2)
-check("collect verdict with unparseable ts: synthesis reason kept",
-      sorted(v["reason"] for v in cl["verdicts"]), ["above gate", "no verdict: job killed or lost"])
+# --- verdict with unparseable ts is still a verdict when in results/<id>/ ---
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-badts")],
+                            results={"job-badts": {"alpha-mod.json": _v("alpha-mod", "promote", "above gate", "garbage-stamp")}})
+check("collect verdict with unparseable ts: collected from results/<id>/", len(cl["verdicts"]), 1)
+check("collect verdict with unparseable ts: no failure", cl["failed"], [])
 
 # --- defend r16 block 3b: main() page-capped report line ---
 _old_max_pages_main = ms.MAX_PAGES; ms.MAX_PAGES = 1
@@ -973,7 +1281,8 @@ ms.main()
 check("gate skip: no report written", [f for f in os.listdir(td) if f.endswith(".md")], [])
 _st = json.load(open(ms.STATE))
 check("gate skip: STATE untouched", (_st["ts"] != 0, _st["since"]), (True, "2026-01-01T00:00:00Z"))
-# (b) vl_ledger(): a stale-date ledger resets (spent/jobs do not leak nightly)
+# (b) vl_ledger(): a stale-date ledger resets the budget, but carries
+# uncollected (submitted) previous-day jobs so --collect can still find them
 yday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
 code, led, latest, lines = run_cmd(
     tempfile.mkdtemp(),
@@ -981,8 +1290,8 @@ code, led, latest, lines = run_cmd(
                  "jobs": [{"model": "old-mod", "status": "submitted"}]})
 check("ledger stale date: reset to today", led["date"], today)
 check("ledger stale date: spent counts only today's submits", led["spent_min"], 360)
-check("ledger stale date: yesterday's job dropped", [j["model"] for j in led["jobs"]],
-      ["alpha-mod", "beta-mod", "gamma-mod"])
+check("ledger stale date: uncollected submitted job carried, not dropped",
+      [j["model"] for j in led["jobs"]], ["old-mod", "alpha-mod", "beta-mod", "gamma-mod"])
 # (c) cmd_vramladder reloads VL_LATEST: every challenger seen -> None tonight
 code, led, latest, lines = run_cmd(
     tempfile.mkdtemp(),
@@ -995,10 +1304,12 @@ check("baseline reload: report says None tonight",
 td = tempfile.mkdtemp()
 ms.REPORT_DIR = td; ms.VL_LATEST = os.path.join(td, "vramladder-latest.json")
 ms.VL_LEDGER = os.path.join(td, "gpu-budget.json")
-ms.VL_VERDICTS = os.path.join(td, "verdicts")  # never created
+ms.GPU_RESULTS = os.path.join(td, "gpu-results")  # never created
+ms.GPUJOBS_HOME = os.path.join(td, "gpu-jobs")    # never created
 ms.cmd_vramladder(["--collect"])
-check("collect no verdicts dir: verdicts empty", json.load(open(ms.VL_LATEST))["verdicts"], [])
-check("collect no verdicts dir: report says None yet",
+check("collect no results: verdicts empty", json.load(open(ms.VL_LATEST))["verdicts"], [])
+check("collect no results: failed empty", json.load(open(ms.VL_LATEST))["failed"], [])
+check("collect no results: report says None yet",
       "None yet -- bench jobs still running or not submitted." in
       open(os.path.join(td, time.strftime("%Y-%m-%d") + "-vramladder.md")).read(), True)
 # (e) main() with NO STATE file: since starts None, STATE created with newest

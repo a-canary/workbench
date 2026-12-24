@@ -19,18 +19,29 @@ site's own JSON data endpoints are read instead. GPU work goes ONLY through the
 gpu-jobs queue; a promote verdict is filed here and never switches the serving
 champion -- that stays the operator's RUNBOOK model swap (workbench/inference/RUNBOOK.md).
 """
-import json, math, os, re, shlex, subprocess, sys, time, urllib.request, urllib.parse
+import contextlib, fcntl, json, math, os, re, shlex, shutil, subprocess, sys, time, urllib.request, urllib.parse
 from datetime import datetime, timezone
 
 ROOT = os.path.expanduser("~/.local/state/model-scan")
 STATE = os.path.join(ROOT, "last-scan.json")
-# One report dir shared by planner and bench (defend r5): the bench writes verdicts
-# here and vl_collect reads them from here. Literal studios path -- NOT the
-# /mnt/fast/repos symlink, which converges on this box only by coincidence and not
-# on the bench host. bin/challenger-bench-test asserts the two scripts agree.
+# Planner-side report dir (reports, latest state, budget ledger). The bench does
+# NOT write here: it writes its verdict into the gpu-jobs work folder and
+# gpu-results copies it home to ~/services/gpu-jobs/results/<job-id>/, which
+# vl_collect reads. Literal studios path -- NOT the /mnt/fast/repos symlink.
 REPORT_DIR = "/mnt/fast/studios/workbench/repos/workbench/results/model-scan"
 INTERVAL_S = 4 * 86400
 MAX_CANDIDATES = 12
+
+@contextlib.contextmanager
+def vl_ledger_lock():
+    """Exclusive flock on the budget-ledger lock file. Held for the whole of
+    cmd_vramladder (through the submit loop and its final dump_json) and for
+    the whole of --collect's read-modify-write, so a concurrent run waits
+    rather than interleaving ledger writes."""
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    with open(VL_LEDGER + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 def dump_json(path, obj, indent=None):
     """Write JSON atomically: temp file with `with`, then os.replace. A flush
@@ -257,17 +268,106 @@ NIGHT_CAP_MIN = 480             # 8 GPU-hours per night, across any idle GPU
 BENCH_TIMEOUT_MIN = 120         # conservative GPU-minute estimate per bench job (= its timeout)
 MAX_CHALLENGERS = 3
 GPUJOB = os.path.expanduser("~/services/gpu-jobs/bin/gpujob")
-BENCH_SCRIPT = os.path.expanduser("/mnt/fast/studios/workbench/repos/workbench/bin/challenger-bench.sh")
+GPUJOBS_HOME = os.path.dirname(os.path.dirname(GPUJOB))
+GPU_RESULTS = os.path.join(GPUJOBS_HOME, "results")  # gpu-results copies work folders home here
+# Next to this file, wherever the checkout lives -- the trainer has no /mnt/fast
+# and no workbench repo, so the script must ship inside the recipe (see below).
+BENCH_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "challenger-bench.sh")
 VL_CACHE = os.path.join(REPORT_DIR, "vramladder-cache")
 VL_LATEST = os.path.join(REPORT_DIR, "vramladder-latest.json")
 VL_LEDGER = os.path.join(REPORT_DIR, "gpu-budget.json")
-VL_VERDICTS = os.path.join(REPORT_DIR, "verdicts")
 
 def vl_log(msg):
     os.makedirs(REPORT_DIR, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with open(os.path.join(REPORT_DIR, "scan.log"), "a") as f:
         f.write(f"{stamp} model-scan vramladder: {msg}\n")
+
+def challenger_recipe_dir(c):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", str(c.get("id", "unknown")) or "unknown")
+    if safe in (".", ".."):
+        raise ValueError(f"challenger id {c.get('id')!r} sanitizes to {safe!r}: unsafe recipe dir")
+    return os.path.join(REPORT_DIR, "challenger-recipes", safe)
+
+def build_challenger_recipe(c):
+    """Stage a gpu-jobs recipe: a copy of challenger-bench.sh plus recipe.sh with
+    this challenger's validated args baked in. gpujob packs the dir at submit,
+    so the trainer runs the shipped script from its work folder -- a --cmd
+    pointing at /mnt/fast/... can never exist there (all 3 jobs of 12-23
+    failed exit 127 on exactly that). Downloads go under $GPU_CACHE."""
+    d = challenger_recipe_dir(c)
+    # Never rmtree anything outside challenger-recipes/ (an id like ".." would
+    # otherwise delete REPORT_DIR itself).
+    _base = os.path.realpath(os.path.join(REPORT_DIR, "challenger-recipes"))
+    if os.path.commonpath([_base, os.path.realpath(d)]) != _base or os.path.realpath(d) == _base:
+        raise ValueError(f"recipe dir {d!r} escapes {REPORT_DIR}/challenger-recipes/")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    dst = os.path.join(d, "challenger-bench.sh")
+    shutil.copyfile(BENCH_SCRIPT, dst)
+    os.chmod(dst, 0o755)
+    disk = math.ceil(c.get("size_gb") or 0) + 4  # model + headroom; run-recipe adds slack
+    args = [str(c["id"]), str(c["quant"]), str(c["repo"]), str(CHAMPION_GATE_TPS),
+            str(c["size_gb"]), str(c["file"])]
+    with open(os.path.join(d, "recipe.sh"), "w") as f:
+        f.write("#!/usr/bin/env bash\n"
+                f"# disk: {disk}\n"
+                "# cache: workbench/challengers workbench/hf\n"
+                "set -euo pipefail\n"
+                'export HF_HOME="$GPU_CACHE/workbench/hf"\n'
+                'export CHALLENGER_MODELS_DIR="$GPU_CACHE/workbench/challengers"\n'
+                'export CHALLENGER_LOGD="$PWD/challenger-logs"\n'
+                "rc=0\n"
+                "bash ./challenger-bench.sh -- " + " ".join(shlex.quote(a) for a in args) + " || rc=$?\n"
+                "# An inconclusive bench (exit 2/4) writes its note verdict BEFORE\n"
+                "# exiting, so a verdict file means the job did its work: exit 0.\n"
+                "# Only a verdict-less run fails the job.\n"
+                "if ls ./????-??-??-[a-z0-9-]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json >/dev/null 2>&1; then exit 0; fi\n"
+                "exit ${rc:-1}\n")
+    os.chmod(os.path.join(d, "recipe.sh"), 0o755)
+    return d
+
+_GPU_STATE_DIRS = (("queue", "queued"), ("running", "running"), ("done", "done"), ("failed", "failed"))
+# Job JSONs carry state "queued" but live in the queue/ dir; callers compare
+# against "queued"/"running", so the dir name alone is a lie (defend block 1).
+# killed/cancelled jobs live in failed/ with that state in the JSON.
+
+# gpu-jobs ids are date-prefixed slugs; anything else ("../", a placeholder
+# string, a newline) must never reach a path join.
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# challenger-bench.sh verdict files: $DATE-$SLUG.json, SLUG = up to 24 chars
+# of [a-z0-9-] plus "-" plus the first 8 hex chars of the model-id hash.
+_VERDICT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,24}-[0-9a-f]{8}\.json$")
+
+def _gpu_job_finished(job_id):
+    """Epoch of the job's "finished" stamp, or None if unknown/unparseable."""
+    if not job_id or not _JOB_ID_RE.fullmatch(job_id):
+        return None
+    for dir_name, _ in _GPU_STATE_DIRS:
+        p = os.path.join(GPUJOBS_HOME, dir_name, job_id + ".json")
+        if os.path.exists(p):
+            try:
+                fin = json.load(open(p)).get("finished")
+                return datetime.strptime(fin, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                return None
+    return None
+
+def _gpu_job_state(job_id):
+    """(state, exit_code) from the gpu-jobs job JSON, or (None, None) if absent.
+    State is normalised to the JSON vocabulary (queued/running/done/failed/
+    killed/cancelled); a corrupt or state-less JSON falls back to the dir name."""
+    if not job_id or not _JOB_ID_RE.fullmatch(job_id):
+        return None, None
+    for dir_name, dir_state in _GPU_STATE_DIRS:
+        p = os.path.join(GPUJOBS_HOME, dir_name, job_id + ".json")
+        if os.path.exists(p):
+            try:
+                j = json.load(open(p))
+                return j.get("state") or dir_state, j.get("exit_code")
+            except Exception:
+                return dir_state, None
+    return None, None
 
 def vl_fetch(name):
     url = f"{VL_BASE}/data/{name}.json"
@@ -437,12 +537,22 @@ def vl_ledger(date):
         led = json.load(open(VL_LEDGER))
         if led.get("date") == date:
             return led
+        # New night: the budget resets, but previous-day jobs still awaiting
+        # --collect (submitted/submitting) must be carried over, not dropped
+        # by the date reset -- dropping them made their verdicts unreachable.
+        carried = [j for j in led.get("jobs", [])
+                   if j.get("status") in ("submitted", "submitting")]
+        return {"date": date, "spent_min": 0, "jobs": carried}
     return {"date": date, "spent_min": 0, "jobs": []}
 
 def cmd_vramladder(argv):
+    with vl_ledger_lock():
+        _cmd_vramladder_inner(argv)
+
+def _cmd_vramladder_inner(argv):
     date = time.strftime("%Y-%m-%d", time.gmtime())
     if "--collect" in argv:
-        return vl_collect(date)
+        return _vl_collect_inner(date)
     gpus, models, runs = vl_fetch("gpus"), vl_fetch("models"), vl_fetch("reported_runs")
     cands, n_parsed = parse_vramladder(gpus, models, runs)
     require_rows(cands, n_parsed)
@@ -496,6 +606,10 @@ def cmd_vramladder(argv):
             c = j["cand"]
             print(f"  would submit: {c['name']} {c['quant']} {c['size_gb']}GB "
                   f"est {j['est_minutes']}min mem {j['mem_gib']}G")
+            try:
+                print(f"    recipe: {challenger_recipe_dir(c)} (challenger-bench.sh + recipe.sh)")
+            except (ValueError, OSError) as e:
+                print(f"    recipe: <unavailable: {e}>")
         print(f"  GPU-minute plan: {led['spent_min']} spent tonight of {NIGHT_CAP_MIN} cap")
         vl_log(f"dry run: {len(cands)} candidates, {len(challengers)} challengers, plan in {path}")
         # the dry run deliberately does NOT advance the diff baseline
@@ -517,17 +631,24 @@ def cmd_vramladder(argv):
         led["jobs"].append(entry)
         led["spent_min"] += j["est_minutes"]
         dump_json(VL_LEDGER, led, indent=1)
-        # pass the planner's EXACT file (6th arg): the bench downloads only that file
-        # (+ its shards), which kills the mmproj/UD-/case-sensitive lookalike problem
-        # at the root and uses the `file` field the review notes was otherwise unused
-        cmd = " ".join(shlex.quote(a) for a in
-                       [BENCH_SCRIPT, "--", c["id"], c["quant"], c["repo"],
-                        str(CHAMPION_GATE_TPS), str(c["size_gb"]), c["file"]])
+        # Ship the bench inside a recipe (see build_challenger_recipe): the
+        # planner's EXACT file (6th arg) is baked into recipe.sh, so the bench
+        # downloads only that file (+ its shards) on the trainer.
+        try:
+            entry["recipe"] = build_challenger_recipe(c)
+        except (OSError, ValueError, TypeError, OverflowError) as e:
+            entry["status"] = "failed"
+            entry["error"] = f"recipe build failed: {e}"
+            led["spent_min"] -= j["est_minutes"]  # nothing queued: refund the estimate
+            dump_json(VL_LEDGER, led, indent=1)
+            vl_log(f"recipe build FAILED for {c['id']}: {e} (retried next run)")
+            failures += 1
+            continue
         try:
             r = subprocess.run([GPUJOB, "submit", "--name", f"nightly-challenger-{c['id']}"[:48],
                                 "--host", "trainer", "--lane", "bench", "--priority", "5",
                                 "--timeout-min", str(BENCH_TIMEOUT_MIN), "--mem-gib", str(j["mem_gib"]),
-                                "--cmd", cmd], capture_output=True, text=True,
+                                "--recipe", entry["recipe"]], capture_output=True, text=True,
                                timeout=BENCH_TIMEOUT_MIN * 60)
         except subprocess.TimeoutExpired:
             entry["status"] = "failed"
@@ -568,58 +689,124 @@ def cmd_vramladder(argv):
         raise SystemExit(1)
 
 def vl_collect(date):
-    """Merge verdict JSONs written by challenger-bench.sh gpu-jobs into the ledger.
+    with vl_ledger_lock():
+        _vl_collect_inner(date)
+
+def _vl_collect_inner(date):
+    """Merge verdict JSONs from finished gpu-jobs recipe jobs into the ledger.
+    A verdict is read only from results/<job-id>/ (gpu-results copies the job's
+    work folder home). A submitted job with no verdict there is FAILED, never a
+    synthesized verdict -- counting a missing verdict as collected is what hid
+    the 12-23 exit-127 failures behind "collected 3 verdicts, 0 promote".
+    A queued or running job is never terminal: it stays pending. A done,
+    failed or killed job with no verdict stays pending for up to 24 h after
+    the job finished (results may still be copied home), then is failed --
+    never on first sight. A job in no state dir is unknown and stays pending
+    (one re-check, then a 24 h grace measured from submitted). Writes land
+    latest + report first, ledger terminal statuses last, so a failed report
+    write leaves jobs uncollected. Verdicts accumulate in
+    vramladder-latest.json for the night, so a second --collect does not
+    wipe them.
     A promote verdict is FILED here; it never switches the serving champion --
     that stays the operator's RUNBOOK model swap."""
     latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
               else {"date": date, "candidates": [], "challengers": []})
-    verdicts = []
-    if os.path.isdir(VL_VERDICTS):
-        for fn in sorted(os.listdir(VL_VERDICTS)):
-            if fn.endswith(".json"):
-                verdicts.append(json.load(open(os.path.join(VL_VERDICTS, fn))))
-    # a job submitted longer than its timeout + 30 min ago with no verdict file
-    # was killed or lost (preemption, OOM): file a note verdict for it here so
-    # the night's report never silently drops it (defend r8 block 1b). Raw
-    # ledger read: vl_ledger() resets yesterday's ledger, which is exactly
-    # when stale jobs hide. Synthesized in-memory only (no verdict file), so
-    # re-collecting stays idempotent.
     led = json.load(open(VL_LEDGER)) if os.path.exists(VL_LEDGER) else {"jobs": []}
-    def _ts_epoch(s):
-        try:
-            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-        except Exception:
-            return None
+    verdicts, failures = [], []
     for j in led.get("jobs", []):
         if j.get("status") not in ("submitted", "submitting"):
+            continue  # already terminal (collected/failed): never re-reported
+        job_id = j.get("job") or ""
+        bad_id = bool(job_id) and not _JOB_ID_RE.fullmatch(job_id)
+        have_id = bool(job_id) and not bad_id
+        found, bad_verdict = [], False
+        if have_id:
+            rdir = os.path.join(GPU_RESULTS, job_id)
+            if os.path.isdir(rdir):
+                for fn in sorted(os.listdir(rdir)):
+                    if _VERDICT_RE.match(fn):
+                        try:
+                            v = json.load(open(os.path.join(rdir, fn)))
+                        except Exception:
+                            bad_verdict = True  # corrupt JSON is a bad verdict, not "no verdict"
+                            continue
+                        # Only a dict carrying every key challenger-bench.sh
+                        # writes (with a real promote|note verdict) counts;
+                        # other JSON in the work folder is not a verdict.
+                        if (isinstance(v, dict)
+                                and {"model_id", "quant", "gate_tps",
+                                     "decode_tps_median", "verdict", "reason", "ts"} <= v.keys()
+                                and v.get("verdict") in ("promote", "note")):
+                            found.append(v)
+                        else:
+                            bad_verdict = True
+        if found:
+            verdicts.extend(found)
+            j["status"] = "collected"  # terminal: not carried, not re-reported
+            j["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             continue
-        try:
-            sub = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ")
-            sub = sub.replace(tzinfo=timezone.utc).timestamp()
-        except Exception:
-            continue  # unparseable submit stamp: cannot judge staleness
-        if time.time() - sub <= (BENCH_TIMEOUT_MIN + 30) * 60:
-            continue  # still within its window: the job may yet file a verdict
-        # Match only a verdict filed at/after THIS job's submit: an older
-        # night's verdict for the same model must not mask a killed re-bench
-        # (defend r9 block 1). Unparseable verdict ts never matches.
-        if any(v.get("model_id") == j.get("model")
-               and (_ts_epoch(v.get("ts")) or 0) >= sub for v in verdicts):
-            continue  # its verdict arrived
-        verdicts.append({"model_id": j["model"], "quant": j.get("quant", "-"),
-                         "repo": j.get("repo", "-"), "gpu_id": "tesla-v100-32gb",
-                         "gate_tps": CHAMPION_GATE_TPS, "decode_tps_median": None,
-                         "verdict": "note", "reason": "no verdict: job killed or lost",
-                         "harness": "challenger-bench short x5", "champion": CHAMPION_ID,
-                         "promotion": "operator RUNBOOK model swap (inference/RUNBOOK.md); this job never switches the serving champion",
-                         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-    latest["verdicts"] = verdicts
+        # No verdict: queued/running jobs are never terminal. A finished
+        # job gets a 24 h grace after finishing -- results may still be
+        # copied home -- and only then is marked failed.
+        state, exit_code = _gpu_job_state(job_id) if have_id else (None, None)
+        if have_id and state is None:
+            state, exit_code = _gpu_job_state(job_id)  # one re-check: job may have just moved
+        if state in ("queued", "running"):
+            continue  # gpu-jobs has not finished the job: leave it pending
+        if state in ("done", "failed", "killed", "cancelled"):
+            fin = _gpu_job_finished(job_id)
+            if fin is None:
+                try:
+                    fin = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ") \
+                        .replace(tzinfo=timezone.utc).timestamp()
+                except Exception:
+                    fin = None  # unparseable stamp: cannot judge, do not fail yet
+            if fin is None or time.time() - fin <= 24 * 3600:
+                continue  # within the 24 h grace: never fail on first sight
+            if bad_verdict:
+                reason = "bad verdict: unparseable or malformed verdict JSON in results/"
+            elif exit_code is not None:
+                reason = f"no verdict: exit {exit_code}"
+            else:
+                reason = f"no verdict: job {state}"
+        elif bad_verdict:
+            reason = "bad verdict: unparseable or malformed verdict JSON in results/"
+        elif bad_id:
+            reason = "no verdict: invalid job id recorded"
+        elif not have_id:
+            reason = "no verdict: no job id recorded"
+        else:
+            # Unknown: in no state dir. Pending until the 24 h grace measured
+            # from submitted expires -- never failed on first sight.
+            try:
+                sub = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ") \
+                    .replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                sub = None  # unparseable stamp: cannot judge, do not fail yet
+            if sub is None or time.time() - sub <= 24 * 3600:
+                continue
+            reason = f"no verdict: results/{job_id} missing"
+        failures.append({"model": j.get("model"), "quant": j.get("quant", "-"), "reason": reason})
+        j["status"] = "failed"  # terminal: not carried, not re-reported
+        j["error"] = reason
+    # Cumulative for the night: a second --collect must not wipe verdicts
+    # (or failures) collected earlier.
+    prev_v = latest.get("verdicts") if isinstance(latest.get("verdicts"), list) else []
+    prev_f = latest.get("failed") if isinstance(latest.get("failed"), list) else []
+    seen_v = {(v.get("model_id"), v.get("quant"), v.get("ts"), v.get("verdict"))
+              for v in prev_v if isinstance(v, dict)}
+    latest["verdicts"] = prev_v + [v for v in verdicts
+        if (v.get("model_id"), v.get("quant"), v.get("ts"), v.get("verdict")) not in seen_v]
+    seen_f = {(f.get("model"), f.get("quant"), f.get("reason"))
+              for f in prev_f if isinstance(f, dict)}
+    latest["failed"] = prev_f + [f for f in failures
+        if (f.get("model"), f.get("quant"), f.get("reason")) not in seen_f]
     latest["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     dump_json(VL_LATEST, latest, indent=1)
     path = os.path.join(REPORT_DIR, f"{date}-vramladder.md")
     with open(path, "a") as f:
         f.write("\n## Verdicts collected\n\n")
-        if not verdicts:
+        if not verdicts and not failures:
             f.write("None yet -- bench jobs still running or not submitted.\n")
         for v in verdicts:
             f.write(f"- **{safe_str(v.get('verdict'))}** {safe_str(v.get('model_id'))} {safe_str(v.get('quant'))} "
@@ -627,9 +814,20 @@ def vl_collect(date):
                     f"{safe_str(v.get('decode_tps_median'))} tok/s vs gate {safe_str(v.get('gate_tps'))} "
                     f"({safe_str(v.get('reason', ''))}). Promotion path: operator RUNBOOK model swap "
                     f"(inference/RUNBOOK.md) -- this process does not switch the champion.\n")
+        if failures:
+            f.write("\n## Failed jobs (no verdict)\n\n")
+            for fl in failures:
+                f.write(f"- {safe_str(fl['model'])} {safe_str(fl['quant'])}: {safe_str(fl['reason'])}\n")
+    if os.path.exists(VL_LEDGER):
+        dump_json(VL_LEDGER, led, indent=1)  # terminal statuses LAST: a failed
+        # latest/report write above must leave jobs uncollected
     promotes = [v for v in verdicts if v.get("verdict") == "promote"]
-    vl_log(f"collected {len(verdicts)} verdicts, {len(promotes)} promote")
-    print(f"model-scan vramladder: collected {len(verdicts)} verdicts, {len(promotes)} promote")
+    msg = (f"collected {len(verdicts)} verdict{'s' if len(verdicts) != 1 else ''}, "
+           f"{len(promotes)} promote, {len(failures)} failed")
+    if failures:
+        msg += " (" + "; ".join(sorted({fl["reason"] for fl in failures})) + ")"
+    vl_log(msg)
+    print(f"model-scan vramladder: {msg}")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "vramladder":

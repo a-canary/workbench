@@ -3,15 +3,19 @@
 # Submitted ONLY through the gpu-jobs queue by bin/model-scan vramladder; never run
 # on home-lab-1 (model downloads happen only inside gpu-jobs on the GPU boxes).
 #
-#   gpujob submit ... --cmd ".../bin/challenger-bench.sh -- <model_id> <quant> <hf_repo> <gate_tps> <size_gb> <file>"
+#   gpujob submit --recipe <dir>   # dir holds recipe.sh + a copy of this script
 #
-# The planner (bin/model-scan) validates every string against strict regexes before
-# submitting; this script re-checks them (trust boundary) before anything reaches
-# hf download or llama-server. Downloads the quant's GGUF files by exact match
-# (never a label substring glob), benches on :8093 (plain http, bench only -- never
-# laneproxy), writes exactly one verdict (promote|note) to results/model-scan/verdicts/,
-# and always deletes the download afterwards. A promote verdict is a FILE, not a
-# switch: moving the serving champion stays the operator's RUNBOOK model swap.
+# recipe.sh (built by bin/model-scan) runs this script from the job's work folder,
+# so no path on the submitting host is assumed. The planner validates every string
+# against strict regexes before submitting; this script re-checks them (trust
+# boundary) before anything reaches hf download or llama-server. Downloads the
+# quant's GGUF files by exact match (never a label substring glob), benches on
+# :8093 (plain http, bench only -- never laneproxy), writes exactly one verdict
+# (promote|note) into the current (work) folder -- gpu-results copies it home to
+# results/<job-id>/, and --collect reads it from there -- and always deletes the
+# download afterwards. Downloads go under $GPU_CACHE when set (recipe.sh sets
+# CHALLENGER_MODELS_DIR). A promote verdict is a FILE, not a switch: moving the
+# serving champion stays the operator's RUNBOOK model swap.
 # Inconclusive (download/serve/bench failure) is recorded as `note`.
 set -uo pipefail
 trap '' XFSZ  # a file-size limit must surface as a write error, not SIGKILL
@@ -45,10 +49,19 @@ DATE=$(date -u +%F)
 KEY="$MODEL_ID|$QUANT|$REPO"
 SLUG=$(printf '%s' "$KEY" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-' | cut -c1-24)-$(printf '%s' "$KEY" | sha256sum | cut -c1-8)
 # env overrides exist so bin/challenger-bench-test can run the gates in a sandbox
-REPORT=${CHALLENGER_REPORT:-/mnt/fast/studios/workbench/repos/workbench/results/model-scan}
-VERDICTS=$REPORT/verdicts
+# Verdict goes in the current (work) folder, never a shared REPORT_DIR: the
+# trainer has no /mnt/fast, and gpu-results only copies the work folder home.
+VERDICTS=${CHALLENGER_VERDICTS_DIR:-.}
 LOGD=${CHALLENGER_LOGD:-/home/aaron/gpujob-logs}
-MODELS=${CHALLENGER_MODELS_DIR:-/home/aaron/models/challengers}
+# Only $GPU_CACHE is evicted on the trainer; fall back to the home path for
+# standalone runs/tests when neither env var is set.
+if [ -n "${CHALLENGER_MODELS_DIR:-}" ]; then
+  MODELS=$CHALLENGER_MODELS_DIR
+elif [ -n "${GPU_CACHE:-}" ]; then
+  MODELS="$GPU_CACHE/workbench/challengers"
+else
+  MODELS=/home/aaron/models/challengers
+fi
 PORT=8093
 PIDFILE=$LOGD/challenger-$SLUG.pid
 mkdir -p "$VERDICTS" "$LOGD" "$MODELS"

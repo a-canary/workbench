@@ -18,12 +18,12 @@ check() { # check <name> <got> <want>
 }
 
 verdict_field() { # verdict_field <td> <json-key>
-  python3 -c "import json,glob,sys; fs=glob.glob(sys.argv[1]+'/report/verdicts/*.json'); print(json.load(open(fs[0]))[sys.argv[2]] if fs else 'NO-VERDICT')" "$1" "$2"
+  python3 -c "import json,glob,sys; fs=glob.glob(sys.argv[1]+'/work/*.json'); print(json.load(open(fs[0]))[sys.argv[2]] if fs else 'NO-VERDICT')" "$1" "$2"
 }
 
 sandbox() { # fresh stub tree; echoes dir
   local td; td=$(mktemp -d)
-  mkdir -p "$td/stubs" "$td/fakehub" "$td/report" "$td/logs" "$td/models"
+  mkdir -p "$td/stubs" "$td/fakehub" "$td/work" "$td/logs" "$td/models"
   cat > "$td/stubs/hostname" <<'EOF'
 #!/usr/bin/env bash
 echo "${FAKE_HOSTNAME:-ai-trainer-box}"
@@ -156,8 +156,8 @@ EOF
 
 run_bench() { # run_bench <td> <file> [extra env assignments...]
   local td=$1 file=$2; shift 2
-  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
-      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+  env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
       CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
       FAKE_HF_LOG="$td/hf-args.log" \
       FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
@@ -166,8 +166,8 @@ run_bench() { # run_bench <td> <file> [extra env assignments...]
 
 run_bench_nobin() { # like run_bench but LLAMA_SERVER_BIN UNSET (binary resolution tests)
   local td=$1 file=$2; shift 2
-  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
-      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+  env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
       CHALLENGER_MODELS_DIR="$td/models" \
       FAKE_HF_LOG="$td/hf-args.log" \
       FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL2/m-UD-Q4_K_XL2-00001.gguf\nREADME.md' \
@@ -199,8 +199,8 @@ check "guard: no verdict written" "$(verdict_field "$td" verdict)" "NO-VERDICT"
 
 # 4. trust boundary: bad quant rejected before anything downloads
 td=$(sandbox)
-env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
-    CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+    CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
     CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
     bash "$BENCH" -- alpha-mod "Bad Label" org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1; rc=$?
 check "boundary: bad quant exit 2" "$rc" "2"
@@ -246,8 +246,8 @@ check "files: exact positional paths (no glob)" "$(grep -c '\*' "$td/hf-args.log
 
 run_quant() { # run_quant <td> <quant> <file> <newline-separated FAKE_HF_FILES> [fail_on_n] -> rc
   local td=$1 quant=$2 file=$3 files=$4 fail_on=${5:-}
-  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
-      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+  env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
       CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
       FAKE_HF_LOG="$td/hf-args.log" FAKE_TPS=200 FAKE_HF_FILES="$files" \
       FAKE_HF_FAIL_ON="$fail_on" \
@@ -322,8 +322,8 @@ check "alias: mismatch note verdict" "$(verdict_field "$td" verdict)" "note"
 #     verdict written and nothing downloaded (the five reject branches)
 run_bad() { # run_bad <td> <model> <quant> <repo> <gate> <size> <file>
   local td=$1; shift
-  env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
-      CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+  env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+      CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
       CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
       FAKE_HF_LOG="$td/hf-args.log" \
       bash "$BENCH" -- "$@" >/dev/null 2>&1
@@ -391,8 +391,8 @@ check "incomplete shards: reason names branch" "$(verdict_field "$td" reason | g
 td=$(sandbox)
 set -m  # background jobs get their own process group, so the kill below
         # hits the whole job (bench + hung hf) like a real preemption does
-env PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
-    CHALLENGER_REPORT="$td/report" CHALLENGER_LOGD="$td/logs" \
+env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+    CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
     CHALLENGER_MODELS_DIR="$td/models" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
     FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_HANG=1 \
     FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
@@ -488,24 +488,24 @@ kill "$FAKEBIN" 2>/dev/null || true
 #     GC "Exception ignored" and the script exits 0 with no verdict on disk.
 #     Output is captured via a pipe: RLIMIT_FSIZE exempts pipes, log files do not)
 td=$(sandbox)
-_ul_out=$(bash -c 'ulimit -f 0; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_REPORT="$1/report" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$4"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$F" 2>&1); rc=$?
+_ul_out=$(bash -c 'ulimit -f 0; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_VERDICTS_DIR="$1/work" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$4"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$F" 2>&1); rc=$?
 # pidfile write failed under ulimit -f 0, so cleanup() could not kill the
 # stub server; kill it here so it does not poison later tests on port 8093
 pkill -f "$td/stubs/llama-server" 2>/dev/null; sleep 0.2
 check "verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
 check "verdict-write-fails: traceback on stderr" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
-check "verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
+check "verdict-write-fails: no verdict on disk" "$(ls "$td"/work/*.json 2>/dev/null | wc -l)" "0"
 
 # 25. defend r11 block 1 (final-verdict writer): ulimit -f 1 (1024 bytes) with a
 #     700-char model id -- the pidfile write fits, the final verdict does not.
 #     Reverting only the final writer to bare open() must turn this red.
 td=$(sandbox)
 _long_id=$(printf 'a%.0s' $(seq 700))
-_ul_out=$(bash -c 'ulimit -f 1; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_REPORT="$1/report" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- "$4" UD-Q4_K_XL org/alpha-GGUF 70 10 "$5"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$_long_id" "$F" 2>&1); rc=$?
+_ul_out=$(bash -c 'ulimit -f 1; env PATH="$1/stubs:$PATH" PYTHONPATH="$1/fakehub" CHALLENGER_VERDICTS_DIR="$1/work" CHALLENGER_LOGD="$1/logs" CHALLENGER_MODELS_DIR="$1/models" LLAMA_SERVER_BIN="$1/stubs/llama-server" FAKE_HF_LOG="$1/hf-args.log" FAKE_HF_FILES="$2" bash "$3" -- "$4" UD-Q4_K_XL org/alpha-GGUF 70 10 "$5"' _ "$td" $'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' "$BENCH" "$_long_id" "$F" 2>&1); rc=$?
 pkill -f "$td/stubs/llama-server" 2>/dev/null; sleep 0.2
 check "final-verdict-write-fails: exit non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
 check "final-verdict-write-fails: traceback" "$(printf '%s' "$_ul_out" | grep -c Traceback)" "1"
-check "final-verdict-write-fails: no verdict on disk" "$(ls "$td"/report/verdicts/*.json 2>/dev/null | wc -l)" "0"
+check "final-verdict-write-fails: no verdict on disk" "$(ls "$td"/work/*.json 2>/dev/null | wc -l)" "0"
 
 # 26. defend r12 block 1: pidfile write failure is a distinct note, and the
 #     server is still killed on exit via the in-memory SERVER_PID (pidfile
@@ -614,6 +614,45 @@ run_bench "$td" "$F" FAKE_TPS=200 FAKE_MODELS_500=1 >/dev/null 2>&1; rc=$?
 case "$(verdict_field "$td" reason)" in "model list check failed:"*"500"*) ALIAS_500=ok;; *) ALIAS_500="$(verdict_field "$td" reason)";; esac
 check "alias check 500: exit 4" "$rc" "4"
 check "alias check 500: reason carries curl error text" "$ALIAS_500" "ok"
+
+# Default verdict location is the current (work) folder: no CHALLENGER_VERDICTS_DIR.
+# (Regression: the old REPORT_DIR default pointed at a path absent on the trainer.)
+td=$(sandbox); mkdir -p "$td/cwdwork"
+( cd "$td/cwdwork" && env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+  CHALLENGER_LOGD="$td/logs" CHALLENGER_MODELS_DIR="$td/models" \
+  LLAMA_SERVER_BIN="$td/stubs/llama-server" FAKE_HF_LOG="$td/hf-args.log" \
+  FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-mmproj.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00001.gguf\nREADME.md' \
+  bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" ) >/dev/null 2>&1; rc=$?
+check "cwd default: exit 0" "$rc" "0"
+check "cwd default: verdict in current folder" "$(ls "$td/cwdwork"/*.json 2>/dev/null | wc -l)" "1"
+check "cwd default: verdict is promote" "$(python3 -c 'import json,glob; print(json.load(open(glob.glob("'$td'/cwdwork/*.json")[0]))["verdict"])' 2>/dev/null || echo NO-VERDICT)" "promote"
+
+# GPU_CACHE fallback: no CHALLENGER_MODELS_DIR -> $GPU_CACHE/workbench/challengers
+td=$(sandbox)
+env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+  CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
+  GPU_CACHE="$td/gpucache" LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+  FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_RC=1 \
+  FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
+  bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1; rc=$?
+check "GPU_CACHE fallback: exit 4 (hf fail)" "$rc" "4"
+check "GPU_CACHE fallback: downloads under \$GPU_CACHE/workbench/challengers" \
+  "$(grep -c -- "--local-dir $td/gpucache/workbench/challengers" "$td/hf-args.log" 2>/dev/null || echo 0)" "1"
+# Precedence: CHALLENGER_MODELS_DIR wins over GPU_CACHE
+td=$(sandbox)
+env -u CHALLENGER_MODELS_DIR -u CHALLENGER_VERDICTS_DIR -u CHALLENGER_LOGD -u CHALLENGER_HEALTH_TRIES -u GPU_CACHE PATH="$td/stubs:$PATH" PYTHONPATH="$td/fakehub" \
+  CHALLENGER_VERDICTS_DIR="$td/work" CHALLENGER_LOGD="$td/logs" \
+  CHALLENGER_MODELS_DIR="$td/models" GPU_CACHE="$td/gpucache" \
+  LLAMA_SERVER_BIN="$td/stubs/llama-server" \
+  FAKE_HF_LOG="$td/hf-args.log" FAKE_HF_RC=1 \
+  FAKE_HF_FILES=$'UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00003.gguf\nUD-Q4_K_XL/m-UD-Q4_K_XL-00003-of-00003.gguf' \
+  bash "$BENCH" -- alpha-mod UD-Q4_K_XL org/alpha-GGUF 70 10 "$F" >/dev/null 2>&1; rc=$?
+check "precedence: CHALLENGER_MODELS_DIR beats GPU_CACHE" \
+  "$(grep -c -- "--local-dir $td/models" "$td/hf-args.log" 2>/dev/null || echo 0)" "1"
+# Home fallback is the else branch, after both env checks (not live-run: it
+# would mkdir under /home/aaron/models)
+check "home fallback: else branch present" \
+  "$(grep -c 'MODELS=/home/aaron/models/challengers' "$BENCH")" "1"
 
 echo "challenger-bench-test: $([ $fails = 0 ] && echo 'all pass' || echo FAIL)"
 exit $fails
