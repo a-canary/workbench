@@ -261,7 +261,7 @@ GPUJOBS_HOME = os.path.dirname(os.path.dirname(GPUJOB))
 GPU_RESULTS = os.path.join(GPUJOBS_HOME, "results")  # gpu-results copies work folders home here
 # Next to this file, wherever the checkout lives -- the trainer has no /mnt/fast
 # and no workbench repo, so the script must ship inside the recipe (see below).
-BENCH_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "challenger-bench.sh")
+BENCH_SCRIPT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "challenger-bench.sh"))
 VL_CACHE = os.path.join(REPORT_DIR, "vramladder-cache")
 VL_LATEST = os.path.join(REPORT_DIR, "vramladder-latest.json")
 VL_LEDGER = os.path.join(REPORT_DIR, "gpu-budget.json")
@@ -273,7 +273,9 @@ def vl_log(msg):
         f.write(f"{stamp} model-scan vramladder: {msg}\n")
 
 def challenger_recipe_dir(c):
-    safe = re.sub(r"[^A-Za-z0-9._-]", "-", str(c.get("id", "unknown")))
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", str(c.get("id", "unknown")) or "unknown")
+    if safe in (".", ".."):
+        raise ValueError(f"challenger id {c.get('id')!r} sanitizes to {safe!r}: unsafe recipe dir")
     return os.path.join(REPORT_DIR, "challenger-recipes", safe)
 
 def build_challenger_recipe(c):
@@ -283,6 +285,11 @@ def build_challenger_recipe(c):
     pointing at /mnt/fast/... can never exist there (all 3 jobs of 12-23
     failed exit 127 on exactly that). Downloads go under $GPU_CACHE."""
     d = challenger_recipe_dir(c)
+    # Never rmtree anything outside challenger-recipes/ (an id like ".." would
+    # otherwise delete REPORT_DIR itself).
+    _base = os.path.realpath(os.path.join(REPORT_DIR, "challenger-recipes"))
+    if os.path.commonpath([_base, os.path.realpath(d)]) != _base or os.path.realpath(d) == _base:
+        raise ValueError(f"recipe dir {d!r} escapes {REPORT_DIR}/challenger-recipes/")
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
     dst = os.path.join(d, "challenger-bench.sh")
@@ -302,16 +309,23 @@ def build_challenger_recipe(c):
     os.chmod(os.path.join(d, "recipe.sh"), 0o755)
     return d
 
+_GPU_STATE_DIRS = (("done", "done"), ("failed", "failed"), ("running", "running"), ("queue", "queued"))
+# Job JSONs carry state "queued" but live in the queue/ dir; callers compare
+# against "queued"/"running", so the dir name alone is a lie (defend block 1).
+# killed/cancelled jobs live in failed/ with that state in the JSON.
+
 def _gpu_job_state(job_id):
-    """(state, exit_code) from the gpu-jobs job JSON, or (None, None) if absent."""
-    for state in ("done", "failed", "running", "queue"):
-        p = os.path.join(GPUJOBS_HOME, state, job_id + ".json")
+    """(state, exit_code) from the gpu-jobs job JSON, or (None, None) if absent.
+    State is normalised to the JSON vocabulary (queued/running/done/failed/
+    killed/cancelled); a corrupt or state-less JSON falls back to the dir name."""
+    for dir_name, dir_state in _GPU_STATE_DIRS:
+        p = os.path.join(GPUJOBS_HOME, dir_name, job_id + ".json")
         if os.path.exists(p):
             try:
                 j = json.load(open(p))
-                return j.get("state"), j.get("exit_code")
+                return j.get("state") or dir_state, j.get("exit_code")
             except Exception:
-                return state, None
+                return dir_state, None
     return None, None
 
 def vl_fetch(name):
@@ -482,6 +496,12 @@ def vl_ledger(date):
         led = json.load(open(VL_LEDGER))
         if led.get("date") == date:
             return led
+        # New night: the budget resets, but previous-day jobs still awaiting
+        # --collect (submitted/submitting) must be carried over, not dropped
+        # by the date reset -- dropping them made their verdicts unreachable.
+        carried = [j for j in led.get("jobs", [])
+                   if j.get("status") in ("submitted", "submitting")]
+        return {"date": date, "spent_min": 0, "jobs": carried}
     return {"date": date, "spent_min": 0, "jobs": []}
 
 def cmd_vramladder(argv):
@@ -644,9 +664,17 @@ def vl_collect(date):
                 for fn in sorted(os.listdir(rdir)):
                     if fn.endswith(".json"):
                         try:
-                            found.append(json.load(open(os.path.join(rdir, fn))))
+                            v = json.load(open(os.path.join(rdir, fn)))
                         except Exception:
-                            pass  # unparseable file is not a verdict
+                            continue  # unparseable file is not a verdict
+                        # Only a dict carrying every key challenger-bench.sh
+                        # writes (with a real promote|note verdict) counts;
+                        # other JSON in the work folder is not a verdict.
+                        if (isinstance(v, dict)
+                                and {"model_id", "quant", "gate_tps",
+                                     "decode_tps_median", "verdict", "reason", "ts"} <= v.keys()
+                                and v.get("verdict") in ("promote", "note")):
+                            found.append(v)
         if found:
             verdicts.extend(found)
             continue
@@ -661,7 +689,7 @@ def vl_collect(date):
             if time.time() - sub <= (BENCH_TIMEOUT_MIN + 30) * 60:
                 continue  # still within its window: the job may yet file a verdict
             reason = "no verdict: job still running past its timeout"
-        elif state in ("done", "failed", "killed"):
+        elif state in ("done", "failed", "killed", "cancelled"):
             reason = (f"no verdict: exit {exit_code}" if exit_code is not None
                       else f"no verdict: job {state}")
         elif not have_id:
