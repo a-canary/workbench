@@ -926,9 +926,11 @@ no_id_job = {k: v for k, v in stale_job.items() if k != "job"}
 cl, cout = collect_with_ledger(tempfile.mkdtemp(), [no_id_job])
 check("collect no job id: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
 check("collect no job id: reason", cl["failed"][0]["reason"], "no verdict: no job id recorded")
-cl, cout = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, job="job-ghost")])
-check("collect results missing: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
-check("collect results missing: reason", cl["failed"][0]["reason"], "no verdict: results/job-ghost missing")
+cl, cout = collect_with_ledger(tempfile.mkdtemp(), [dict(stale_job, submitted=ago(2000), job="job-ghost")])
+check("collect unknown state, past 24 h from submitted: failed, no verdict", (cl["verdicts"], len(cl["failed"])), ([], 1))
+check("collect unknown state, past 24 h from submitted: reason", cl["failed"][0]["reason"], "no verdict: results/job-ghost missing")
+cl, _ = collect_with_ledger(tempfile.mkdtemp(), [dict(fresh_job, job="job-unknown-fresh")])
+check("collect unknown state, fresh: pending, no verdict", (cl["verdicts"], cl["failed"]), ([], []))
 # defend block 2: done/killed with exit_code None (and done exit 0) reasons,
 # past the 24 h grace -- and the same done/exit 0 inside the grace stays pending
 for _state, _code, _want in [("done", None, "no verdict: job done"),
@@ -1079,6 +1081,27 @@ with ms.vl_ledger_lock():
     _t = _threading.Thread(target=_second_collect, daemon=True); _t.start()
     check("ledger lock: second collect waits while first holds it", _done.wait(0.4), False)
 check("ledger lock: second collect proceeds once released", _done.wait(5), True)
+
+# --- defend R5: failed report write leaves ledger jobs uncollected ---
+_r5d = tempfile.mkdtemp()
+ms.GPU_RESULTS = os.path.join(_r5d, "gpu-results"); ms.GPUJOBS_HOME = os.path.join(_r5d, "gpu-jobs")
+_r5r = os.path.join(ms.GPU_RESULTS, "job-r5"); os.makedirs(_r5r)
+json.dump(_v("alpha-mod", "promote", "above gate"), open(os.path.join(_r5r, "2026-12-23-job-r5-deadbeef.json"), "w"))
+ms.REPORT_DIR = _r5d; ms.VL_LATEST = os.path.join(_r5d, "vramladder-latest.json")
+ms.VL_LEDGER = os.path.join(_r5d, "gpu-budget.json")
+json.dump({"date": today, "spent_min": 120, "jobs": [dict(stale_job, job="job-r5")]}, open(ms.VL_LEDGER, "w"))
+os.makedirs(os.path.join(_r5d, today + "-vramladder.md"))  # report path is a dir: append raises
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms.cmd_vramladder(["--collect"])
+    _r5_raised = False
+except OSError:
+    _r5_raised = True
+check("collect report write fails: error propagates", _r5_raised, True)
+check("collect report write fails: ledger job still submitted",
+      json.load(open(ms.VL_LEDGER))["jobs"][0]["status"], "submitted")
+check("collect report write fails: latest already written",
+      len(json.load(open(ms.VL_LATEST)).get("verdicts", [])), 1)
 
 # --- defend r16 block 1: parse skips malformed rows, one bad row is not fatal ---
 _good = {"id": "good", "use_cases": ["agent"], "quality_score": 9.0,

@@ -327,7 +327,7 @@ def build_challenger_recipe(c):
     os.chmod(os.path.join(d, "recipe.sh"), 0o755)
     return d
 
-_GPU_STATE_DIRS = (("done", "done"), ("failed", "failed"), ("running", "running"), ("queue", "queued"))
+_GPU_STATE_DIRS = (("queue", "queued"), ("running", "running"), ("done", "done"), ("failed", "failed"))
 # Job JSONs carry state "queued" but live in the queue/ dir; callers compare
 # against "queued"/"running", so the dir name alone is a lie (defend block 1).
 # killed/cancelled jobs live in failed/ with that state in the JSON.
@@ -701,8 +701,12 @@ def _vl_collect_inner(date):
     A queued or running job is never terminal: it stays pending. A done,
     failed or killed job with no verdict stays pending for up to 24 h after
     the job finished (results may still be copied home), then is failed --
-    never on first sight. Verdicts accumulate in vramladder-latest.json for
-    the night, so a second --collect does not wipe them.
+    never on first sight. A job in no state dir is unknown and stays pending
+    (one re-check, then a 24 h grace measured from submitted). Writes land
+    latest + report first, ledger terminal statuses last, so a failed report
+    write leaves jobs uncollected. Verdicts accumulate in
+    vramladder-latest.json for the night, so a second --collect does not
+    wipe them.
     A promote verdict is FILED here; it never switches the serving champion --
     that stays the operator's RUNBOOK model swap."""
     latest = (json.load(open(VL_LATEST)) if os.path.exists(VL_LATEST)
@@ -745,6 +749,8 @@ def _vl_collect_inner(date):
         # job gets a 24 h grace after finishing -- results may still be
         # copied home -- and only then is marked failed.
         state, exit_code = _gpu_job_state(job_id) if have_id else (None, None)
+        if have_id and state is None:
+            state, exit_code = _gpu_job_state(job_id)  # one re-check: job may have just moved
         if state in ("queued", "running"):
             continue  # gpu-jobs has not finished the job: leave it pending
         if state in ("done", "failed", "killed", "cancelled"):
@@ -770,12 +776,19 @@ def _vl_collect_inner(date):
         elif not have_id:
             reason = "no verdict: no job id recorded"
         else:
+            # Unknown: in no state dir. Pending until the 24 h grace measured
+            # from submitted expires -- never failed on first sight.
+            try:
+                sub = datetime.strptime(j["submitted"], "%Y-%m-%dT%H:%M:%SZ") \
+                    .replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                sub = None  # unparseable stamp: cannot judge, do not fail yet
+            if sub is None or time.time() - sub <= 24 * 3600:
+                continue
             reason = f"no verdict: results/{job_id} missing"
         failures.append({"model": j.get("model"), "quant": j.get("quant", "-"), "reason": reason})
         j["status"] = "failed"  # terminal: not carried, not re-reported
         j["error"] = reason
-    if os.path.exists(VL_LEDGER):
-        dump_json(VL_LEDGER, led, indent=1)  # persist terminal statuses
     # Cumulative for the night: a second --collect must not wipe verdicts
     # (or failures) collected earlier.
     prev_v = latest.get("verdicts") if isinstance(latest.get("verdicts"), list) else []
@@ -805,6 +818,9 @@ def _vl_collect_inner(date):
             f.write("\n## Failed jobs (no verdict)\n\n")
             for fl in failures:
                 f.write(f"- {safe_str(fl['model'])} {safe_str(fl['quant'])}: {safe_str(fl['reason'])}\n")
+    if os.path.exists(VL_LEDGER):
+        dump_json(VL_LEDGER, led, indent=1)  # terminal statuses LAST: a failed
+        # latest/report write above must leave jobs uncollected
     promotes = [v for v in verdicts if v.get("verdict") == "promote"]
     msg = (f"collected {len(verdicts)} verdict{'s' if len(verdicts) != 1 else ''}, "
            f"{len(promotes)} promote, {len(failures)} failed")
