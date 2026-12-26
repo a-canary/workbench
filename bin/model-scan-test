@@ -844,6 +844,29 @@ check("collect missing verdict: reason names exit", cl["failed"][0]["reason"], "
 check("collect missing verdict: model carried", cl["failed"][0]["model"], "alpha-mod")
 check("collect missing verdict: log line says failed",
       "collected 0 verdicts, 0 promote, 1 failed (no verdict: exit 127)" in cout, True)
+# infra fault (exit 69): failed at once (no 24 h grace) and dropped from "seen"
+_itd = tempfile.mkdtemp()
+json.dump({"seen": {"alpha-mod": 1, "beta-mod": 2}}, open(os.path.join(_itd, "vramladder-latest.json"), "w"))
+cl, cout = collect_with_ledger(_itd, [dict(stale_job, job="job-69")],
+                               job_states={"job-69": ("failed", 69)},
+                               finished={"job-69": 1})  # minutes ago: well inside the 24 h grace
+check("collect infra fault: failed at once", [f["reason"] for f in cl["failed"]],
+      ["infra fault: exit 69, retried next plan"])
+check("collect infra fault: no verdict", cl["verdicts"], [])
+check("collect infra fault: only that model is retried", cl["seen"], {"beta-mod": 2})
+# capped per model: the 3rd retry is granted, the 4th fault is not; a verdict resets
+for before, seen in ((2, {}), (3, {"alpha-mod": 1})):
+    _itd = tempfile.mkdtemp()
+    json.dump({"seen": {"alpha-mod": 1}, "infra_retries": {"alpha-mod": before}},
+              open(os.path.join(_itd, "vramladder-latest.json"), "w"))
+    cl, cout = collect_with_ledger(_itd, [dict(stale_job, job="job-69")],
+                                   job_states={"job-69": ("failed", 69)})
+    check(f"collect infra fault after {before} retries: seen", cl["seen"], seen)
+_itd = tempfile.mkdtemp()
+json.dump({"infra_retries": {"alpha-mod": 3}}, open(os.path.join(_itd, "vramladder-latest.json"), "w"))
+cl, cout = collect_with_ledger(_itd, [dict(stale_job, job="job-ok")],
+    results={"job-ok": {"a.json": _v("alpha-mod", "note", "below gate")}})
+check("collect verdict: infra retry count reset", cl["infra_retries"], {})
 # defend R2 block 1: collect marks jobs terminal in the ledger, so a
 # collected/failed job is not carried to the next night nor re-reported
 _ctd = tempfile.mkdtemp()

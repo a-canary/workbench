@@ -96,6 +96,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 tps = float(os.environ.get("FAKE_TPS", "100"))
+# the dynamic loader's message: "<argv0>: error while loading shared libraries: ..."
+LOADER = __file__ + ": error while loading shared libraries: libfake.so"
+spoof, _, code = os.environ.get("FAKE_SPOOF", "").partition(":")
+if spoof:
+    print(LOADER if spoof == "loaderline" else
+          "llama_model_loader: - kv general.name str = error while loading shared libraries")
+    sys.exit(int(code))
+if os.environ.get("FAKE_NEEDS_LIBDIR"):
+    # like the prebuilt llama.cpp dirs: cannot load unless its own dir is searched
+    if os.path.dirname(__file__) not in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
+        print(LOADER, file=sys.stderr)
+        sys.exit(127)
+if os.environ.get("FAKE_MISSING_LIB"):
+    time.sleep(float(os.environ.get("FAKE_DIE_DELAY", "0")))
+    print(LOADER, file=sys.stderr)
+    sys.exit(127)
 if os.environ.get("FAKE_DIE_NOW"):
     sys.exit(0)  # serve nothing: the bench health loop must exhaust (unhealthy branch)
 class H(BaseHTTPRequestHandler):
@@ -190,6 +206,32 @@ check "gate: note verdict" "$(verdict_field "$td" verdict)" "note"
 
 # 2b. download deleted after the bench (trap)
 check "cleanup: download removed" "$(ls "$td"/models 2>/dev/null | wc -l)" "0"
+
+# 2a. the server's own dir is on LD_LIBRARY_PATH
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEEDS_LIBDIR=1 >/dev/null 2>&1; rc=$?
+check "libdir: server loads its libraries" "$(verdict_field "$td" verdict)" "promote"
+
+# 2a'. a missing library is an infra fault: exit 69, no model verdict
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_MISSING_LIB=1 >/dev/null 2>&1; rc=$?
+check "missing lib: exit 69" "$rc" "69"
+check "missing lib: no verdict written" "$(verdict_field "$td" verdict)" "NO-VERDICT"
+
+# 2a2. the log echoes untrusted model metadata: neither the phrase alone nor the
+# loader's line without exit 127 may turn a model crash into an infra fault
+for spoof in phrase:127 loaderline:1; do
+  td=$(sandbox)
+  run_bench "$td" "$F" FAKE_SPOOF=$spoof >/dev/null 2>&1; rc=$?
+  check "spoof $spoof: exit 4" "$rc" "4"
+  check "spoof $spoof: note verdict" "$(verdict_field "$td" verdict)" "note"
+done
+
+# 2a3. loader failure first seen after the health loop ran out: still infra
+td=$(sandbox)
+printf '#!/usr/bin/env bash\nexec /bin/sleep 3\n' > "$td/stubs/sleep"
+run_bench "$td" "$F" FAKE_MISSING_LIB=1 FAKE_DIE_DELAY=1 CHALLENGER_HEALTH_TRIES=1 >/dev/null 2>&1; rc=$?
+check "late loader failure: exit 69" "$rc" "69"
 
 # 3. hostname guard: refuses home-lab-1, writes no verdict
 td=$(sandbox)
