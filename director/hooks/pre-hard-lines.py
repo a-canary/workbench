@@ -2,7 +2,7 @@
 
 Blocks: --admin (gh), force push (git), repo visibility/access/deletion (gh),
 live order paths (rebalance-calc/m1-execute --execute, trade-rebalance-active,
-order tool with order verbs). Quote-aware shlex; follows wrappers, shell -c,
+order tool with order verbs; one studio exception, see studio_allows). Quote-aware shlex; follows wrappers, shell -c,
 eval, $(...)/`...`. Input the tokenizer rejects (unbalanced quotes, which bash rejects
 too) is checked by raw regex for the main spellings only.
 
@@ -14,8 +14,10 @@ a command run on another host or in another process (ssh host "...", docker exec
 screen -X, curl | bash), or a merge through the API (pulls/N/merge). Branch protection and the prose rule cover those.
 """
 import json
+import os
 import re
 import shlex
+import subprocess
 import sys
 
 WRAPPERS = {"nohup", "env", "time", "timeout", "nice", "ionice", "sudo", "doas", "exec", "command",
@@ -256,6 +258,41 @@ def blocked(cmd, depth=0):
     return None
 
 
+# same list as the trading repo's bin/prod-check
+CODE_PATHS = ("bin", "src", "tools", "scripts", "prompts", "vetoed-names.txt", "package.json",
+              "package-lock.json", "tsconfig.json")
+
+
+def studio_allows(cmd):
+    """True only for the trading studio's gated wrapper (trading-zt4lw). Any doubt means False.
+    The studio's policy file switches this one command on or off; it cannot add another."""
+    try:  # a crash here would exit 1, which Claude Code does not treat as a block
+        home, project = os.environ["HOME"], os.environ["CLAUDE_PROJECT_DIR"]
+        wrapper = os.path.join(home, "bin", "trade-rebalance-active")
+        if not home or not project or cmd.strip() != wrapper:
+            return False
+        studio = os.path.realpath(os.path.join(home, "studios", "trading"))
+        if os.path.commonpath([studio, os.path.realpath(project)]) != studio:
+            return False
+        main_dir = os.path.join(studio, "main")
+        with open(os.path.join(main_dir, ".claude", "hard-lines.json")) as f:
+            allow = json.load(f)["allow_exact"]
+        if not isinstance(allow, list) or wrapper not in allow:
+            return False
+        # The wrapper runs main/'s working tree. Catch the accident of running edits that are not on origin/main,
+        # as seen at submit time: ignored files and later edits are not covered.
+        if os.path.realpath(wrapper) != os.path.join(main_dir, "bin", "trade-rebalance-active"):
+            return False
+        git = ["git", "-C", main_dir]
+        subprocess.run(git + ["diff", "--quiet", "--no-ext-diff", "refs/remotes/origin/main","--", *CODE_PATHS],
+                       check=True, capture_output=True, timeout=30)
+        untracked = subprocess.run(git + ["ls-files", "--others", "--exclude-standard", "--", *CODE_PATHS],
+                                   check=True, capture_output=True, timeout=30)
+        return not untracked.stdout
+    except Exception:
+        return False
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -265,7 +302,7 @@ def main():
         return 0
     ti = data.get("tool_input")
     cmd = ti.get("command") if isinstance(ti, dict) else None
-    if cmd != "":
+    if cmd != "" and not studio_allows(cmd):
         try:
             hit = blocked(cmd) if isinstance(cmd, str) else "command is not text"
         except Exception as e:  # a checker fault must not read as "allowed"
