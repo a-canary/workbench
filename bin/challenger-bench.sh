@@ -16,7 +16,8 @@
 # download afterwards. Downloads go under $GPU_CACHE when set (recipe.sh sets
 # CHALLENGER_MODELS_DIR). A promote verdict is a FILE, not a switch: moving the
 # serving champion stays the operator's RUNBOOK model swap.
-# Inconclusive (download/serve/bench failure) is recorded as `note`.
+# Inconclusive (download/serve/bench failure) is recorded as `note`; a missing
+# shared library is an infra fault instead: no verdict, exit 69.
 set -uo pipefail
 trap '' XFSZ  # a file-size limit must surface as a write error, not SIGKILL
                # mid-verdict (the verdict `with open` blocks rely on it)
@@ -211,24 +212,36 @@ else
   fi
 fi
 [ -x "$LLAMA" ] || fail_note "llama-server not found"
+# the prebuilt llama.cpp dirs keep their .so files beside the binary
+LD_LIBRARY_PATH="$(dirname "$LLAMA")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 "$LLAMA" -m "$GGUF" -c 16384 --parallel 1 -ngl 999 -fa on \
   --alias "$MODEL_ID" --port $PORT --no-webui --metrics \
   > "$LOGD/challenger-$SLUG.log" 2>&1 &
 SERVER_PID=$!
 echo "$SERVER_PID" > "$PIDFILE" || fail_note "pidfile write failed"
+# a missing shared library is the box's fault, not the model's: no verdict, exit 69
+# (model-scan --collect then retries the model on the next plan)
+died() {
+  tail -5 "$LOGD/challenger-$SLUG.log" >&2
+  if grep -q 'error while loading shared libraries' "$LOGD/challenger-$SLUG.log"; then
+    echo "challenger-bench: infra fault: llama-server is missing a shared library" >&2
+    exit 69
+  fi
+  fail_note "server process died during load"
+}
 ok=0
 HEALTH_TRIES=${CHALLENGER_HEALTH_TRIES:-90}   # env overrides so tests do not pay 7.5 min
 HEALTH_WAIT=${CHALLENGER_HEALTH_SLEEP:-5}
 for i in $(seq "$HEALTH_TRIES"); do  # 7.5 min load ceiling
   # liveness first: a server that dies immediately must be reported as died,
   # not waited on for 7.5 min and called "not healthy" (defend r6)
-  kill -0 "$SERVER_PID" 2>/dev/null || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server process died during load"; }
+  kill -0 "$SERVER_PID" 2>/dev/null || died
   if curl -s -m3 -o /dev/null -f "http://127.0.0.1:$PORT/health"; then ok=1; break; fi
   sleep "$HEALTH_WAIT"
 done
 [ "$ok" = 1 ] || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
 # still alive after health? (it may die between the probe and the alias check)
-kill -0 "$SERVER_PID" 2>/dev/null || fail_note "server process died during load"
+kill -0 "$SERVER_PID" 2>/dev/null || died
 # the served alias must be the model we meant to bench (a stale server on the port
 # would otherwise bench the wrong model)
 ALIAS_BODY="$LOGD/alias-$SLUG.json"; ALIAS_ERR="$LOGD/alias-err-$SLUG"

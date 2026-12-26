@@ -339,6 +339,9 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # of [a-z0-9-] plus "-" plus the first 8 hex chars of the model-id hash.
 _VERDICT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,24}-[0-9a-f]{8}\.json$")
 
+# challenger-bench.sh exits this, with no verdict, when the box (not the model) failed
+INFRA_EXIT = 69
+
 def _gpu_job_finished(job_id):
     """Epoch of the job's "finished" stamp, or None if unknown/unparseable."""
     if not job_id or not _JOB_ID_RE.fullmatch(job_id):
@@ -761,10 +764,14 @@ def _vl_collect_inner(date):
                         .replace(tzinfo=timezone.utc).timestamp()
                 except Exception:
                     fin = None  # unparseable stamp: cannot judge, do not fail yet
-            if fin is None or time.time() - fin <= 24 * 3600:
+            # an infra exit wrote no verdict by design: nothing to wait for
+            if exit_code != INFRA_EXIT and (fin is None or time.time() - fin <= 24 * 3600):
                 continue  # within the 24 h grace: never fail on first sight
             if bad_verdict:
                 reason = "bad verdict: unparseable or malformed verdict JSON in results/"
+            elif exit_code == INFRA_EXIT:
+                reason = f"infra fault: exit {exit_code}, retried next plan"
+                latest.get("seen", {}).pop(j.get("model"), None)  # select it again
             elif exit_code is not None:
                 reason = f"no verdict: exit {exit_code}"
             else:

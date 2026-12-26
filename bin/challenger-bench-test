@@ -96,6 +96,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 tps = float(os.environ.get("FAKE_TPS", "100"))
+if os.environ.get("FAKE_NEEDS_LIBDIR"):
+    # like the prebuilt llama.cpp dirs: cannot load unless its own dir is searched
+    if os.path.dirname(__file__) not in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
+        print("error while loading shared libraries: libfake.so", file=sys.stderr)
+        sys.exit(127)
+if os.environ.get("FAKE_MISSING_LIB"):
+    print("error while loading shared libraries: libfake.so", file=sys.stderr)
+    sys.exit(127)
 if os.environ.get("FAKE_DIE_NOW"):
     sys.exit(0)  # serve nothing: the bench health loop must exhaust (unhealthy branch)
 class H(BaseHTTPRequestHandler):
@@ -187,6 +195,17 @@ td=$(sandbox)
 run_bench "$td" "$F" FAKE_TPS=50 >/dev/null 2>&1; rc=$?
 check "gate: note exit 0" "$rc" "0"
 check "gate: note verdict" "$(verdict_field "$td" verdict)" "note"
+
+# 2a. the server's own dir is on LD_LIBRARY_PATH
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_TPS=200 FAKE_NEEDS_LIBDIR=1 >/dev/null 2>&1; rc=$?
+check "libdir: server loads its libraries" "$(verdict_field "$td" verdict)" "promote"
+
+# 2a'. a missing library is an infra fault: exit 69, no model verdict
+td=$(sandbox)
+run_bench "$td" "$F" FAKE_MISSING_LIB=1 >/dev/null 2>&1; rc=$?
+check "missing lib: exit 69" "$rc" "69"
+check "missing lib: no verdict written" "$(verdict_field "$td" verdict)" "NO-VERDICT"
 
 # 2b. download deleted after the bench (trap)
 check "cleanup: download removed" "$(ls "$td"/models 2>/dev/null | wc -l)" "0"
