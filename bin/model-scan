@@ -341,6 +341,7 @@ _VERDICT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,24}-[0-9a-f]{8}\.json$
 
 # challenger-bench.sh exits this, with no verdict, when the box (not the model) failed
 INFRA_EXIT = 69
+INFRA_MAX_RETRIES = 3  # per model, until it gets a verdict: a box that stays broken stops re-downloading
 
 def _gpu_job_finished(job_id):
     """Epoch of the job's "finished" stamp, or None if unknown/unparseable."""
@@ -746,6 +747,7 @@ def _vl_collect_inner(date):
         if found:
             verdicts.extend(found)
             j["status"] = "collected"  # terminal: not carried, not re-reported
+            latest.get("infra_retries", {}).pop(j.get("model"), None)
             j["collected"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             continue
         # No verdict: queued/running jobs are never terminal. A finished
@@ -770,8 +772,13 @@ def _vl_collect_inner(date):
             if bad_verdict:
                 reason = "bad verdict: unparseable or malformed verdict JSON in results/"
             elif exit_code == INFRA_EXIT:
-                reason = f"infra fault: exit {exit_code}, retried next plan"
-                latest.get("seen", {}).pop(j.get("model"), None)  # select it again
+                tries = latest.setdefault("infra_retries", {})
+                tries[j.get("model")] = n = tries.get(j.get("model"), 0) + 1
+                if n <= INFRA_MAX_RETRIES:
+                    reason = f"infra fault: exit {exit_code}, retried next plan"
+                    latest.get("seen", {}).pop(j.get("model"), None)  # select it again
+                else:
+                    reason = f"infra fault: exit {exit_code}, not retried after {INFRA_MAX_RETRIES} retries"
             elif exit_code is not None:
                 reason = f"no verdict: exit {exit_code}"
             else:

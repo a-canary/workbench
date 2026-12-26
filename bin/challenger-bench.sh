@@ -221,9 +221,14 @@ SERVER_PID=$!
 echo "$SERVER_PID" > "$PIDFILE" || fail_note "pidfile write failed"
 # a missing shared library is the box's fault, not the model's: no verdict, exit 69
 # (model-scan --collect then retries the model on the next plan)
+# The log also echoes untrusted GGUF metadata, so only exit 127 plus the dynamic
+# loader's own line (at line start, naming this binary) counts.
 died() {
-  tail -5 "$LOGD/challenger-$SLUG.log" >&2
-  if grep -q 'error while loading shared libraries' "$LOGD/challenger-$SLUG.log"; then
+  local rc log="$LOGD/challenger-$SLUG.log"
+  wait "$SERVER_PID"; rc=$?
+  tail -5 "$log" >&2
+  if [ "$rc" = 127 ] && P="$LLAMA: error while loading shared libraries: " \
+       awk 'index($0, ENVIRON["P"]) == 1 {f=1} END {exit !f}' "$log"; then
     echo "challenger-bench: infra fault: llama-server is missing a shared library" >&2
     exit 69
   fi
@@ -239,7 +244,7 @@ for i in $(seq "$HEALTH_TRIES"); do  # 7.5 min load ceiling
   if curl -s -m3 -o /dev/null -f "http://127.0.0.1:$PORT/health"; then ok=1; break; fi
   sleep "$HEALTH_WAIT"
 done
-[ "$ok" = 1 ] || { tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
+[ "$ok" = 1 ] || { kill -0 "$SERVER_PID" 2>/dev/null || died; tail -5 "$LOGD/challenger-$SLUG.log" >&2; fail_note "server not healthy in 7.5 min"; }
 # still alive after health? (it may die between the probe and the alias check)
 kill -0 "$SERVER_PID" 2>/dev/null || died
 # the served alias must be the model we meant to bench (a stale server on the port
