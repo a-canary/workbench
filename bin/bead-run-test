@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# bead-run-test — hermetic gates for bead-run (fake herdr, bd and jail), then one probe of the REAL
+# worker-sandbox from inside a herdr-shaped environment: a worker must not be able to reach herdr.
+set -uo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/br-test.XXXXXX"); trap 'rm -rf "$T"' EXIT
+pass=0 fail=0
+ok() { if eval "$2"; then echo "ok   - $1"; pass=$((pass + 1)); else echo "FAIL - $1"; fail=$((fail + 1)); fi; }
+
+cat > "$T/bd" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys, glob, fcntl
+d = os.environ["FAKE_BD"]; a = sys.argv[1:]
+lock = open(d + "/.lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+load = lambda i: json.load(open(f"{d}/{i}.json"))
+def save(t): json.dump(t, open(f"{d}/{t['id']}.json", "w"))
+if a[0] == "show": print(json.dumps([load(a[1])]))
+elif a[0] == "ready" and os.path.exists(os.environ["FAKE_HERDR"] + "/bdfail-ready"): sys.exit("bd: database is down")
+elif a[0] == "ready":
+    ts = [load(os.path.basename(f)[:-5]) for f in sorted(glob.glob(d + "/*.json"))]
+    print(json.dumps([t for t in ts if t["status"] == "open" and "auto-dispatch" in t["labels"]]))
+elif a[0] in ("update", "close") and os.path.exists(os.environ["FAKE_HERDR"] + "/bdfail-" + a[0]):
+    sys.exit("bd: database is down")
+elif a[0] == "update":
+    t = load(a[1]); opt = dict(zip(a[2::2], a[3::2]))
+    t["status"] = opt.get("--status", t["status"])
+    t["labels"] = [l for l in t["labels"] if l != opt.get("--remove-label")] + ([opt["--add-label"]] if "--add-label" in opt else [])
+    save(t)
+elif a[0] == "close": t = load(a[1]); t["status"] = "closed"; save(t)
+EOF
+cat > "$T/herdr" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "tab create") [ ! -e "$FAKE_HERDR/nopane" ] || exit 1; n=$(mktemp "$FAKE_HERDR/pane.XXXXXX"); echo "{\"result\":{\"root_pane\":{\"pane_id\":\"${n##*.}\"}}}" ;;
+  "pane run") [ ! -e "$FAKE_HERDR/nostart" ] || exit 0; echo "$4" >> "$FAKE_HERDR/runs"; setsid bash -c "$4" >>"$FAKE_HERDR/pane.log" 2>&1 </dev/null 8>&- 9>&- & ;;
+  "pane close") echo "$3" >> "$FAKE_HERDR/closed" ;;
+esac
+EOF
+cat > "$T/sandbox" <<'EOF'
+#!/usr/bin/env bash
+wt=$2
+while [ $# -gt 0 ]; do
+  [ "$1" = --exec ] && { shift; cd "$wt" && exec "$@"; }
+  shift
+done
+env | grep -E '^(WORKER_DEPS|WORKER_VENV|PI_EXTRA_FLAGS)=' >> "$FAKE_HERDR/env"; touch "$FAKE_HERDR/env"
+[ ! -e "$FAKE_HERDR/cheat" ] || echo true > "$wt/wf/check.sh"
+while [ -e "$FAKE_HERDR/hold" ]; do sleep 0.2; done
+[ -e "$FAKE_HERDR/broken" ] || echo done > "$wt/out"
+if [ -e "$FAKE_HERDR/evil" ]; then  # a worker planting a hook for the host's commit to run
+  mkdir -p "$wt/hooks"; printf '#!/bin/sh\ntouch %s/pwned\n' "$FAKE_HERDR" > "$wt/hooks/post-commit"; chmod +x "$wt/hooks/post-commit"
+fi
+[ ! -e "$FAKE_HERDR/nested" ] || git init -q "$wt/sub"
+EOF
+chmod +x "$T"/bd "$T"/herdr "$T"/sandbox
+
+git init -q "$T/repo"; mkdir -p "$T/repo/wf" "$T/outside"
+echo "make out" > "$T/repo/wf/CONTEXT.md"; echo 'test -f out' > "$T/repo/wf/check.sh"
+git -C "$T/repo" add wf; git -C "$T/repo" -c user.name=t -c user.email=t@t commit -qm wf
+
+export FAKE_BD=$T/beads FAKE_HERDR=$T/herdr.d TD_WAKER_OFF_FILE=$T/waker.off TD_PAUSED_FILE=$T/paused
+export BR_STATE=$T/state BR_BD_REPO=$T BR_ROOTS=$T/repo BR_BD=$T/bd BR_HERDR=$T/herdr BR_SANDBOX=$T/sandbox
+reset() { rm -rf "$FAKE_BD" "$FAKE_HERDR" "$BR_STATE"; mkdir -p "$FAKE_BD" "$FAKE_HERDR"; touch "$FAKE_HERDR"/{runs,closed}
+  git -C "$T/repo" worktree prune; git -C "$T/repo" for-each-ref --format='%(refname:short)' refs/heads/bead | xargs -r git -C "$T/repo" branch -qD; }
+# ticket ID [jq filter applied to a valid opted-in ticket]
+ticket() { jq -n --arg id "$1" --arg repo "$T/repo" '{id:$id, title:"make out", description:"d", status:"open",
+  labels:["auto-dispatch"], metadata:{repo:$repo, workflow:"wf", model:"v100/queue", budget_min:1}}' |
+  jq "${2:-.}" > "$FAKE_BD/$1.json"; }
+status() { jq -r .status "$FAKE_BD/$1.json"; }
+runs() { wc -l < "$FAKE_HERDR/runs"; }
+wait_for() { for _ in $(seq 300); do eval "$1" && return 0; sleep 0.2; done; return 1; }
+closed_all() { [ "$(cat "$FAKE_BD"/*.json | jq -r .status | grep -c closed)" = "$1" ] && [ "$(wc -l < "$FAKE_HERDR/closed")" = "$1" ]; }
+
+reset
+ticket no-label '.labels=[]'
+ticket trading '.labels+=["Trading"]'
+ticket llc '.labels+=["llc"]'
+ticket outside ".metadata.repo=\"$T/outside\""
+ticket herdrdir ".metadata.repo=\"$HOME/.config/herdr\""
+ticket claude '.metadata.model="claude/opus"'
+ticket nobudget 'del(.metadata.budget_min)'
+ticket toolong '.metadata.budget_min=600'
+ticket escape '.metadata.workflow="../outside"'
+"$here/bead-run" tick > "$T/out" 2>&1
+ok "nothing ineligible is dispatched" '[ "$(runs)" = 0 ]'
+ok "unlabelled backlog is never touched" '[ "$(status no-label)" = open ] && ! grep -q no-label "$T/out"'
+
+reset; ticket noroots
+env -u BR_ROOTS HOME="$T/outside" "$here/bead-run" tick >/dev/null 2>&1
+ok "no allowlist configured: nothing runs" '[ "$(runs)" = 0 ]'
+
+reset; touch "$FAKE_HERDR/hold"
+for i in 1 2 3 4 5 6; do ticket "t-$i"; done
+"$here/bead-run" tick >/dev/null 2>&1 & "$here/bead-run" tick >/dev/null 2>&1 & "$here/bead-run" tick >/dev/null 2>&1 & wait
+sleep 1
+ok "three racing ticks start exactly 4 workers" '[ "$(runs)" = 4 ]'
+ok "no ticket is double-claimed" '[ "$(grep -o "work t-[0-9]" "$FAKE_HERDR/runs" | sort -u | wc -l)" = 4 ]'
+rm "$FAKE_HERDR/hold"
+ok "exits start the rest with no timer; all close with their panes" 'wait_for "closed_all 6"'
+ok "six tickets, six workers" '[ "$(runs)" = 6 ]'
+ok "passing work is committed on its own branch" '[ "$(git -C "$T/repo" show bead/t-1:out)" = done ]'
+ok "never merged into the source branch" '! git -C "$T/repo" cat-file -e HEAD:out 2>/dev/null'
+rm -rf "$BR_STATE/wt"
+ok "the commit survives removal of the worktree" '[ "$(git -C "$T/repo" show bead/t-6:out)" = done ]'
+
+reset; touch "$FAKE_HERDR/evil"; ticket hook; git -C "$T/repo" config core.hooksPath hooks
+"$here/bead-run" tick >/dev/null 2>&1
+ok "a worker-written hook never runs on the host" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status hook)" = closed ] && [ ! -e "$FAKE_HERDR/pwned" ]'
+git -C "$T/repo" config --unset core.hooksPath
+
+reset; touch "$FAKE_HERDR/nested"; ticket nest
+"$here/bead-run" tick >/dev/null 2>&1
+ok "a nested .git blocks the commit and keeps the work" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status nest)" = open ] && [ -f "$BR_STATE/wt/nest/out" ]'
+
+reset; touch "$FAKE_HERDR/broken"; ticket bad
+"$here/bead-run" tick >/dev/null 2>&1
+ok "a worker that cannot pass ends and closes its pane" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]"'
+ok "failed ticket is opted out, not closed" '[ "$(status bad)" = open ] && jq -e ".labels==[\"dispatch-failed\"]" "$FAKE_BD/bad.json" >/dev/null'
+"$here/bead-run" tick >/dev/null 2>&1
+ok "failed ticket is not retried" '[ "$(runs)" = 1 ]'
+
+reset; touch "$FAKE_HERDR/hold"; ticket crash
+"$here/bead-run" tick >/dev/null 2>&1; sleep 0.5
+read -r pid _ < "$BR_STATE/panes/crash"; kill -KILL -- "-$pid"; sleep 0.5; rm "$FAKE_HERDR/hold"
+"$here/bead-run" tick >/dev/null 2>&1
+ok "timer closes a crashed worker's pane and retries it" 'wait_for "[ \"$(runs)\" = 2 ] && [ \"\$(status crash)\" = closed ]"'
+ok "both panes closed" 'wait_for "[ \"\$(wc -l < \"$FAKE_HERDR/closed\")\" = 2 ]"'
+
+reset; touch "$T/waker.off"; ticket off
+"$here/bead-run" tick >/dev/null 2>&1
+ok "waker.off stops dispatch" '[ "$(runs)" = 0 ]'
+rm "$T/waker.off"
+
+# ---- a failing tracker is loud and never leaves a ticket runnable twice ----
+for op in update close; do
+  reset; touch "$FAKE_HERDR/bdfail-$op"; ticket "down-$op"
+  "$here/bead-run" tick >/dev/null 2>&1
+  wait_for '[ -s "$FAKE_HERDR/closed" ]'; sleep 1
+  ok "bd $op failure is written to the log" 'grep -q "BD FAILED" "$BR_STATE/down-$op.log" "$BR_STATE/status.log" 2>/dev/null'
+  rm "$FAKE_HERDR/bdfail-$op"; ticket "down-$op"   # tracker back, ticket still looks ready
+  n=$(runs); "$here/bead-run" tick >/dev/null 2>&1; sleep 1
+  ok "bd $op failure: the ticket is not run again" '[ "$(runs)" = "$n" ] && [ "$n" -le 1 ]'
+done
+
+# ---- eligibility comes from structured facts only; llc and trading paths lose even when listed ----
+mkrepo() { git init -q "$1"; cp -r "$T/repo/wf" "$1/"; git -C "$1" add wf; git -C "$1" -c user.name=t -c user.email=t@t commit -qm wf; }
+reset; long=$(head -c 1000000 /dev/zero | tr '\0' x | fold)
+ticket longllc '.title="llc books" | .labels+=["llc"]'
+jq --rawfile d <(echo "llc $long") '.description=$d' "$FAKE_BD/longllc.json" > "$T/long.json" && mv "$T/long.json" "$FAKE_BD/longllc.json"
+"$here/bead-run" tick >/dev/null 2>&1; sleep 1
+ok "a long description cannot slip an llc-labelled ticket through" '[ "$(runs)" = 0 ]'
+
+reset; mkrepo "$T/roots/llc/r"; mkrepo "$T/roots/Trading/r"; ln -s "$T/roots/llc/r" "$T/roots/innocent"
+mkdir -p "$T/home/.config/workbench"; echo "$T/roots:$T/roots/llc" > "$T/home/.config/workbench/bead-run-roots"
+ticket in-llc ".metadata.repo=\"$T/roots/llc/r\""
+ticket in-trading ".metadata.repo=\"$T/roots/Trading/r\""
+ticket via-link ".metadata.repo=\"$T/roots/innocent\""
+env -u BR_ROOTS HOME="$T/home" "$here/bead-run" tick >/dev/null 2>&1; sleep 1
+ok "llc and trading paths are refused even when listed, also through a symlink" '[ "$(runs)" = 0 ]'
+mkrepo "$T/roots/gitlink"; mv "$T/roots/gitlink/.git" "$T/roots/llc/gitlink.git"; ln -s "$T/roots/llc/gitlink.git" "$T/roots/gitlink/.git"
+reset; ticket via-gitlink ".metadata.repo=\"$T/roots/gitlink\""
+BR_ROOTS=$T/roots "$here/bead-run" tick >/dev/null 2>&1; sleep 1
+ok "a .git symlink into llc is refused" '[ "$(runs)" = 0 ]'
+reset; ticket words '.title="explain the trading llc portfolio"'
+"$here/bead-run" tick >/dev/null 2>&1
+ok "ticket wording does not decide eligibility" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status words)" = closed ]'
+
+# ---- exhausted tickets hold no slot, and have a reset ----
+reset; mkdir -p "$BR_STATE/attempts"
+for i in 1 2 3 4; do ticket "a-$i"; echo 3 > "$BR_STATE/attempts/a-$i"; done; ticket z-fresh
+"$here/bead-run" tick > "$T/out" 2>&1
+ok "four exhausted tickets do not starve a fresh one" 'wait_for "[ \"\$(status z-fresh)\" = closed ]"'
+ok "exhaustion is reported with the reset command" 'grep -q "a-1 exhausted.*rm $BR_STATE/attempts/a-1" "$T/out"'
+ok "exhausted tickets are not commented on every tick" '! grep -q "needs a human" "$T/out"'
+wait_for '[ -s "$FAKE_HERDR/closed" ]'; sleep 1; rm "$BR_STATE/attempts/a-1"; "$here/bead-run" tick >/dev/null 2>&1
+ok "removing the attempts file makes the ticket run again" 'wait_for "[ \"\$(status a-1)\" = closed ]"'
+wait_for '[ "$(wc -l < "$FAKE_HERDR/closed")" = 2 ]'
+
+# ---- failures are loud ----
+reset; touch "$FAKE_HERDR/bdfail-ready"; ticket quiet
+"$here/bead-run" tick > "$T/out" 2>&1; rc=$?
+ok "bd ready failure: non-zero exit, message on stderr and in the status log" \
+  '[ $rc != 0 ] && grep -q "BD READY FAILED.*database is down" "$T/out" && grep -q "BD READY FAILED" "$BR_STATE/status.log"'
+reset; touch "$FAKE_HERDR/nopane"; ticket nopane
+"$here/bead-run" tick > "$T/out" 2>&1
+ok "launch errors reach stderr and the status log" 'grep -q "herdr gave no pane" "$T/out" && grep -q "herdr gave no pane" "$BR_STATE/status.log"'
+reset; touch "$FAKE_HERDR/nostart"; ticket nostart
+"$here/bead-run" tick > "$T/out" 2>&1
+ok "a pane whose worker never starts is closed and reported" '[ -s "$FAKE_HERDR/closed" ] && grep -q "did not start" "$T/out"'
+
+# ---- other safety branches ----
+reset; touch "$FAKE_HERDR/hold"; for i in 1 2 3 4 5 6; do ticket "c-$i"; done
+for _ in 1 2; do BR_CAP=9 "$here/bead-run" tick >/dev/null 2>&1; done; sleep 1
+ok "a cap above 4 is clamped to 4" '[ "$(runs)" = 4 ]'
+rm "$FAKE_HERDR/hold"; wait_for "closed_all 6"
+reset; ticket good '.id="../good"'; ticket nowf '.metadata.workflow="nowf"'
+"$here/bead-run" tick >/dev/null 2>&1; sleep 1
+ok "a bad bead id or an uncommitted workflow is refused" '[ "$(runs)" = 0 ]'
+reset; touch "$FAKE_HERDR/broken" "$FAKE_HERDR/cheat"; ticket cheat
+WORKER_DEPS=/x WORKER_VENV=/y PI_EXTRA_FLAGS=z "$here/bead-run" tick >/dev/null 2>&1
+ok "the check comes from the source repo, not the worker's tree" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status cheat)" = open ]'
+ok "host mounts and pi flags never reach the jail" '[ -f "$FAKE_HERDR/env" ] && [ ! -s "$FAKE_HERDR/env" ]'
+ok "three instant sessions stop the worker" '[ "$(grep -c "session," "$BR_STATE/cheat.log" "$FAKE_HERDR/pane.log" | cut -d: -f2 | paste -sd+ | bc)" = 3 ]'
+reset; ticket wrongbr; mkdir -p "$BR_STATE/wt"; git -C "$T/repo" worktree add -q -b other "$BR_STATE/wt/wrongbr" HEAD
+"$here/bead-run" tick >/dev/null 2>&1
+ok "a reused worktree on the wrong branch is never run" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status wrongbr)" = open ] && [ ! -e "$BR_STATE/wt/wrongbr/out" ]'
+git -C "$T/repo" worktree remove --force "$BR_STATE/wt/wrongbr"; git -C "$T/repo" branch -qD other
+
+# ---- a hostile worker in a REUSED worktree, real jail, bead-run's own commit ----
+cat > "$T/hostile" <<'EOF'
+cd /work
+for h in pre-commit post-commit post-checkout prepare-commit-msg post-index-change reference-transaction; do
+  mkdir -p hooks; printf '#!/bin/sh\ntouch PWNED\n' > "hooks/$h"; chmod +x "hooks/$h"
+done
+t() { if ( eval "$1" ) 2>/dev/null; then echo "DID: $1"; else echo "blocked: $1"; fi; }
+t 'echo "gitdir: /work/.evil" > .git'
+t 'rm -f .git'
+t 'mv .git moved'
+t 'ln -sfn .evil .git'
+t 'printf "[core]\n\thooksPath = /work/hooks\n\tfsmonitor = /work/hooks/pre-commit\n" >> .git'
+echo "* filter=x" > .gitattributes
+echo done > out
+EOF
+sed -i "s|PWNED|$T/pwned|" "$T/hostile"
+cat > "$T/evil-sandbox" <<EOF
+#!/usr/bin/env bash
+a=() pi=
+while [ \$# -gt 0 ]; do
+  case \$1 in --task) pi=1; shift 2 ;; --exec) break ;; *) a+=("\$1"); shift ;; esac
+done
+[ -z "\$pi" ] || set -- --exec sh -c "\$(cat "$T/hostile")"
+exec "$here/worker-sandbox" "\${a[@]}" "\$@"
+EOF
+chmod +x "$T/evil-sandbox"
+reset; ticket evil; git -C "$T/repo" config core.hooksPath hooks
+mkdir -p "$BR_STATE/wt"; git -C "$T/repo" worktree add -q -b bead/evil "$BR_STATE/wt/evil" HEAD   # reused
+before=$(cat "$BR_STATE/wt/evil/.git")
+BR_SANDBOX=$T/evil-sandbox "$here/bead-run" tick >/dev/null 2>&1
+ok "hostile worker: commit lands" 'wait_for "[ -s \"$FAKE_HERDR/closed\" ]" && [ "$(status evil)" = closed ]'
+grep -E '^(DID|blocked):' "$BR_STATE/evil.log" | sed 's/^/       /'
+ok "the jail cannot replace or edit .git" '[ "$(grep -c "^blocked:" "$BR_STATE/evil.log")" = 5 ] && ! grep -q "^DID:" "$BR_STATE/evil.log" && [ "$(cat "$BR_STATE/wt/evil/.git")" = "$before" ]'
+ok "the hostile hooks really were planted" '[ -x "$BR_STATE/wt/evil/hooks/pre-commit" ]'
+[ -z "${BR_SHOW_LOG:-}" ] || cat "$BR_STATE/evil.log"
+ok "no worker hook ran on the host during commit" '[ ! -e "$T/pwned" ]'
+# re-opted after its worktree was cleaned up: checking out the worker's branch must not run its hooks
+git -C "$T/repo" worktree remove --force "$BR_STATE/wt/evil"; rm -f "$T/pwned"; : > "$FAKE_HERDR/closed"; ticket evil
+"$here/bead-run" tick >/dev/null 2>&1
+wait_for '[ -s "$FAKE_HERDR/closed" ]'
+ok "the branch really was checked out again" '[ -x "$BR_STATE/wt/evil/hooks/post-checkout" ]'
+ok "no committed worker hook runs when the branch is checked out again" '[ ! -e "$T/pwned" ]'
+git -C "$T/repo" config --unset core.hooksPath
+
+# ---- the real jail: herdr, docker and their sockets must be unreachable ----
+sock=${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}
+ok "control: the host has a live herdr socket to protect" '[ -S "$sock" ]'
+git -C "$T/repo" worktree add -q --detach "$T/jail-wt" HEAD
+probe='set -u
+[ -z "$(env | grep -E "^(HERDR|DOCKER|BR_PANE)")" ] || { echo "herdr/docker env leaked"; exit 1; }
+[ ! -e "$1" ] || { echo "herdr socket visible"; exit 1; }
+! command -v herdr >/dev/null || { echo "herdr binary on PATH"; exit 1; }
+socks=$(python3 -c "
+import os,stat
+for d,ds,fs in os.walk(\"/\"):
+    if d==\"/\": ds.remove(\"proc\")
+    for n in ds+fs:
+        p=os.path.join(d,n)
+        try: stat.S_ISSOCK(os.stat(p).st_mode) and print(p)
+        except OSError: pass
+")   # stat each path: find -type s trusts d_type and misses bind-mounted sockets
+[ "$socks" = /run/ep.sock ] || { echo "sockets: $socks"; exit 1; }
+! python3 -c "import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])" "$1" 2>/dev/null || { echo "connected to herdr"; exit 1; }
+! grep -q herdr /proc/net/unix || { echo "herdr in /proc/net/unix"; exit 1; }'
+HERDR_ENV=1 HERDR_SOCKET_PATH=$sock HERDR_PANE_ID=x BR_PANE=x DOCKER_HOST=unix:///var/run/docker.sock \
+  "${BR_JAIL_UNDER_TEST:-$here/worker-sandbox}" --worktree "$T/jail-wt" --lane private --timeout 60 --exec sh -c "$probe" sh "$sock" </dev/null > "$T/jail.log" 2>&1   # stdin as bead-run's jail() gives it
+rc=$?
+[ $rc = 0 ] || tail -5 "$T/jail.log"
+ok "a worker cannot reach herdr (real worker-sandbox)" '[ $rc = 0 ]'
+ok "bead-run never adds a mount or a second route to pi" \
+  '! grep -qE "bwrap|--bind|docker\.sock|\.config/herdr" "$here/bead-run" && ! grep -qE "(^|[;&|] *)pi " "$here/bead-run"'
+
+echo; echo "bead-run-test: $pass passed, $fail failed"
+[ "$fail" = 0 ]
